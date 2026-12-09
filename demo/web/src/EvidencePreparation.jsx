@@ -1,6 +1,11 @@
 import { useEffect, useEffectEvent, useState } from "react";
 
-export default function EvidencePreparation({ apiUrl, datasetId, onComplete }) {
+export default function EvidencePreparation({
+  apiUrl,
+  datasetId,
+  onComplete,
+  needsInitialAnalysis = false,
+}) {
   const [attempt, setAttempt] = useState(0);
   const [job, setJob] = useState({ status: "checking" });
   const notifyComplete = useEffectEvent(() => onComplete());
@@ -48,15 +53,24 @@ export default function EvidencePreparation({ apiUrl, datasetId, onComplete }) {
       <button
         disabled={busy}
         onClick={() => {
-          setJob({ status: "running", stage: "Starting rebuild" });
+          setJob({
+            status: "running",
+            stage: needsInitialAnalysis
+              ? "Starting analysis"
+              : "Starting rebuild",
+          });
           setAttempt((n) => n + 1);
         }}
       >
         {busy
           ? job.status === "checking"
             ? "Checking evidence…"
-            : "Rebuilding evidence…"
-          : "Rebuild evidence"}
+            : needsInitialAnalysis
+              ? "Analyzing recording…"
+              : "Rebuilding evidence…"
+          : needsInitialAnalysis
+            ? "Analyze recording"
+            : "Rebuild evidence"}
       </button>
       {job.status === "running" && (
         <p role="status">
@@ -65,7 +79,12 @@ export default function EvidencePreparation({ apiUrl, datasetId, onComplete }) {
         </p>
       )}
       {job.status === "completed" && (
-        <p role="status">{job.warning || "Last rebuild completed."}</p>
+        <p role="status">
+          {job.warning ||
+            (needsInitialAnalysis
+              ? "Analysis completed."
+              : "Last rebuild completed.")}
+        </p>
       )}
       {job.status === "failed" && <p role="alert">{job.error}</p>}
     </div>

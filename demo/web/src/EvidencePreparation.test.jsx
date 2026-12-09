@@ -134,3 +134,39 @@ it("does not restart a rebuild when the completion callback changes", async () =
   expect(first).not.toHaveBeenCalled();
   expect(latest).toHaveBeenCalledTimes(1);
 });
+
+it("labels initial analysis as Analyze recording and Analyzing recording…", async () => {
+  vi.useFakeTimers();
+  const onComplete = vi.fn();
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(response({ status: "idle" }))
+    .mockResolvedValueOnce(
+      response({ status: "running", stage: "Extracting topics" }),
+    )
+    .mockResolvedValueOnce(
+      response({ status: "completed", analysis_id: "initial" }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  await act(async () => {
+    render(
+      <EvidencePreparation
+        apiUrl=""
+        datasetId="local:bag.mcap"
+        needsInitialAnalysis
+        onComplete={onComplete}
+      />,
+    );
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Analyze recording" }));
+  });
+  expect(
+    screen.getByRole("button", { name: "Analyzing recording…" }),
+  ).toBeDisabled();
+  expect(screen.getByRole("status")).toHaveTextContent("Extracting topics");
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(onComplete).toHaveBeenCalledTimes(1);
+});

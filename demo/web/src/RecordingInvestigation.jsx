@@ -7,8 +7,11 @@ import "./RecordingInvestigation.css";
 async function get(url, signal) {
   const response = await fetch(url, { signal });
   const body = await response.json();
-  if (!response.ok)
-    throw new Error(body.detail || "Recorded evidence is unavailable");
+  if (!response.ok) {
+    const error = new Error(body.detail || "Recorded evidence is unavailable");
+    error.status = response.status;
+    throw error;
+  }
   return body;
 }
 const number = (value) =>
@@ -207,12 +210,16 @@ export default function RecordingInvestigation({
   apiUrl,
   active,
   datasetId,
+  recordingStatus,
   onEvidenceRebuilt,
 }) {
   const selected = datasetId;
   const [detail, setDetail] = useState(null);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
+  const [notAnalyzed, setNotAnalyzed] = useState(
+    recordingStatus === "not_analyzed",
+  );
   const [window, setWindow] = useState(null);
   const [draft, setDraft] = useState([0, 10]);
   const [cursor, setCursor] = useState(0);
@@ -259,6 +266,7 @@ export default function RecordingInvestigation({
     setCursor(0);
     setPlots([]);
     setError("");
+    setNotAnalyzed(false);
     setCaseId("");
     clearIncident();
   }
@@ -269,6 +277,10 @@ export default function RecordingInvestigation({
 
   useEffect(() => {
     if (!active || !selected) return;
+    if (recordingStatus === "not_analyzed" && refresh === 0) {
+      setNotAnalyzed(true);
+      return;
+    }
     const controller = new AbortController();
     get(
       `${apiUrl}/api/investigations/${encodeURIComponent(selected)}`,
@@ -285,6 +297,7 @@ export default function RecordingInvestigation({
         if (loadedAnalysis.current === identity) return;
         resetEvidence();
         loadedAnalysis.current = identity;
+        setNotAnalyzed(false);
         setDetail(body);
         const bounds = [0, body.duration_s];
         setDraft(bounds);
@@ -294,11 +307,15 @@ export default function RecordingInvestigation({
       .catch((reason) => {
         if (!controller.signal.aborted) {
           resetEvidence();
-          setError(reason.message);
+          if (reason.status === 404) {
+            setNotAnalyzed(true);
+          } else {
+            setError(reason.message);
+          }
         }
       });
     return () => controller.abort();
-  }, [selected, apiUrl, active, refresh]);
+  }, [selected, apiUrl, active, refresh, recordingStatus]);
 
   useEffect(() => {
     if (!incidentId || !detail || detail.dataset_id !== selected) return;
@@ -440,6 +457,8 @@ export default function RecordingInvestigation({
         .slice(0, 6)
         .sort((a, b) => a.t - b.t)
     : [];
+  const needsInitialAnalysis =
+    notAnalyzed || (recordingStatus === "not_analyzed" && !detail);
   return (
     <div className="recording-investigation">
       <div className="recording-heading">
@@ -455,6 +474,7 @@ export default function RecordingInvestigation({
             key={`${apiUrl}:${selected}`}
             apiUrl={apiUrl}
             datasetId={selected}
+            needsInitialAnalysis={needsInitialAnalysis}
             onComplete={evidenceRebuilt}
           />
         )}
@@ -466,7 +486,16 @@ export default function RecordingInvestigation({
             " Use Rebuild evidence to analyze this recording again."}
         </p>
       )}
-      {selected && !detail && !error && (
+      {selected && notAnalyzed && !detail && !error && (
+        <section className="recording-empty" role="status">
+          <h3>Recording not analyzed yet</h3>
+          <p>
+            Run offline analysis to extract topic signals, detect sensor and
+            timing incidents, and inspect recorded samples.
+          </p>
+        </section>
+      )}
+      {selected && !detail && !error && !notAnalyzed && (
         <p role="status">Loading recording evidence…</p>
       )}
       {!selected && !error && (
@@ -501,6 +530,10 @@ export default function RecordingInvestigation({
               )}
               <RecordingIncidentExplanation
                 incident={incident}
+                apiUrl={apiUrl}
+                datasetId={selected}
+                analysisId={detail.analysis_id}
+                originNs={detail.origin_ns}
                 onMembers={setMemberOffset}
                 onInspect={(ref) => {
                   setEvidenceTarget(ref);

@@ -12,7 +12,18 @@ export function remember(key, value) {
     /* Storage may be disabled. */
   }
 }
-export const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+export function resolveApiUrl(
+  env = import.meta.env,
+  location = typeof window !== "undefined" ? window.location : undefined,
+) {
+  if (env?.VITE_API_URL) return env.VITE_API_URL;
+  if (env?.MODE === "test") return "http://localhost:8000";
+  if (location && (location.port === "3000" || location.port === "5173")) {
+    return "http://localhost:8000";
+  }
+  return "";
+}
+export const API_URL = resolveApiUrl();
 export const CONNECTION_ERROR =
   "Telemetry API unavailable. Keep the stack running; this view will reconnect automatically.";
 

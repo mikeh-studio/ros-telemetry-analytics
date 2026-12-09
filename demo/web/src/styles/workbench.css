@@ -3635,3 +3635,15 @@ footer {
     margin: 0;
   }
 }
+.workbench-theme .header-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.workbench-theme .offline-badge {
+  color: #77d6d0;
+  border-color: #3a6c6f;
+}
+.workbench-theme .workspace-tabs button.tab-offline:not([aria-selected="true"]) {
+  opacity: 0.65;
+}

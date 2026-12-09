@@ -14,7 +14,7 @@ import {
 } from "./workbenchConfig";
 
 // Owns replay connection, catalog selection, upload and authority state.
-export default function useWorkbenchState() {
+export default function useWorkbenchState({ onUploaded } = {}) {
   const [snapshot, setSnapshot] = useState(EMPTY);
   const [scenario, setScenario] = useState("clean");
   const [rate, setRate] = useState(1);
@@ -104,7 +104,11 @@ export default function useWorkbenchState() {
     loadDatasets().catch((reason) => setCatalogNotice(reason.message));
   }, [loadDatasets]);
 
+  const isOffline = readinessLoaded && readiness.mode === "offline";
+  const streamingEnabled = readinessLoaded && !isOffline;
+
   useEffect(() => {
+    if (!streamingEnabled) return;
     refresh().catch((reason) => setError(reason.message));
     let events;
     let reconnectTimer;
@@ -153,9 +157,10 @@ export default function useWorkbenchState() {
       window.clearTimeout(reconnectTimer);
       events?.close();
     };
-  }, [applySnapshot, refresh]);
+  }, [applySnapshot, refresh, streamingEnabled]);
 
   useEffect(() => {
+    if (!streamingEnabled) return;
     const load = () =>
       fetch(`${API_URL}/api/flink/summary`)
         .then((response) =>
@@ -166,7 +171,7 @@ export default function useWorkbenchState() {
     load();
     const interval = window.setInterval(load, 5000);
     return () => window.clearInterval(interval);
-  }, []);
+  }, [streamingEnabled]);
 
   useEffect(() => {
     setLocalization(EMPTY_LOCALIZATION);
@@ -189,29 +194,50 @@ export default function useWorkbenchState() {
       }
     };
     load();
-    const interval = window.setInterval(load, 10_000);
+    const interval = isOffline ? null : window.setInterval(load, 10_000);
     return () => {
       controller.abort();
-      window.clearInterval(interval);
+      if (interval !== null) window.clearInterval(interval);
     };
-  }, [selectedDatasetId]);
+  }, [selectedDatasetId, isOffline]);
 
   useEffect(() => {
-    const load = () =>
+    let cancelled = false;
+    fetch(`${API_URL}/api/health`)
+      .then((response) => response.json())
+      .then((result) => {
+        if (cancelled) return;
+        setReadiness(result);
+        setReadinessLoaded(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setReadiness(EMPTY_READINESS);
+        setReadinessLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!streamingEnabled) return;
+    let cancelled = false;
+    const poll = () =>
       fetch(`${API_URL}/api/health`)
         .then((response) => response.json())
         .then((result) => {
-          setReadiness(result);
-          setReadinessLoaded(true);
+          if (!cancelled) setReadiness(result);
         })
         .catch(() => {
-          setReadiness(EMPTY_READINESS);
-          setReadinessLoaded(true);
+          if (!cancelled) setReadiness(EMPTY_READINESS);
         });
-    load();
-    const interval = window.setInterval(load, 2000);
-    return () => window.clearInterval(interval);
-  }, []);
+    const interval = window.setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [streamingEnabled]);
 
   useEffect(() => {
     if (scenario === "camera-dropout" && rate !== 1) setRate(1);
@@ -336,6 +362,7 @@ export default function useWorkbenchState() {
     ) && !snapshot.completion?.verified;
 
   function tabAvailability(view) {
+    if (view === "health" && isOffline) return "Offline mode";
     const state = capability(selectedDataset, view);
     if (state === "loading") return "Loading";
     if (view === "health") {
@@ -361,6 +388,7 @@ export default function useWorkbenchState() {
         ready: "Ready",
         limited: "Limited coverage",
         stale: "Needs refresh",
+        not_analyzed: "Not analyzed",
         not_installed: "Not installed",
       }[state] || "Analysis not prepared"
     );
@@ -418,6 +446,7 @@ export default function useWorkbenchState() {
       chooseDataset(payload.dataset_id);
       setScenario("clean");
       uploadDialog.current.close();
+      onUploaded?.(payload);
     } catch (reason) {
       setUploadError(reason.message);
       setError(reason.message);
@@ -437,6 +466,7 @@ export default function useWorkbenchState() {
     connected,
     flink,
     readiness,
+    isOffline,
     localization,
     selectedDatasetId,
     uploading,

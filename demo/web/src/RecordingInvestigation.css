@@ -364,3 +364,28 @@
   font-size: 0.85rem;
   overflow-wrap: anywhere;
 }
+.recording-empty {
+  margin: 1.5rem 0;
+  padding: 20px 24px;
+  border: 1px solid #3b4b50;
+  border-left: 3px solid #63c4bd;
+  border-radius: 6px;
+  background: var(--surface, #101519);
+}
+.recording-empty h3 {
+  margin: 0 0 8px;
+}
+.recording-incident-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 12px;
+}
+.recording-incident-actions a.text-action {
+  display: inline-flex;
+  align-items: center;
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 5px;
+}

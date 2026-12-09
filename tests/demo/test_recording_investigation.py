@@ -292,3 +292,194 @@ def test_router_forwards_upload_dir_and_dynamic_local_roots(tmp_path: Path, monk
         "upload_dir": upload_dir,
         "local_roots": (root_a, root_b),
     }
+
+
+def test_incident_clip_endpoint_exports_mcap_and_maps_errors(
+    tmp_path: Path, monkeypatch, write_serialized_bag
+):
+    import io
+
+    from mcap.reader import make_reader
+    from rosbags.rosbag2 import StoragePlugin
+    from rosbags.typesys import Stores, get_typestore
+
+    from ros_telemetry_analytics.clip_export import ClipLimitError
+    from ros_telemetry_analytics.discovery import discover_bags
+    from ros_telemetry_analytics.reader import open_bag
+
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    StringMsg = typestore.types["std_msgs/msg/String"]
+    base_ns = 10_000_000_000
+    bag_dir = write_serialized_bag(
+        tmp_path / "sample_mcap",
+        [("/chatter", StringMsg(data=f"msg-{i}"), base_ns + i * 1_000_000_000) for i in range(6)],
+        StoragePlugin.MCAP,
+    )
+    source_mcap = next(bag_dir.glob("*.mcap"))
+
+    analysis_id = "a" * 32
+    metadata = {
+        "analysis_id": analysis_id,
+        "analysis_path": "analysis",
+        "origin_ns": str(base_ns),
+        "source_input": str(source_mcap),
+    }
+
+    def fake_load(root, output, dataset_id, req_analysis_id=None, **_kwargs):
+        if dataset_id == "unknown":
+            raise KeyError(dataset_id)
+        if req_analysis_id != analysis_id:
+            raise ValueError("Analysis changed")
+        return tmp_path, metadata
+
+    def fake_incident_detail(directory, meta, incident_id, member_offset, member_limit):
+        if incident_id == "missing":
+            raise KeyError("Unknown recording incident")
+        if incident_id == "from-seconds":
+            return {
+                "incident_id": incident_id,
+                "start_s": 2.0,
+                "end_s": 3.0,
+            }
+        return {
+            "incident_id": incident_id,
+            "start_timestamp_ns": str(base_ns + 2_000_000_000),
+            "end_timestamp_ns": str(base_ns + 3_000_000_000),
+            "start_s": 2.0,
+            "end_s": 3.0,
+        }
+
+    monkeypatch.setattr(evidence, "load_bundle", fake_load)
+    monkeypatch.setattr(evidence, "incident_detail", fake_incident_detail)
+    monkeypatch.setattr(
+        evidence,
+        "resolve_specs",
+        lambda *_args, **_kwargs: {
+            "sample": {"input": str(source_mcap)},
+            "missing_file": {"input": str(tmp_path / "gone.mcap")},
+        },
+    )
+
+    app = FastAPI()
+    app.include_router(router(tmp_path, tmp_path / "evidence"))
+
+    def get(path: str, params=None):
+        async def call():
+            messages = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                messages.append(message)
+
+            await app(
+                {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode(),
+                    "query_string": urlencode(params or {}).encode(),
+                    "headers": [],
+                    "client": ("test", 123),
+                    "server": ("test", 80),
+                    "root_path": "",
+                },
+                receive,
+                send,
+            )
+            raw_headers = {
+                key.decode("latin1").lower(): value.decode("latin1")
+                for key, value in messages[0].get("headers", [])
+            }
+            return SimpleNamespace(
+                status_code=messages[0]["status"],
+                headers=raw_headers,
+                content=b"".join(m.get("body", b"") for m in messages),
+            )
+
+        return asyncio.run(call())
+
+    resp = get(
+        "/api/investigations/sample/incidents/inc-1/clip",
+        params={"analysis_id": analysis_id, "pad_s": 1.0},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/octet-stream"
+    assert resp.headers["content-disposition"] == 'attachment; filename="sample_inc-1.mcap"'
+    assert resp.headers["x-clip-start-ns"] == str(base_ns + 1_000_000_000)
+    assert resp.headers["x-clip-end-ns"] == str(base_ns + 4_000_000_000)
+    assert resp.headers["x-clip-message-count"] == "4"
+
+    mcap_reader = make_reader(io.BytesIO(resp.content))
+    assert len(list(mcap_reader.iter_messages())) == 4
+
+    exported_file = tmp_path / "downloaded_clip.mcap"
+    exported_file.write_bytes(resp.content)
+    (source,) = discover_bags([exported_file])
+    with open_bag(source) as bag_reader:
+        assert [
+            bag_reader.deserialize(raw, conn.msgtype).data
+            for conn, _ts, raw in bag_reader.messages()
+        ] == ["msg-1", "msg-2", "msg-3", "msg-4"]
+
+    # Fallback to origin_ns + start_s/end_s when start_timestamp_ns is absent
+    resp_s = get(
+        "/api/investigations/sample/incidents/from-seconds/clip",
+        params={"analysis_id": analysis_id, "pad_s": 0.0},
+    )
+    assert resp_s.status_code == 200
+    assert resp_s.headers["x-clip-message-count"] == "2"
+
+    # Error mappings: 404 unknown dataset/incident/missing source, 409 stale, 422 invalid pad_s
+    assert (
+        get(
+            "/api/investigations/unknown/incidents/inc-1/clip",
+            params={"analysis_id": analysis_id},
+        ).status_code
+        == 404
+    )
+    assert (
+        get(
+            "/api/investigations/sample/incidents/missing/clip",
+            params={"analysis_id": analysis_id},
+        ).status_code
+        == 404
+    )
+    assert (
+        get(
+            "/api/investigations/missing_file/incidents/inc-1/clip",
+            params={"analysis_id": analysis_id},
+        ).status_code
+        == 404
+    )
+    assert (
+        get(
+            "/api/investigations/sample/incidents/inc-1/clip",
+            params={"analysis_id": "b" * 32},
+        ).status_code
+        == 409
+    )
+    assert (
+        get(
+            "/api/investigations/sample/incidents/inc-1/clip",
+            params={"analysis_id": analysis_id, "pad_s": 31.0},
+        ).status_code
+        == 422
+    )
+
+    # ClipLimitError -> 413
+    monkeypatch.setattr(
+        recording_investigation,
+        "export_incident_clip",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ClipLimitError("clip too large")),
+    )
+    assert (
+        get(
+            "/api/investigations/sample/incidents/inc-1/clip",
+            params={"analysis_id": analysis_id},
+        ).status_code
+        == 413
+    )

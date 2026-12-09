@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import DatasetContext, {
   capability,
   AnalysisUnavailable,
@@ -13,8 +14,14 @@ import useWorkspaceView from "./useWorkspaceView";
 import { API_URL, EMPTY_LOCALIZATION } from "./workbenchConfig";
 
 export default function App() {
-  const [activeView, setActiveView] = useWorkspaceView();
-  const state = useWorkbenchState();
+  const onUploadedRef = useRef(null);
+  const state = useWorkbenchState({
+    onUploaded: () => onUploadedRef.current?.(),
+  });
+  const [activeView, setActiveView] = useWorkspaceView(state.isOffline);
+  onUploadedRef.current = () => {
+    if (state.isOffline) setActiveView("recordings");
+  };
   const {
     tabAvailability,
     availableDatasets,
@@ -30,12 +37,15 @@ export default function App() {
     selectedDatasetId,
     localization,
     refreshEvidenceCatalog,
+    isOffline,
   } = state;
+  const recordingCapability = capability(selectedDataset, "recordings");
   return (
     <WorkbenchShell
       activeView={activeView}
       setActiveView={setActiveView}
       tabAvailability={tabAvailability}
+      offlineMode={isOffline}
       dialog={
         <UploadRecordingDialog
           dialogRef={uploadDialog}
@@ -133,13 +143,14 @@ export default function App() {
         hidden={activeView !== "recordings"}
       >
         {["ready", "limited", "stale", "not_analyzed"].includes(
-          capability(selectedDataset, "recordings"),
+          recordingCapability,
         ) ? (
           <RecordingInvestigation
             key={selectedDatasetId}
             datasetId={selectedDatasetId}
             apiUrl={API_URL}
             active={activeView === "recordings"}
+            recordingStatus={recordingCapability}
             onEvidenceRebuilt={refreshEvidenceCatalog}
           />
         ) : (

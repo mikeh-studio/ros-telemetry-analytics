@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ros_telemetry_analytics.assets import download_asset, load_asset_config
 from ros_telemetry_analytics.config import DEFAULT_CONFIG_PATH, load_pipeline_config
+from ros_telemetry_analytics.diff import compare_recordings
 from ros_telemetry_analytics.discovery import discover_bags
 from ros_telemetry_analytics.localization_eval import (
     LocalizationEvalConfig,
@@ -137,6 +138,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Built frontend directory containing index.html (auto-detects demo/web/dist).",
     )
+
+    diff_parser = subparsers.add_parser(
+        "diff",
+        help="Compare baseline and candidate ROS recordings or analyzed bag directories.",
+    )
+    diff_parser.add_argument("--baseline", type=_path, required=True)
+    diff_parser.add_argument("--candidate", type=_path, required=True)
+    diff_parser.add_argument("--output", type=_path, default=None)
+    diff_parser.add_argument("--config", type=_path, default=None)
+    diff_parser.add_argument("--rate-drop-ratio", type=float, default=0.2)
+    diff_parser.add_argument("--gap-increase-ratio", type=float, default=1.5)
     return parser
 
 
@@ -195,6 +207,33 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve":
         return _serve(args)
+
+    if args.command == "diff":
+        try:
+            diff_result = compare_recordings(
+                args.baseline,
+                args.candidate,
+                config_path=args.config,
+                output_dir=args.output,
+                rate_drop_ratio_warn=args.rate_drop_ratio,
+                gap_increase_ratio_warn=args.gap_increase_ratio,
+            )
+        except (ValueError, OSError) as error:
+            logging.error("Recording diff failed: %s", error)
+            print(
+                json.dumps(
+                    {"status": "INVALID", "reasons": [str(error)], "counts": {}},
+                    indent=2,
+                )
+            )
+            return 2
+        print(
+            json.dumps(
+                {key: diff_result[key] for key in ("status", "reasons", "counts")},
+                indent=2,
+            )
+        )
+        return {"PASS": 0, "REGRESSION": 1, "INVALID": 2}.get(diff_result["status"], 2)
 
     if args.command == "evaluate-navigation":
         try:

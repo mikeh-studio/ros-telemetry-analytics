@@ -1,0 +1,434 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import jsonschema
+import polars as pl
+import pytest
+from rosbags.rosbag2 import StoragePlugin
+from rosbags.typesys import Stores, get_typestore
+
+from ros_telemetry_analytics.analysis import TOPIC_HEALTH_SCHEMA
+from ros_telemetry_analytics.diff import compare_recordings, render_diff_markdown
+from ros_telemetry_analytics.domain_analysis import EVENT_SCHEMA, METRIC_SCHEMA
+
+SCHEMA_PATH = Path(__file__).resolve().parents[1] / "schemas" / "bag-diff-v1.schema.json"
+
+
+def _validator() -> jsonschema.Draft202012Validator:
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    return jsonschema.Draft202012Validator(schema)
+
+
+def _write_analyzed_dir(
+    directory: Path,
+    *,
+    bag_id: str,
+    topics: list[dict],
+    domain_metrics: list[dict] | None = None,
+    anomalies: list[dict] | None = None,
+    health_status: str = "ok",
+    domain_status: str = "ok",
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "schema_version": 1,
+        "pipeline_status": "success",
+        "bag_id": bag_id,
+        "source_path": f"/data/{bag_id}.mcap",
+        "message_count": sum(int(row["message_count"]) for row in topics),
+        "topic_count": len(topics),
+        "health_status": health_status,
+        "domain_analysis": {"status": domain_status, "event_count": len(anomalies or [])},
+    }
+    (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    topic_rows = [
+        {
+            "bag_id": bag_id,
+            "topic": row["topic"],
+            "message_count": row["message_count"],
+            "first_timestamp_ns": 1_000_000_000 if row["message_count"] else None,
+            "last_timestamp_ns": 2_000_000_000 if row["message_count"] else None,
+            "duration_s": 1.0 if row["message_count"] else None,
+            "mean_rate_hz": row.get("mean_rate_hz"),
+            "expected_rate_hz": row.get("expected_rate_hz"),
+            "rate_ratio": row.get("rate_ratio"),
+            "max_inter_message_gap_s": row.get("max_inter_message_gap_s"),
+            "p95_inter_message_gap_s": row.get("max_inter_message_gap_s"),
+            "gap_threshold_s": None,
+            "gap_event_count": 0,
+            "estimated_dropped_messages": 0,
+            "status": row.get("status", "ok"),
+        }
+        for row in topics
+    ]
+    (
+        pl.DataFrame(topic_rows, schema=TOPIC_HEALTH_SCHEMA)
+        if topic_rows
+        else pl.DataFrame(schema=TOPIC_HEALTH_SCHEMA)
+    ).write_parquet(directory / "topic_health.parquet")
+
+    metric_rows = [
+        {
+            "bag_id": bag_id,
+            "domain": row["domain"],
+            "topic": row["topic"],
+            "metric": row["metric"],
+            "value": row["value"],
+            "unit": row.get("unit", ""),
+            "status": row.get("status", "ok"),
+            "detail": row.get("detail", ""),
+        }
+        for row in (domain_metrics or [])
+    ]
+    (
+        pl.DataFrame(metric_rows, schema=METRIC_SCHEMA)
+        if metric_rows
+        else pl.DataFrame(schema=METRIC_SCHEMA)
+    ).write_parquet(directory / "domain_metrics.parquet")
+
+    event_rows = [
+        {
+            "bag_id": bag_id,
+            "domain": row.get("domain", "odometry"),
+            "topic": row["topic"],
+            "start_timestamp_ns": row.get("start_timestamp_ns", 1_000_000_000),
+            "end_timestamp_ns": row.get("end_timestamp_ns", 1_100_000_000),
+            "severity": row["severity"],
+            "event_type": row["event_type"],
+            "observed_value": row.get("observed_value", 1.0),
+            "threshold": row.get("threshold", 0.5),
+            "unit": row.get("unit", "m"),
+            "detail": row.get("detail", ""),
+        }
+        for row in (anomalies or [])
+    ]
+    (
+        pl.DataFrame(event_rows, schema=EVENT_SCHEMA)
+        if event_rows
+        else pl.DataFrame(schema=EVENT_SCHEMA)
+    ).write_parquet(directory / "anomaly_events.parquet")
+    return directory
+
+
+def test_compare_identical_analyzed_dirs_passes_and_validates_schema(tmp_path: Path) -> None:
+    topics = [
+        {
+            "topic": "/odom",
+            "message_count": 50,
+            "mean_rate_hz": 50.0,
+            "max_inter_message_gap_s": 0.022,
+            "status": "ok",
+        },
+        {
+            "topic": "/imu",
+            "message_count": 100,
+            "mean_rate_hz": 100.0,
+            "max_inter_message_gap_s": 0.012,
+            "status": "ok",
+        },
+    ]
+    metrics = [
+        {
+            "domain": "odometry",
+            "topic": "/odom",
+            "metric": "distance_traveled",
+            "value": 12.5,
+            "unit": "m",
+            "status": "ok",
+        }
+    ]
+    base = _write_analyzed_dir(
+        tmp_path / "base", bag_id="base", topics=topics, domain_metrics=metrics
+    )
+    cand = _write_analyzed_dir(
+        tmp_path / "cand",
+        bag_id="cand",
+        topics=[
+            *topics,
+            {
+                "topic": "/diagnostics",
+                "message_count": 10,
+                "mean_rate_hz": 10.0,
+                "max_inter_message_gap_s": 0.1,
+                "status": "ok",
+            },
+        ],
+        domain_metrics=metrics,
+    )
+    out = tmp_path / "diff_out"
+
+    result = compare_recordings(base, cand, output_dir=out)
+
+    assert result["schema_version"] == 1
+    assert result["status"] == "PASS"
+    assert result["reasons"] == []
+    assert result["topics"]["missing_in_candidate"] == []
+    assert result["topics"]["added_in_candidate"] == ["/diagnostics"]
+    assert result["counts"]["regressed_topics"] == 0
+
+    diff_json = json.loads((out / "diff.json").read_text(encoding="utf-8"))
+    _validator().validate(diff_json)
+
+    markdown = (out / "diff_report.md").read_text(encoding="utf-8")
+    assert "**PASS**" in markdown
+    assert "## Summary" in markdown
+
+
+def test_compare_detects_missing_rate_gap_status_anomaly_and_metric_regressions(
+    tmp_path: Path,
+) -> None:
+    base = _write_analyzed_dir(
+        tmp_path / "base",
+        bag_id="base",
+        topics=[
+            {
+                "topic": "/camera",
+                "message_count": 30,
+                "mean_rate_hz": 30.0,
+                "max_inter_message_gap_s": 0.035,
+                "status": "ok",
+            },
+            {
+                "topic": "/zeroed",
+                "message_count": 20,
+                "mean_rate_hz": 20.0,
+                "max_inter_message_gap_s": 0.05,
+                "status": "ok",
+            },
+            {
+                "topic": "/lidar",
+                "message_count": 40,
+                "mean_rate_hz": 20.0,
+                "max_inter_message_gap_s": 0.05,
+                "status": "ok",
+            },
+            {
+                "topic": "/odom",
+                "message_count": 50,
+                "mean_rate_hz": 50.0,
+                "max_inter_message_gap_s": 0.02,
+                "status": "warn",
+            },
+        ],
+        domain_metrics=[
+            {
+                "domain": "odometry",
+                "topic": "/odom",
+                "metric": "max_pose_jump",
+                "value": 0.2,
+                "unit": "m",
+                "status": "ok",
+            },
+            {
+                "domain": "images",
+                "topic": "/camera",
+                "metric": "mean_depth",
+                "value": float("nan"),
+                "unit": "m",
+                "status": "ok",
+            },
+        ],
+        anomalies=[
+            {"topic": "/odom", "event_type": "pose_jump", "severity": "warn"},
+            {"topic": "/imu", "event_type": "accel_spike", "severity": "warn"},
+        ],
+    )
+    cand = _write_analyzed_dir(
+        tmp_path / "cand",
+        bag_id="cand",
+        topics=[
+            # /camera completely absent -> missing_in_candidate
+            {
+                "topic": "/zeroed",
+                "message_count": 0,
+                "mean_rate_hz": None,
+                "max_inter_message_gap_s": None,
+                "status": "error",
+            },
+            {
+                "topic": "/lidar",
+                "message_count": 25,
+                "mean_rate_hz": 12.0,  # 40% drop > 20%
+                "max_inter_message_gap_s": 0.14,  # 140ms > 50ms * 1.5 and delta 90ms >= 25ms
+                "status": "ok",
+            },
+            {
+                "topic": "/odom",
+                "message_count": 50,
+                "mean_rate_hz": 50.0,
+                "max_inter_message_gap_s": 0.02,
+                "status": "error",  # degraded warn -> error
+            },
+        ],
+        domain_metrics=[
+            {
+                "domain": "odometry",
+                "topic": "/odom",
+                "metric": "max_pose_jump",
+                "value": 1.8,
+                "unit": "m",
+                "status": "warn",  # degraded ok -> warn
+            },
+            {
+                "domain": "images",
+                "topic": "/camera",
+                "metric": "mean_depth",
+                "value": None,
+                "unit": "m",
+                "status": "ok",
+            },
+        ],
+        anomalies=[
+            {"topic": "/odom", "event_type": "pose_jump", "severity": "warn"},
+            {"topic": "/odom", "event_type": "pose_jump", "severity": "warn"},
+            {"topic": "/lidar", "event_type": "empty_scan", "severity": "error"},
+        ],
+    )
+    out = tmp_path / "diff_out"
+    result = compare_recordings(base, cand, output_dir=out)
+
+    assert result["status"] == "REGRESSION"
+    assert result["topics"]["missing_in_candidate"] == ["/camera", "/zeroed"]
+
+    matched_by_topic = {row["topic"]: row for row in result["topics"]["matched"]}
+    assert matched_by_topic["/lidar"]["regressed"] is True
+    assert matched_by_topic["/lidar"]["rate_delta_ratio"] == pytest.approx(-0.4)
+    assert matched_by_topic["/lidar"]["gap_ratio"] == pytest.approx(2.8)
+    assert matched_by_topic["/odom"]["regressed"] is True
+    assert any("status degraded" in reason for reason in matched_by_topic["/odom"]["reasons"])
+
+    assert result["anomalies"]["baseline_total"] == 2
+    assert result["anomalies"]["candidate_total"] == 3
+    assert result["anomalies"]["net_delta"] == 1
+    assert len(result["anomalies"]["new_anomalies"]) == 2
+    assert result["anomalies"]["resolved_anomalies"] == [
+        {
+            "topic": "/imu",
+            "event_type": "accel_spike",
+            "severity": "warn",
+            "baseline_count": 1,
+            "candidate_count": 0,
+            "delta": -1,
+        }
+    ]
+
+    metrics_by_key = {
+        (row["domain"], row["topic"], row["metric_name"]): row for row in result["domain_metrics"]
+    }
+    assert metrics_by_key[("odometry", "/odom", "max_pose_jump")]["status_degraded"] is True
+    assert metrics_by_key[("odometry", "/odom", "max_pose_jump")]["delta"] == pytest.approx(1.6)
+    # NaN / None handled safely without NaN in JSON
+    nan_metric = metrics_by_key[("images", "/camera", "mean_depth")]
+    assert nan_metric["baseline_value"] is None
+    assert nan_metric["candidate_value"] is None
+    assert nan_metric["delta"] is None
+
+    diff_text = (out / "diff.json").read_text(encoding="utf-8")
+    assert "NaN" not in diff_text
+    _validator().validate(json.loads(diff_text))
+
+    md = render_diff_markdown(result)
+    assert "**REGRESSION**" in md
+    assert "## Missing Topics" in md
+    assert "## Regressed Topics" in md
+    assert "## New or Increased Anomalies" in md
+    assert "## Degraded Domain Metrics" in md
+    assert "/camera" in md
+    assert "/lidar" in md
+
+
+def test_compare_ignores_tiny_jitter_gap_below_min_gap_increase_ms(tmp_path: Path) -> None:
+    base = _write_analyzed_dir(
+        tmp_path / "base",
+        bag_id="base",
+        topics=[
+            {
+                "topic": "/imu",
+                "message_count": 100,
+                "mean_rate_hz": 500.0,
+                "max_inter_message_gap_s": 0.002,  # 2 ms
+                "status": "ok",
+            }
+        ],
+    )
+    cand = _write_analyzed_dir(
+        tmp_path / "cand",
+        bag_id="cand",
+        topics=[
+            {
+                "topic": "/imu",
+                "message_count": 100,
+                "mean_rate_hz": 495.0,
+                "max_inter_message_gap_s": 0.004,  # 4 ms -> 2.0x > 1.5x, but delta 2ms < 25ms
+                "status": "ok",
+            }
+        ],
+    )
+
+    result = compare_recordings(base, cand)
+    assert result["status"] == "PASS"
+    assert result["topics"]["matched"][0]["gap_ratio"] == pytest.approx(2.0)
+    assert result["topics"]["matched"][0]["regressed"] is False
+
+
+def test_compare_raw_ros_recordings_end_to_end(tmp_path: Path, write_serialized_bag) -> None:
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    StringMsg = typestore.types["std_msgs/msg/String"]
+
+    base_bag = write_serialized_bag(
+        tmp_path / "baseline_bag",
+        [("/chatter", StringMsg(data=f"m{i}"), 1_000_000_000 + i * 50_000_000) for i in range(20)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    # Candidate bag has a big 200ms gap and lower rate -> REGRESSION
+    cand_timestamps = [1_000_000_000 + i * 100_000_000 for i in range(10)]
+    cand_timestamps[-1] += 250_000_000
+    cand_bag = write_serialized_bag(
+        tmp_path / "candidate_bag",
+        [("/chatter", StringMsg(data=f"m{i}"), ts) for i, ts in enumerate(cand_timestamps)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+
+    out = tmp_path / "raw_diff"
+    result = compare_recordings(base_bag, cand_bag, output_dir=out)
+
+    assert result["baseline"]["input_kind"] == "raw_recording"
+    assert result["candidate"]["input_kind"] == "raw_recording"
+    assert result["status"] == "REGRESSION"
+    assert result["topics"]["matched"][0]["regressed"] is True
+    _validator().validate(json.loads((out / "diff.json").read_text(encoding="utf-8")))
+
+
+def test_compare_rejects_invalid_inputs_and_thresholds(tmp_path: Path, write_bag) -> None:
+    valid = _write_analyzed_dir(tmp_path / "valid", bag_id="ok", topics=[])
+
+    with pytest.raises(ValueError, match="does not exist"):
+        compare_recordings(tmp_path / "missing", valid)
+
+    incomplete = tmp_path / "incomplete"
+    incomplete.mkdir()
+    (incomplete / "summary.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required artifact"):
+        compare_recordings(incomplete, valid)
+
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="exactly 1 ROS recording"):
+        compare_recordings(empty_dir, valid)
+
+    multi_dir = tmp_path / "multi_dir"
+    write_bag(multi_dir / "bag1", [("/a", "std_msgs/msg/String", 1_000_000_000)])
+    write_bag(multi_dir / "bag2", [("/a", "std_msgs/msg/String", 1_000_000_000)])
+    with pytest.raises(ValueError, match="exactly 1 ROS recording"):
+        compare_recordings(multi_dir, valid)
+
+    with pytest.raises(ValueError, match="rate_drop_ratio_warn"):
+        compare_recordings(valid, valid, rate_drop_ratio_warn=-0.1)
+    with pytest.raises(ValueError, match="gap_increase_ratio_warn"):
+        compare_recordings(valid, valid, gap_increase_ratio_warn=0.0)
+    with pytest.raises(ValueError, match="min_gap_increase_ms"):
+        compare_recordings(valid, valid, min_gap_increase_ms=float("nan"))

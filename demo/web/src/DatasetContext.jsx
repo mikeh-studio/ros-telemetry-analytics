@@ -25,7 +25,7 @@ export function AnalysisUnavailable({ dataset, view }) {
       "No localization evaluation is attached to this dataset. Compatible estimates, reference data and evaluation inputs are required.",
     recordings:
       dataset?.source === "user_upload"
-        ? "Your upload is available for replay. Sensor evidence has not been prepared; uploading does not automatically create an investigation."
+        ? "Your upload is available for replay. Sensor evidence has not been prepared yet."
         : "Prepared sensor evidence is not available for this dataset.",
     health: "This dataset does not contain an available replayable recording.",
   };
@@ -101,11 +101,14 @@ export default function DatasetContext({
         </p>
         <div className="dataset-facts">
           {(selected?.source === "user_upload" ||
+            selected?.source === "local_filesystem" ||
             selected?.source === "built_in") && (
             <span>
               {selected.source === "user_upload"
                 ? "User upload"
-                : "Controlled synthetic demo"}
+                : selected.source === "local_filesystem"
+                  ? "Local recording"
+                  : "Controlled synthetic demo"}
             </span>
           )}
           <span>
@@ -137,7 +140,9 @@ export default function DatasetContext({
         <p>
           {(selected?.source === "user_upload"
             ? "User upload"
-            : selected?.role || selected?.source || "Unknown origin"
+            : selected?.source === "local_filesystem"
+              ? "Local recording"
+              : selected?.role || selected?.source || "Unknown origin"
           ).replaceAll("_", " ")}
           {selected?.size_bytes != null &&
             ` · ${(selected.size_bytes / 1048576).toFixed(1)} MB`}
@@ -149,7 +154,9 @@ export default function DatasetContext({
           {selected?.interpretation ||
             (selected?.source === "user_upload"
               ? "User-provided recording. Scene, origin and license have not been supplied."
-              : "Availability and source checks do not establish that the robot is healthy.")}
+              : selected?.source === "local_filesystem"
+                ? "Local recording mounted for offline analysis."
+                : "Availability and source checks do not establish that the robot is healthy.")}
         </p>
         <p>
           Format: {selected?.file_format || "unknown"} · License:{" "}

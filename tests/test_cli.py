@@ -244,3 +244,83 @@ def test_cli_serve_reports_missing_demo_dependencies(tmp_path: Path, monkeypatch
 
     assert cli.main(["serve"]) == 2
     assert "pip install 'ros-telemetry-analytics[demo]'" in capsys.readouterr().err
+
+
+def test_cli_diff_exit_codes_and_flag_forwarding(tmp_path: Path, monkeypatch, capsys) -> None:
+    captured: dict = {}
+
+    def fake_compare(
+        baseline: Path,
+        candidate: Path,
+        *,
+        config_path: Path | None = None,
+        output_dir: Path | None = None,
+        rate_drop_ratio_warn: float = 0.2,
+        gap_increase_ratio_warn: float = 1.5,
+    ) -> dict:
+        captured.update(
+            {
+                "baseline": baseline,
+                "candidate": candidate,
+                "config_path": config_path,
+                "output_dir": output_dir,
+                "rate_drop_ratio_warn": rate_drop_ratio_warn,
+                "gap_increase_ratio_warn": gap_increase_ratio_warn,
+            }
+        )
+        return {
+            "status": "PASS",
+            "reasons": [],
+            "counts": {"regressed_topics": 0},
+        }
+
+    monkeypatch.setattr(cli, "compare_recordings", fake_compare)
+    code = cli.main(
+        [
+            "diff",
+            "--baseline",
+            str(tmp_path / "base"),
+            "--candidate",
+            str(tmp_path / "cand"),
+            "--output",
+            str(tmp_path / "out"),
+            "--config",
+            str(tmp_path / "cfg.yaml"),
+            "--rate-drop-ratio",
+            "0.15",
+            "--gap-increase-ratio",
+            "2.0",
+        ]
+    )
+    assert code == 0
+    assert captured == {
+        "baseline": tmp_path / "base",
+        "candidate": tmp_path / "cand",
+        "config_path": tmp_path / "cfg.yaml",
+        "output_dir": tmp_path / "out",
+        "rate_drop_ratio_warn": 0.15,
+        "gap_increase_ratio_warn": 2.0,
+    }
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"status": "PASS", "reasons": [], "counts": {"regressed_topics": 0}}
+
+    monkeypatch.setattr(
+        cli,
+        "compare_recordings",
+        lambda *_args, **_kwargs: {
+            "status": "REGRESSION",
+            "reasons": ["Topic /odom: rate dropped 40.0%"],
+            "counts": {"regressed_topics": 1},
+        },
+    )
+    assert cli.main(["diff", "--baseline", "a", "--candidate", "b"]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "REGRESSION"
+
+    def fail_compare(*_args, **_kwargs):
+        raise ValueError("baseline path does not exist")
+
+    monkeypatch.setattr(cli, "compare_recordings", fail_compare)
+    assert cli.main(["diff", "--baseline", "missing", "--candidate", "b"]) == 2
+    invalid_payload = json.loads(capsys.readouterr().out)
+    assert invalid_payload["status"] == "INVALID"
+    assert "does not exist" in invalid_payload["reasons"][0]

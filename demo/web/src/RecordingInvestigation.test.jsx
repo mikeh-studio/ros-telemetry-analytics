@@ -450,3 +450,86 @@ it("removes retained evidence if revalidation reports it stale", async () => {
   );
   expect(screen.queryByRole("slider")).not.toBeInTheDocument();
 });
+
+it("shows a clean Analyze recording CTA for a not_analyzed dataset and loads evidence on completion", async () => {
+  let analyzed = false;
+  const fetch = vi.fn(async (url, options = {}) => {
+    if (url.endsWith("/preparation")) {
+      if (options.method === "POST") {
+        analyzed = true;
+        return response({ status: "completed", analysis_id: "a".repeat(32) });
+      }
+      return response({ status: "idle" });
+    }
+    if (!analyzed) {
+      return {
+        ok: false,
+        status: 404,
+        json: async () => ({ detail: "Recording has not been analyzed yet" }),
+      };
+    }
+    return response(
+      url.includes("/interval?")
+        ? {
+            ...interval("local:bag.mcap"),
+            analysis_id: "a".repeat(32),
+          }
+        : {
+            ...metadata("local:bag.mcap"),
+            analysis_id: "a".repeat(32),
+          },
+    );
+  });
+  vi.stubGlobal("fetch", fetch);
+  const onRebuilt = vi.fn();
+  render(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="local:bag.mcap"
+      recordingStatus="not_analyzed"
+      onEvidenceRebuilt={onRebuilt}
+    />,
+  );
+
+  expect(
+    await screen.findByRole("button", { name: "Analyze recording" }),
+  ).toBeEnabled();
+  expect(screen.getByText("Recording not analyzed yet")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Analyze recording" }));
+
+  expect(
+    await screen.findByRole("slider", { name: "Recorded time cursor" }),
+  ).toBeVisible();
+  expect(onRebuilt).toHaveBeenCalledTimes(1);
+  expect(
+    fetch.mock.calls.some(
+      ([url, options]) =>
+        url.includes("/api/investigations/local%3Abag.mcap/preparation") &&
+        options?.method === "POST",
+    ),
+  ).toBe(true);
+});
+
+it("treats a 404 investigation response as not analyzed instead of an error alert", async () => {
+  const fetch = vi.fn(async (url) => {
+    if (url.endsWith("/preparation")) return response({ status: "idle" });
+    return {
+      ok: false,
+      status: 404,
+      json: async () => ({ detail: "No prepared evidence" }),
+    };
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(
+    <RecordingInvestigation apiUrl="" active datasetId="upload:new.bag" />,
+  );
+
+  expect(await screen.findByText("Recording not analyzed yet")).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Analyze recording" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});

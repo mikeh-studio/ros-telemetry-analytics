@@ -1,0 +1,219 @@
+"""Export bounded incident clips from ROS recordings as standalone MCAP streams."""
+
+from __future__ import annotations
+
+import io
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from mcap.writer import Writer as McapWriter
+
+from ros_telemetry_analytics.discovery import discover_bags
+from ros_telemetry_analytics.reader import open_bag
+
+NS_PER_SECOND = 1_000_000_000
+MAX_PAD_SECONDS = 30.0
+DEFAULT_MAX_DURATION_S = 120.0
+DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+
+
+class ClipLimitError(Exception):
+    """Raised when a requested clip exceeds configured duration or byte limits."""
+
+
+@dataclass(frozen=True)
+class ClipResult:
+    """Serialized MCAP clip bytes and bounded window metadata."""
+
+    data: bytes
+    message_count: int
+    topic_count: int
+    clip_start_ns: int
+    clip_end_ns: int
+    filename: str
+
+
+class _BoundedBytesIO(io.BytesIO):
+    """In-memory binary stream that aborts writes before exceeding max_bytes."""
+
+    def __init__(self, max_bytes: int) -> None:
+        super().__init__()
+        self._max_bytes = max_bytes
+
+    def write(self, b: Any) -> int:
+        view = memoryview(b)
+        if self.tell() + view.nbytes > self._max_bytes:
+            raise ClipLimitError(
+                f"Exported MCAP clip exceeds maximum size budget of {self._max_bytes} bytes"
+            )
+        return super().write(view)
+
+
+def _schema_bytes(connection: Any) -> bytes:
+    msgdef = getattr(connection, "msgdef", None)
+    data = getattr(msgdef, "data", None) if msgdef is not None else None
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    return b""
+
+
+def _message_encoding(connection: Any, source_format: str) -> str:
+    if source_format == "rosbag1":
+        return "ros1"
+    ext = getattr(connection, "ext", None)
+    serialization = getattr(ext, "serialization_format", None) if ext is not None else None
+    return str(serialization) if serialization else "cdr"
+
+
+def _channel_metadata(connection: Any, source_format: str) -> dict[str, str]:
+    if source_format == "rosbag1":
+        ext = getattr(connection, "ext", None)
+        metadata: dict[str, str] = {}
+        callerid = getattr(ext, "callerid", None) if ext is not None else None
+        latching = getattr(ext, "latching", None) if ext is not None else None
+        if callerid:
+            metadata["callerid"] = str(callerid)
+        if latching is not None:
+            metadata["latching"] = "1" if latching else "0"
+        return metadata
+    return {}
+
+
+def _safe_filename(stem: str, clip_start_ns: int, clip_end_ns: int) -> str:
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-") or "recording"
+    return f"{safe_stem}_clip_{clip_start_ns}_{clip_end_ns}.mcap"
+
+
+def export_incident_clip(
+    source_path: Path,
+    start_ns: int,
+    end_ns: int,
+    *,
+    pad_s: float = 2.0,
+    max_duration_s: float = DEFAULT_MAX_DURATION_S,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    topics: set[str] | None = None,
+) -> ClipResult:
+    """Stream messages from a ROS recording window into a standalone MCAP byte stream."""
+    if isinstance(start_ns, bool) or not isinstance(start_ns, int):
+        raise ValueError("start_ns must be an integer")
+    if isinstance(end_ns, bool) or not isinstance(end_ns, int):
+        raise ValueError("end_ns must be an integer")
+    if start_ns > end_ns:
+        raise ValueError(f"start_ns ({start_ns}) must be <= end_ns ({end_ns})")
+
+    if isinstance(pad_s, bool) or not isinstance(pad_s, (int, float)) or not math.isfinite(pad_s):
+        raise ValueError("pad_s must be a finite number")
+    if not 0.0 <= float(pad_s) <= MAX_PAD_SECONDS:
+        raise ValueError(f"pad_s must be between 0.0 and {MAX_PAD_SECONDS}, got {pad_s}")
+
+    if (
+        isinstance(max_duration_s, bool)
+        or not isinstance(max_duration_s, (int, float))
+        or not math.isfinite(max_duration_s)
+        or float(max_duration_s) <= 0.0
+    ):
+        raise ValueError("max_duration_s must be a finite number > 0")
+
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+
+    pad_ns = round(float(pad_s) * NS_PER_SECOND)
+    clip_start_ns = max(0, start_ns - pad_ns) if start_ns >= 0 else start_ns - pad_ns
+    clip_end_ns = end_ns + pad_ns
+    duration_s = (clip_end_ns - clip_start_ns) / NS_PER_SECOND
+    if duration_s > float(max_duration_s):
+        raise ClipLimitError(
+            f"Requested clip duration {duration_s:.3f}s exceeds limit of {max_duration_s:.3f}s"
+        )
+
+    resolved_source = Path(source_path).expanduser()
+    if not resolved_source.exists():
+        raise FileNotFoundError(f"Recording source does not exist: {source_path}")
+
+    sources = discover_bags([resolved_source])
+    if len(sources) != 1:
+        raise ValueError(f"Expected exactly 1 ROS recording at {source_path}, found {len(sources)}")
+    source = sources[0]
+
+    is_ros1 = source.format == "rosbag1"
+    profile = "ros1" if is_ros1 else "ros2"
+    schema_encoding = "ros1msg" if is_ros1 else "ros2msg"
+
+    chunk_size = min(1024 * 1024, max(4096, max_bytes // 4))
+    buffer = _BoundedBytesIO(max_bytes)
+    writer = McapWriter(buffer, chunk_size=chunk_size)
+    writer.start(profile=profile, library="ros-telemetry-analytics")
+
+    schema_ids: dict[tuple[str, bytes], int] = {}
+    channel_ids: dict[tuple[str, str], int] = {}
+    channel_sequences: dict[int, int] = {}
+    exported_topics: set[str] = set()
+    message_count = 0
+
+    with open_bag(source) as reader:
+        if topics is not None:
+            selected_connections = [conn for conn in reader.connections if conn.topic in topics]
+        else:
+            selected_connections = list(reader.connections)
+
+        if selected_connections:
+            stream = reader.messages(
+                connections=selected_connections,
+                start=clip_start_ns,
+                stop=clip_end_ns + 1,
+            )
+            for connection, timestamp, rawdata in stream:
+                if timestamp < clip_start_ns or timestamp > clip_end_ns:
+                    continue
+                channel_key = (connection.topic, connection.msgtype)
+                channel_id = channel_ids.get(channel_key)
+                if channel_id is None:
+                    schema_data = _schema_bytes(connection)
+                    schema_key = (connection.msgtype, schema_data)
+                    schema_id = schema_ids.get(schema_key)
+                    if schema_id is None:
+                        schema_id = writer.register_schema(
+                            name=connection.msgtype,
+                            encoding=schema_encoding,
+                            data=schema_data,
+                        )
+                        schema_ids[schema_key] = schema_id
+                    channel_id = writer.register_channel(
+                        topic=connection.topic,
+                        message_encoding=_message_encoding(connection, source.format),
+                        schema_id=schema_id,
+                        metadata=_channel_metadata(connection, source.format),
+                    )
+                    channel_ids[channel_key] = channel_id
+                    channel_sequences[channel_id] = 0
+
+                payload = bytes(rawdata)
+                writer.add_message(
+                    channel_id=channel_id,
+                    log_time=int(timestamp),
+                    data=payload,
+                    publish_time=int(timestamp),
+                    sequence=channel_sequences[channel_id],
+                )
+                channel_sequences[channel_id] += 1
+                exported_topics.add(connection.topic)
+                message_count += 1
+
+    writer.finish()
+    data = buffer.getvalue()
+    stem = source.path.stem if source.container == "file" else source.path.name
+    filename = _safe_filename(stem, clip_start_ns, clip_end_ns)
+    return ClipResult(
+        data=data,
+        message_count=message_count,
+        topic_count=len(exported_topics),
+        clip_start_ns=clip_start_ns,
+        clip_end_ns=clip_end_ns,
+        filename=filename,
+    )

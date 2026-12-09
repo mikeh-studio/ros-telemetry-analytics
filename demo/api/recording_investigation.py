@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Sequence
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Response
 
 from demo.api.evidence_preparation import EvidencePreparation
 from ros_telemetry_analytics import investigations as evidence
+from ros_telemetry_analytics.clip_export import ClipLimitError, export_incident_clip
 
 
 def router(
@@ -164,5 +166,69 @@ def router(
             raise HTTPException(404, "Unknown recording incident") from exc
         except (ValueError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @routes.get("/{dataset_id}/incidents/{incident_id}/clip")
+    def incident_clip(
+        dataset_id: str,
+        incident_id: str,
+        analysis_id: str = Query(min_length=32, max_length=32),
+        pad_s: float = Query(default=2.0, ge=0.0, le=30.0, allow_inf_nan=False),
+    ):
+        directory, metadata = load(dataset_id, analysis_id)
+        try:
+            detail_payload = evidence.incident_detail(directory, metadata, incident_id, 0, 1)
+        except KeyError as exc:
+            raise HTTPException(404, "Unknown recording incident") from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+        spec = evidence.resolve_specs(root, **_dynamic_kwargs()).get(dataset_id)
+        raw_input = spec.get("input") if isinstance(spec, dict) else None
+        if raw_input is None:
+            raw_input = metadata.get("source_input")
+        if not raw_input:
+            raise HTTPException(404, "Recording source is missing")
+        input_path = Path(raw_input)
+        source_path = input_path if input_path.is_absolute() else (root / input_path)
+
+        try:
+            if "start_timestamp_ns" in detail_payload and "end_timestamp_ns" in detail_payload:
+                start_ns = int(detail_payload["start_timestamp_ns"])
+                end_ns = int(detail_payload["end_timestamp_ns"])
+            elif (
+                "origin_ns" in metadata
+                and "start_s" in detail_payload
+                and "end_s" in detail_payload
+            ):
+                origin_ns = int(metadata["origin_ns"])
+                start_ns = origin_ns + round(float(detail_payload["start_s"]) * 1_000_000_000)
+                end_ns = origin_ns + round(float(detail_payload["end_s"]) * 1_000_000_000)
+            else:
+                raise ValueError("Incident is missing timestamp bounds")
+            if start_ns > end_ns:
+                start_ns, end_ns = end_ns, start_ns
+            clip = export_incident_clip(source_path, start_ns, end_ns, pad_s=pad_s)
+        except ClipLimitError as exc:
+            raise HTTPException(413, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Recording source is missing") from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+        safe_stem = (
+            re.sub(r"[^A-Za-z0-9._-]+", "_", f"{dataset_id}_{incident_id}").strip("._-")
+            or "incident_clip"
+        )
+        safe_filename = f"{safe_stem}.mcap"
+        return Response(
+            content=clip.data,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_filename}"',
+                "X-Clip-Start-Ns": str(clip.clip_start_ns),
+                "X-Clip-End-Ns": str(clip.clip_end_ns),
+                "X-Clip-Message-Count": str(clip.message_count),
+            },
+        )
 
     return routes

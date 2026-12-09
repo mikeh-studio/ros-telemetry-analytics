@@ -1,0 +1,632 @@
+"""Run-to-run ROS bag telemetry regression diff."""
+
+from __future__ import annotations
+
+import html
+import json
+import math
+import os
+import re
+import tempfile
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+from ros_telemetry_analytics.config import PACKAGED_CONFIG_PATH, load_pipeline_config
+from ros_telemetry_analytics.discovery import BAG_SUFFIXES, discover_bags
+from ros_telemetry_analytics.pipeline import run_pipeline
+
+REQUIRED_ANALYZED_ARTIFACTS = (
+    "summary.json",
+    "topic_health.parquet",
+    "domain_metrics.parquet",
+    "anomaly_events.parquet",
+)
+_STATUS_RANK = {"ok": 0, "warn": 1, "error": 2}
+
+
+@dataclass(frozen=True)
+class _RecordingArtifacts:
+    path: Path
+    input_kind: str
+    summary: dict[str, Any]
+    topic_health: list[dict[str, Any]]
+    domain_metrics: list[dict[str, Any]]
+    anomaly_events: list[dict[str, Any]]
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _validate_threshold(value: float, name: str, *, allow_zero: bool) -> float:
+    number = _finite_float(value)
+    if number is None or (number < 0.0 if allow_zero else number <= 0.0):
+        bound = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{name} must be a finite number {bound}")
+    return number
+
+
+def _status_degraded(baseline_status: str | None, candidate_status: str | None) -> bool:
+    if baseline_status not in _STATUS_RANK or candidate_status not in _STATUS_RANK:
+        return False
+    return _STATUS_RANK[candidate_status] > _STATUS_RANK[baseline_status]
+
+
+def _write_atomic_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}-",
+            delete=False,
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            temp_file.write(content)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _read_parquet_rows(path: Path, required_columns: set[str], label: str) -> list[dict[str, Any]]:
+    try:
+        frame = pl.read_parquet(path)
+    except Exception as exc:
+        raise ValueError(f"Could not read {label} at {path}: {exc}") from exc
+    missing = required_columns.difference(frame.columns)
+    if missing:
+        raise ValueError(f"{label} at {path} is missing required columns: {sorted(missing)}")
+    return frame.to_dicts()
+
+
+def _load_analyzed_directory(directory: Path, role: str, input_kind: str) -> _RecordingArtifacts:
+    missing = [name for name in REQUIRED_ANALYZED_ARTIFACTS if not (directory / name).is_file()]
+    if missing:
+        raise ValueError(
+            f"{role} analyzed directory is missing required artifact(s): {', '.join(missing)}"
+        )
+    try:
+        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{role} summary.json is unreadable or invalid JSON: {exc}") from exc
+    if not isinstance(summary, dict):
+        raise ValueError(f"{role} summary.json must be a JSON object")
+
+    topic_health = _read_parquet_rows(
+        directory / "topic_health.parquet",
+        {"topic", "message_count", "mean_rate_hz", "max_inter_message_gap_s", "status"},
+        f"{role} topic_health.parquet",
+    )
+    domain_frame_path = directory / "domain_metrics.parquet"
+    try:
+        domain_frame = pl.read_parquet(domain_frame_path)
+    except Exception as exc:
+        raise ValueError(
+            f"Could not read {role} domain_metrics.parquet at {domain_frame_path}: {exc}"
+        ) from exc
+    metric_col = (
+        "metric"
+        if "metric" in domain_frame.columns
+        else ("metric_name" if "metric_name" in domain_frame.columns else None)
+    )
+    required_domain = {"domain", "topic", "value", "status"}
+    missing_domain = required_domain.difference(domain_frame.columns)
+    if metric_col is None:
+        missing_domain.add("metric")
+    if missing_domain:
+        raise ValueError(
+            f"{role} domain_metrics.parquet at {domain_frame_path} is missing required columns: "
+            f"{sorted(missing_domain)}"
+        )
+    domain_metrics = domain_frame.to_dicts()
+
+    anomaly_events = _read_parquet_rows(
+        directory / "anomaly_events.parquet",
+        {"topic", "event_type", "severity"},
+        f"{role} anomaly_events.parquet",
+    )
+    return _RecordingArtifacts(
+        path=directory.resolve(),
+        input_kind=input_kind,
+        summary=summary,
+        topic_health=topic_health,
+        domain_metrics=domain_metrics,
+        anomaly_events=anomaly_events,
+    )
+
+
+def _is_analyzed_candidate(path: Path) -> bool:
+    if not path.is_dir() or (path / "metadata.yaml").exists():
+        return False
+    return any((path / name).exists() for name in REQUIRED_ANALYZED_ARTIFACTS)
+
+
+def _load_recording(path: Path, role: str, config_path: Path | None) -> _RecordingArtifacts:
+    resolved = path.expanduser()
+    if not resolved.exists():
+        raise ValueError(f"{role} path does not exist: {path}")
+    resolved = resolved.resolve()
+
+    if resolved.is_dir() and _is_analyzed_candidate(resolved):
+        return _load_analyzed_directory(resolved, role, input_kind="analyzed_dir")
+
+    if resolved.is_file() and resolved.suffix.lower() not in BAG_SUFFIXES:
+        raise ValueError(f"{role} file is not a supported ROS recording: {path}")
+
+    sources = discover_bags([resolved])
+    if len(sources) != 1:
+        raise ValueError(
+            f"{role} path must resolve to exactly 1 ROS recording, found {len(sources)}: {path}"
+        )
+    source = sources[0]
+
+    selected_config = config_path if config_path is not None else PACKAGED_CONFIG_PATH
+    with tempfile.TemporaryDirectory(prefix=f"ros-telemetry-diff-{role}-") as temp_dir:
+        pipeline_config = load_pipeline_config(
+            selected_config,
+            input_roots=[source.path],
+            output_root=Path(temp_dir) / "output",
+        )
+        manifest = run_pipeline(pipeline_config, force=True, fail_fast=True)
+        if manifest["failed_count"] or len(manifest["results"]) != 1:
+            raise ValueError(f"Failed to analyze {role} recording {path}: {manifest['results']}")
+        output_path = manifest["results"][0].get("output_path")
+        if not output_path:
+            raise ValueError(f"Analysis of {role} recording {path} produced no output directory")
+        artifacts = _load_analyzed_directory(Path(output_path), role, input_kind="raw_recording")
+        return _RecordingArtifacts(
+            path=resolved,
+            input_kind=artifacts.input_kind,
+            summary=artifacts.summary,
+            topic_health=artifacts.topic_health,
+            domain_metrics=artifacts.domain_metrics,
+            anomaly_events=artifacts.anomaly_events,
+        )
+
+
+def _recording_summary_block(artifacts: _RecordingArtifacts) -> dict[str, Any]:
+    summary = artifacts.summary
+    domain_analysis = summary.get("domain_analysis")
+    domain_status = (
+        domain_analysis.get("status")
+        if isinstance(domain_analysis, dict) and isinstance(domain_analysis.get("status"), str)
+        else None
+    )
+    bag_id = summary.get("bag_id")
+    source_path = summary.get("source_path")
+    health_status = summary.get("health_status")
+    return {
+        "path": str(artifacts.path),
+        "input_kind": artifacts.input_kind,
+        "bag_id": str(bag_id) if bag_id is not None else None,
+        "source_path": str(source_path) if source_path is not None else None,
+        "message_count": int(summary.get("message_count", 0) or 0),
+        "topic_count": int(summary.get("topic_count", len(artifacts.topic_health)) or 0),
+        "health_status": str(health_status) if isinstance(health_status, str) else None,
+        "domain_status": domain_status,
+    }
+
+
+def compare_recordings(
+    baseline: Path,
+    candidate: Path,
+    *,
+    config_path: Path | None = None,
+    output_dir: Path | None = None,
+    rate_drop_ratio_warn: float = 0.2,
+    gap_increase_ratio_warn: float = 1.5,
+    min_gap_increase_ms: float = 25.0,
+) -> dict[str, Any]:
+    """Compare baseline and candidate ROS recordings or analyzed bag directories."""
+    rate_drop_ratio_warn = _validate_threshold(
+        rate_drop_ratio_warn, "rate_drop_ratio_warn", allow_zero=True
+    )
+    gap_increase_ratio_warn = _validate_threshold(
+        gap_increase_ratio_warn, "gap_increase_ratio_warn", allow_zero=False
+    )
+    min_gap_increase_ms = _validate_threshold(
+        min_gap_increase_ms, "min_gap_increase_ms", allow_zero=True
+    )
+
+    baseline_artifacts = _load_recording(Path(baseline), "baseline", config_path)
+    candidate_artifacts = _load_recording(Path(candidate), "candidate", config_path)
+
+    reasons: list[str] = []
+
+    # 1. Compare topic health
+    baseline_topics = {str(row["topic"]): row for row in baseline_artifacts.topic_health}
+    candidate_topics = {str(row["topic"]): row for row in candidate_artifacts.topic_health}
+
+    missing_in_candidate = sorted(
+        topic
+        for topic, row in baseline_topics.items()
+        if int(row.get("message_count") or 0) > 0
+        and (
+            topic not in candidate_topics
+            or int(candidate_topics[topic].get("message_count") or 0) == 0
+        )
+    )
+    missing_set = set(missing_in_candidate)
+    for topic in missing_in_candidate:
+        reasons.append(f"Topic {topic} is missing or has 0 messages in candidate")
+
+    added_in_candidate = sorted(topic for topic in candidate_topics if topic not in baseline_topics)
+
+    matched_topics: list[dict[str, Any]] = []
+    for topic in sorted(set(baseline_topics).intersection(candidate_topics) - missing_set):
+        b_row = baseline_topics[topic]
+        c_row = candidate_topics[topic]
+
+        b_rate = _finite_float(b_row.get("mean_rate_hz"))
+        c_rate = _finite_float(c_row.get("mean_rate_hz"))
+        rate_delta_ratio = (
+            _finite_float((c_rate - b_rate) / b_rate)
+            if b_rate is not None and b_rate > 0.0 and c_rate is not None
+            else None
+        )
+
+        b_gap_s = _finite_float(b_row.get("max_inter_message_gap_s"))
+        c_gap_s = _finite_float(c_row.get("max_inter_message_gap_s"))
+        b_gap_ms = _finite_float(b_gap_s * 1000.0) if b_gap_s is not None else None
+        c_gap_ms = _finite_float(c_gap_s * 1000.0) if c_gap_s is not None else None
+        gap_ratio = (
+            _finite_float(c_gap_ms / b_gap_ms)
+            if b_gap_ms is not None and b_gap_ms > 0.0 and c_gap_ms is not None
+            else None
+        )
+
+        b_status = str(b_row.get("status")) if b_row.get("status") is not None else None
+        c_status = str(c_row.get("status")) if c_row.get("status") is not None else None
+
+        topic_reasons: list[str] = []
+        if _status_degraded(b_status, c_status):
+            topic_reasons.append(f"status degraded ({b_status} -> {c_status})")
+
+        if b_rate is not None and b_rate > 0.0 and c_rate is not None:
+            drop_ratio = (b_rate - c_rate) / b_rate
+            if drop_ratio > rate_drop_ratio_warn:
+                topic_reasons.append(
+                    f"rate dropped {drop_ratio * 100:.1f}% ({b_rate:.2f} -> {c_rate:.2f} Hz)"
+                )
+
+        if (
+            b_gap_ms is not None
+            and c_gap_ms is not None
+            and c_gap_ms > b_gap_ms * gap_increase_ratio_warn
+            and (c_gap_ms - b_gap_ms) >= min_gap_increase_ms
+        ):
+            ratio_suffix = f" ({gap_ratio:.2f}x)" if gap_ratio is not None else ""
+            topic_reasons.append(
+                f"max gap increased {b_gap_ms:.1f} -> {c_gap_ms:.1f} ms{ratio_suffix}"
+            )
+
+        regressed = bool(topic_reasons)
+        for detail in topic_reasons:
+            reasons.append(f"Topic {topic}: {detail}")
+
+        matched_topics.append(
+            {
+                "topic": topic,
+                "baseline_rate_hz": b_rate,
+                "candidate_rate_hz": c_rate,
+                "rate_delta_ratio": rate_delta_ratio,
+                "baseline_max_gap_ms": b_gap_ms,
+                "candidate_max_gap_ms": c_gap_ms,
+                "gap_ratio": gap_ratio,
+                "baseline_status": b_status,
+                "candidate_status": c_status,
+                "regressed": regressed,
+                "reasons": topic_reasons,
+            }
+        )
+
+    # 2. Compare anomaly events grouped by (topic, event_type, severity)
+    baseline_anomalies: Counter[tuple[str, str, str]] = Counter(
+        (str(row["topic"]), str(row["event_type"]), str(row["severity"]))
+        for row in baseline_artifacts.anomaly_events
+    )
+    candidate_anomalies: Counter[tuple[str, str, str]] = Counter(
+        (str(row["topic"]), str(row["event_type"]), str(row["severity"]))
+        for row in candidate_artifacts.anomaly_events
+    )
+
+    new_anomalies: list[dict[str, Any]] = []
+    resolved_anomalies: list[dict[str, Any]] = []
+    for key in sorted(set(baseline_anomalies) | set(candidate_anomalies)):
+        topic, event_type, severity = key
+        b_count = baseline_anomalies.get(key, 0)
+        c_count = candidate_anomalies.get(key, 0)
+        delta = c_count - b_count
+        if delta > 0:
+            new_anomalies.append(
+                {
+                    "topic": topic,
+                    "event_type": event_type,
+                    "severity": severity,
+                    "baseline_count": b_count,
+                    "candidate_count": c_count,
+                    "delta": delta,
+                }
+            )
+            reasons.append(
+                f"Anomaly {event_type} ({severity}) on {topic} "
+                f"increased from {b_count} to {c_count}"
+            )
+        elif delta < 0:
+            resolved_anomalies.append(
+                {
+                    "topic": topic,
+                    "event_type": event_type,
+                    "severity": severity,
+                    "baseline_count": b_count,
+                    "candidate_count": c_count,
+                    "delta": delta,
+                }
+            )
+
+    baseline_anomaly_total = sum(baseline_anomalies.values())
+    candidate_anomaly_total = sum(candidate_anomalies.values())
+
+    # 3. Compare matched domain metrics by (domain, topic, metric_name)
+    def _metric_map(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str], dict[str, Any]]:
+        mapped: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for row in rows:
+            metric_name = row.get("metric")
+            if metric_name is None:
+                metric_name = row.get("metric_name")
+            key = (str(row["domain"]), str(row["topic"]), str(metric_name))
+            mapped[key] = row
+        return mapped
+
+    b_metrics = _metric_map(baseline_artifacts.domain_metrics)
+    c_metrics = _metric_map(candidate_artifacts.domain_metrics)
+
+    domain_metric_diffs: list[dict[str, Any]] = []
+    for key in sorted(set(b_metrics).intersection(c_metrics)):
+        domain, topic, metric_name = key
+        b_row = b_metrics[key]
+        c_row = c_metrics[key]
+        b_val = _finite_float(b_row.get("value"))
+        c_val = _finite_float(c_row.get("value"))
+        delta = _finite_float(c_val - b_val) if b_val is not None and c_val is not None else None
+        b_status = str(b_row.get("status")) if b_row.get("status") is not None else None
+        c_status = str(c_row.get("status")) if c_row.get("status") is not None else None
+        degraded = _status_degraded(b_status, c_status)
+        if degraded:
+            reasons.append(
+                f"Domain metric {domain}.{metric_name} on {topic} degraded "
+                f"({b_status} -> {c_status})"
+            )
+        unit = c_row.get("unit") if c_row.get("unit") is not None else b_row.get("unit")
+        domain_metric_diffs.append(
+            {
+                "domain": domain,
+                "topic": topic,
+                "metric_name": metric_name,
+                "unit": str(unit) if unit is not None else None,
+                "baseline_value": b_val,
+                "candidate_value": c_val,
+                "delta": delta,
+                "baseline_status": b_status,
+                "candidate_status": c_status,
+                "status_degraded": degraded,
+            }
+        )
+
+    regressed_topic_count = sum(1 for item in matched_topics if item["regressed"])
+    degraded_metric_count = sum(1 for item in domain_metric_diffs if item["status_degraded"])
+    has_regression = bool(
+        missing_in_candidate or regressed_topic_count or new_anomalies or degraded_metric_count
+    )
+    status = "REGRESSION" if has_regression else "PASS"
+
+    diff: dict[str, Any] = {
+        "schema_version": 1,
+        "status": status,
+        "reasons": reasons,
+        "baseline": _recording_summary_block(baseline_artifacts),
+        "candidate": _recording_summary_block(candidate_artifacts),
+        "thresholds": {
+            "rate_drop_ratio_warn": rate_drop_ratio_warn,
+            "gap_increase_ratio_warn": gap_increase_ratio_warn,
+            "min_gap_increase_ms": min_gap_increase_ms,
+        },
+        "counts": {
+            "missing_topics": len(missing_in_candidate),
+            "added_topics": len(added_in_candidate),
+            "matched_topics": len(matched_topics),
+            "regressed_topics": regressed_topic_count,
+            "baseline_anomalies": baseline_anomaly_total,
+            "candidate_anomalies": candidate_anomaly_total,
+            "new_anomaly_groups": len(new_anomalies),
+            "resolved_anomaly_groups": len(resolved_anomalies),
+            "matched_domain_metrics": len(domain_metric_diffs),
+            "degraded_domain_metrics": degraded_metric_count,
+        },
+        "topics": {
+            "missing_in_candidate": missing_in_candidate,
+            "added_in_candidate": added_in_candidate,
+            "matched": matched_topics,
+        },
+        "anomalies": {
+            "baseline_total": baseline_anomaly_total,
+            "candidate_total": candidate_anomaly_total,
+            "net_delta": candidate_anomaly_total - baseline_anomaly_total,
+            "new_anomalies": new_anomalies,
+            "resolved_anomalies": resolved_anomalies,
+        },
+        "domain_metrics": domain_metric_diffs,
+    }
+
+    if output_dir is not None:
+        out = Path(output_dir).expanduser()
+        out.mkdir(parents=True, exist_ok=True)
+        serialized = json.dumps(diff, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        _write_atomic_text(out / "diff.json", serialized)
+        _write_atomic_text(out / "diff_report.md", render_diff_markdown(diff))
+
+    return diff
+
+
+def _markdown_cell(value: Any) -> str:
+    escaped = html.escape(str(value), quote=True)
+    escaped = re.sub(r"[\r\n\t]+", " ", escaped)
+    return re.sub(r"([\\`*_{}\[\]()!|])", r"\\\1", escaped)
+
+
+def _fmt_number(value: float | None, decimals: int = 2) -> str:
+    if value is None or not math.isfinite(value):
+        return "-"
+    return f"{value:.{decimals}f}"
+
+
+def render_diff_markdown(diff: dict[str, Any]) -> str:
+    """Render a PR-comment-ready Markdown summary of a bag regression diff."""
+    status = str(diff.get("status", "INVALID"))
+    badge = f"**{status}**"
+    counts = diff.get("counts", {})
+    baseline = diff.get("baseline", {})
+    candidate = diff.get("candidate", {})
+    topics = diff.get("topics", {})
+    anomalies = diff.get("anomalies", {})
+    domain_metrics = diff.get("domain_metrics", [])
+    reasons = diff.get("reasons", [])
+
+    baseline_label = _markdown_cell(baseline.get("bag_id") or baseline.get("path") or "-")
+    candidate_label = _markdown_cell(candidate.get("bag_id") or candidate.get("path") or "-")
+    lines = [
+        f"# ROS Telemetry Regression Diff — {badge}",
+        "",
+        f"- **Baseline:** `{baseline_label}`",
+        f"- **Candidate:** `{candidate_label}`",
+        "",
+        "## Summary",
+        "",
+        "| Check | Count |",
+        "| --- | ---: |",
+        f"| Missing topics in candidate | {counts.get('missing_topics', 0)} |",
+        f"| Added topics in candidate | {counts.get('added_topics', 0)} |",
+        f"| Matched topics | {counts.get('matched_topics', 0)} |",
+        f"| Regressed topics | {counts.get('regressed_topics', 0)} |",
+        f"| Baseline anomalies | {counts.get('baseline_anomalies', 0)} |",
+        f"| Candidate anomalies | {counts.get('candidate_anomalies', 0)} |",
+        f"| New / increased anomaly groups | {counts.get('new_anomaly_groups', 0)} |",
+        f"| Resolved anomaly groups | {counts.get('resolved_anomaly_groups', 0)} |",
+        f"| Degraded domain metrics | {counts.get('degraded_domain_metrics', 0)} |",
+    ]
+
+    if reasons:
+        lines.extend(["", "## Regression Triggers", ""])
+        for reason in reasons:
+            lines.append(f"- {_markdown_cell(reason)}")
+
+    missing_topics = topics.get("missing_in_candidate", [])
+    if missing_topics:
+        lines.extend(["", "## Missing Topics", ""])
+        for topic in missing_topics:
+            lines.append(f"- `{_markdown_cell(topic)}`")
+
+    regressed_topics = [item for item in topics.get("matched", []) if item.get("regressed")]
+    if regressed_topics:
+        lines.extend(
+            [
+                "",
+                "## Regressed Topics",
+                "",
+                "| Topic | Baseline Hz | Candidate Hz | Baseline Max Gap (ms) | "
+                "Candidate Max Gap (ms) | Status | Reasons |",
+                "| --- | ---: | ---: | ---: | ---: | --- | --- |",
+            ]
+        )
+        for item in regressed_topics:
+            status_text = (
+                f"{item.get('baseline_status') or '-'} -> {item.get('candidate_status') or '-'}"
+            )
+            reason_text = "; ".join(item.get("reasons", []))
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        f"`{_markdown_cell(item['topic'])}`",
+                        _fmt_number(item.get("baseline_rate_hz")),
+                        _fmt_number(item.get("candidate_rate_hz")),
+                        _fmt_number(item.get("baseline_max_gap_ms"), 1),
+                        _fmt_number(item.get("candidate_max_gap_ms"), 1),
+                        _markdown_cell(status_text),
+                        _markdown_cell(reason_text),
+                    ]
+                )
+                + " |"
+            )
+
+    new_anomalies = anomalies.get("new_anomalies", [])
+    if new_anomalies:
+        lines.extend(
+            [
+                "",
+                "## New or Increased Anomalies",
+                "",
+                "| Topic | Event Type | Severity | Baseline | Candidate | Delta |",
+                "| --- | --- | --- | ---: | ---: | ---: |",
+            ]
+        )
+        for item in new_anomalies:
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        f"`{_markdown_cell(item['topic'])}`",
+                        _markdown_cell(item["event_type"]),
+                        _markdown_cell(item["severity"]),
+                        str(item["baseline_count"]),
+                        str(item["candidate_count"]),
+                        f"+{item['delta']}",
+                    ]
+                )
+                + " |"
+            )
+
+    degraded_metrics = [item for item in domain_metrics if item.get("status_degraded")]
+    if degraded_metrics:
+        lines.extend(
+            [
+                "",
+                "## Degraded Domain Metrics",
+                "",
+                "| Domain | Topic | Metric | Baseline | Candidate | Status |",
+                "| --- | --- | --- | ---: | ---: | --- |",
+            ]
+        )
+        for item in degraded_metrics:
+            status_text = (
+                f"{item.get('baseline_status') or '-'} -> {item.get('candidate_status') or '-'}"
+            )
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        _markdown_cell(item["domain"]),
+                        f"`{_markdown_cell(item['topic'])}`",
+                        _markdown_cell(item["metric_name"]),
+                        _fmt_number(item.get("baseline_value"), 3),
+                        _fmt_number(item.get("candidate_value"), 3),
+                        _markdown_cell(status_text),
+                    ]
+                )
+                + " |"
+            )
+
+    return "\n".join(lines) + "\n"

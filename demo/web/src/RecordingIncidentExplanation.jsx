@@ -1,11 +1,48 @@
+import { useEffect, useState } from "react";
 import { explanationStatusLabel } from "./recordingCopy";
+
+function formatTimeRange(incident, originNs) {
+  const relative = `${incident.start_s.toFixed(3)}s–${incident.end_s.toFixed(3)}s`;
+  if (originNs == null || originNs === "") return relative;
+  try {
+    const origin = BigInt(originNs);
+    const startNs = origin + BigInt(Math.round(incident.start_s * 1e9));
+    const endNs = origin + BigInt(Math.round(incident.end_s * 1e9));
+    return `${relative} (${startNs}–${endNs} ns)`;
+  } catch {
+    return relative;
+  }
+}
 
 export default function RecordingIncidentExplanation({
   incident,
+  apiUrl = "",
+  datasetId,
+  analysisId,
+  originNs,
   onInspect,
   onMembers,
 }) {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setCopied(false);
+  }, [incident?.incident_id, incident?.start_s, incident?.end_s]);
+
   if (!incident) return null;
+  const clipUrl =
+    datasetId && analysisId && incident.incident_id
+      ? `${apiUrl}/api/investigations/${encodeURIComponent(datasetId)}/incidents/${encodeURIComponent(incident.incident_id)}/clip?analysis_id=${encodeURIComponent(analysisId)}&pad_s=2`
+      : null;
+  async function copyRange() {
+    const text = formatTimeRange(incident, originNs);
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
   const refs = new Map(incident.evidence.map((item) => [item.id, item]));
   const links = (ids) =>
     ids.map((id) => {
@@ -34,6 +71,23 @@ export default function RecordingIncidentExplanation({
         {incident.start_s.toFixed(3)}–{incident.end_s.toFixed(3)} s ·{" "}
         {explanationStatusLabel(incident.explanation_status)}
       </p>
+      {datasetId && analysisId && (
+        <div className="recording-incident-actions">
+          {clipUrl && (
+            <a className="text-action" href={clipUrl} download>
+              Download clip (.mcap)
+            </a>
+          )}
+          <button type="button" className="text-action" onClick={copyRange}>
+            Copy time range
+          </button>
+          {copied && (
+            <span className="recording-muted" role="status">
+              Copied time range
+            </span>
+          )}
+        </div>
+      )}
       {incident.member_count > incident.member_events.length && (
         <p className="recording-muted">
           Showing evidence for warnings {incident.member_offset + 1}–

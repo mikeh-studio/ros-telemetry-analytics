@@ -8,6 +8,7 @@ export default function WorkbenchShell({
   activeView,
   setActiveView,
   tabAvailability,
+  offlineMode = false,
   dialog,
   children,
 }) {
@@ -17,7 +18,14 @@ export default function WorkbenchShell({
         <div className="title-lockup">
           <h1>ROS Workbench</h1>
         </div>
-        <span className="workbench-subtitle">Robotics evidence & analysis</span>
+        <div className="header-meta">
+          {offlineMode && (
+            <span className="status-pill offline-badge">Offline mode</span>
+          )}
+          <span className="workbench-subtitle">
+            Robotics evidence & analysis
+          </span>
+        </div>
       </header>
       {dialog}
       <div
@@ -34,6 +42,7 @@ export default function WorkbenchShell({
             key={id}
             id={`view-${id}`}
             role="tab"
+            className={offlineMode && id === "health" ? "tab-offline" : undefined}
             aria-label={label}
             aria-describedby={`availability-${id}`}
             aria-selected={activeView === id}
