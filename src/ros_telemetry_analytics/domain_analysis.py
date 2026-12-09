@@ -1323,6 +1323,86 @@ def _analyze_extraction_errors(
         )
 
 
+STAMPED_HEADER_SKEW_DOMAINS = (
+    ("odometry", "odometry"),
+    ("imu", "imu"),
+    ("images", "image"),
+    ("laser_scans", "laser_scan"),
+    ("transforms", "tf"),
+)
+
+
+def _analyze_header_skew(
+    records: dict[str, pl.DataFrame],
+    config: DomainAnalyticsConfig,
+    metrics: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+) -> None:
+    for table_name, domain in STAMPED_HEADER_SKEW_DOMAINS:
+        frame = records.get(table_name)
+        if frame is None or not frame.height or "source_timestamp_ns" not in frame.columns:
+            continue
+        stamped = frame.filter(
+            pl.col("source_timestamp_ns").is_not_null() & (pl.col("source_timestamp_ns") > 0)
+        )
+        if not stamped.height:
+            continue
+        for partition in stamped.partition_by(["bag_id", "topic"], maintain_order=True):
+            rows = sorted(partition.iter_rows(named=True), key=lambda row: row["timestamp_ns"])
+            bag_id = rows[0]["bag_id"]
+            topic = rows[0]["topic"]
+            abs_skews_ms: list[float] = []
+            skew_samples: list[tuple[int, float]] = []
+            for row in rows:
+                skew_ms = (row["timestamp_ns"] - row["source_timestamp_ns"]) / 1_000_000.0
+                abs_skew_ms = abs(skew_ms)
+                abs_skews_ms.append(abs_skew_ms)
+                if abs_skew_ms > config.header_skew_warn_ms:
+                    skew_samples.append((row["timestamp_ns"], abs_skew_ms))
+            p95_abs_skew_ms = _quantile(abs_skews_ms, 0.95) or 0.0
+            max_abs_skew_ms = max(abs_skews_ms)
+            _metric(
+                metrics,
+                bag_id,
+                domain,
+                topic,
+                "header_receive_skew_p95_ms",
+                p95_abs_skew_ms,
+                "ms",
+                status="warn" if p95_abs_skew_ms > config.header_skew_warn_ms else "ok",
+                detail=f"warning threshold {config.header_skew_warn_ms:.1f} ms",
+            )
+            _metric(
+                metrics,
+                bag_id,
+                domain,
+                topic,
+                "header_receive_skew_max_abs_ms",
+                max_abs_skew_ms,
+                "ms",
+                status="warn" if max_abs_skew_ms > config.header_skew_warn_ms else "ok",
+                detail=f"warning threshold {config.header_skew_warn_ms:.1f} ms",
+            )
+            for start, end, maximum, count in _group_samples(
+                skew_samples, config.event_merge_gap_ns
+            ):
+                _event(
+                    events,
+                    bag_id,
+                    domain,
+                    topic,
+                    start,
+                    end,
+                    "warn",
+                    "header_stamp_skew",
+                    maximum,
+                    config.header_skew_warn_ms,
+                    "ms",
+                    f"{count} messages had header-to-receive timestamp skew exceeding "
+                    f"{config.header_skew_warn_ms:g} ms.",
+                )
+
+
 def build_domain_summary(
     enabled: bool,
     metrics: pl.DataFrame,
@@ -1459,6 +1539,7 @@ def run_domain_analysis(
             _analyze_point_clouds(records["point_clouds"], metric_rows, event_rows)
         if records["extraction_errors"].height:
             _analyze_extraction_errors(records["extraction_errors"], metric_rows, event_rows)
+        _analyze_header_skew(records, config, metric_rows, event_rows)
 
     provenance_rows = [
         {

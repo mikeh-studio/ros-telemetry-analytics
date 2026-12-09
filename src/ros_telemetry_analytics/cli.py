@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import sys
 from pathlib import Path
 
 from ros_telemetry_analytics.assets import download_asset, load_asset_config
@@ -88,7 +90,100 @@ def build_parser() -> argparse.ArgumentParser:
     )
     navigation.add_argument("--input", type=_path, required=True)
     navigation.add_argument("--output", type=_path, required=True)
+
+    serve = subparsers.add_parser(
+        "serve",
+        help="Launch the offline ROS recording triage workbench without Kafka or Flink.",
+    )
+    serve.add_argument(
+        "paths",
+        nargs="*",
+        type=_path,
+        help="Optional bag files or directories to expose in the workbench.",
+    )
+    serve.add_argument(
+        "--input",
+        type=_path,
+        action="append",
+        dest="inputs",
+        help="Bag file or directory to expose in the workbench; repeat for multiple roots.",
+    )
+    serve.add_argument(
+        "--output",
+        type=_path,
+        default=Path("data/investigations"),
+        help="Directory for prepared investigation bundles (default: data/investigations).",
+    )
+    serve.add_argument(
+        "--upload-dir",
+        type=_path,
+        default=Path("data/uploads"),
+        help="Directory for browser-uploaded recordings (default: data/uploads).",
+    )
+    serve.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host interface to bind (default: 127.0.0.1).",
+    )
+    serve.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Port to listen on (default: 8000).",
+    )
+    serve.add_argument(
+        "--static-dir",
+        type=_path,
+        default=None,
+        help="Built frontend directory containing index.html (auto-detects demo/web/dist).",
+    )
     return parser
+
+
+def _serve(args: argparse.Namespace) -> int:
+    if not 1 <= args.port <= 65535:
+        logging.error("Port must be between 1 and 65535, got %s", args.port)
+        return 2
+
+    repo_root = Path(__file__).resolve().parents[2]
+    resolved_static: Path | None = None
+    if args.static_dir is not None:
+        resolved_static = args.static_dir.resolve()
+        if not (resolved_static / "index.html").is_file():
+            logging.error("Static UI directory does not contain index.html: %s", resolved_static)
+            return 2
+    else:
+        default_dist = repo_root / "demo/web/dist"
+        if (default_dist / "index.html").is_file():
+            resolved_static = default_dist.resolve()
+
+    try:
+        import fastapi  # noqa: F401
+        import uvicorn
+    except ImportError:
+        print(
+            "The workbench server requires the optional demo dependencies. "
+            "Install them with: pip install 'ros-telemetry-analytics[demo]'",
+            file=sys.stderr,
+        )
+        return 2
+
+    os.environ["WORKBENCH_MODE"] = "offline"
+    os.environ["INVESTIGATIONS_DIR"] = str(args.output.resolve())
+    os.environ["DATASET_UPLOAD_DIR"] = str(args.upload_dir.resolve())
+    raw_inputs = [*(args.paths or ()), *(args.inputs or ())]
+    if raw_inputs:
+        os.environ["LOCAL_BAG_ROOTS"] = os.pathsep.join(str(path.resolve()) for path in raw_inputs)
+    if resolved_static is not None:
+        os.environ["WORKBENCH_STATIC_DIR"] = str(resolved_static)
+    else:
+        os.environ.pop("WORKBENCH_STATIC_DIR", None)
+
+    if (repo_root / "demo").is_dir() and str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    uvicorn.run("demo.api.app:app", host=args.host, port=args.port)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -97,6 +192,9 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(message)s",
     )
+
+    if args.command == "serve":
+        return _serve(args)
 
     if args.command == "evaluate-navigation":
         try:

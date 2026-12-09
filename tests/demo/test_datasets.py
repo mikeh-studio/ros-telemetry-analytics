@@ -136,3 +136,52 @@ def test_investigation_profile_does_not_assume_periodic_commands():
     config = load_pipeline_config(root / "configs/public_robotics/lilocbench_investigation.yaml")
     assert config.analytics.expected_rate("/dingo_velocity_controller/cmd_vel") is None
     assert config.analytics.expected_rate("/laser_scan_front/scan") == 15
+
+
+def test_catalog_discovers_local_roots_and_handles_missing_configs(tmp_path: Path) -> None:
+    local_dir = tmp_path / "bags"
+    local_dir.mkdir()
+    mcap = local_dir / "mission_alpha.mcap"
+    mcap.write_bytes(b"mcap-bytes")
+    ros2_dir = local_dir / "ros2_capture"
+    ros2_dir.mkdir()
+    (ros2_dir / "metadata.yaml").write_text(
+        "rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n",
+        encoding="utf-8",
+    )
+    (ros2_dir / "ros2_capture_0.db3").write_bytes(b"sqlite-bytes")
+
+    catalog = dataset_catalog(
+        root=tmp_path / "empty_root",
+        fixture_path=tmp_path / "missing_fixture.mcap",
+        upload_dir=tmp_path / "missing_uploads",
+        local_roots=[local_dir, tmp_path / "nonexistent_dir"],
+    )
+
+    local_entries = [item for item in catalog if item.source == "local_filesystem"]
+    assert len(local_entries) == 2
+    by_path = {item.path: item for item in local_entries}
+
+    mcap_entry = by_path[mcap.resolve()]
+    assert mcap_entry.dataset_id.startswith("local:")
+    assert mcap_entry.role == "local_recording"
+    assert mcap_entry.file_format == "rosbag2_mcap"
+    assert mcap_entry.status == "ready"
+    assert mcap_entry.selectable is True
+    assert mcap_entry.size_bytes == len(b"mcap-bytes")
+
+    dir_entry = by_path[ros2_dir.resolve()]
+    assert dir_entry.dataset_id.startswith("local:")
+    assert dir_entry.role == "local_recording"
+    assert dir_entry.file_format == "rosbag2_sqlite3"
+    assert dir_entry.status == "ready"
+    assert dir_entry.selectable is True
+
+    resolved = resolve_dataset(
+        mcap_entry.dataset_id,
+        root=tmp_path / "empty_root",
+        fixture_path=tmp_path / "missing_fixture.mcap",
+        upload_dir=tmp_path / "missing_uploads",
+        local_roots=[local_dir],
+    )
+    assert resolved.path == mcap.resolve()

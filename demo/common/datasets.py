@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -116,7 +117,11 @@ def _uploaded_catalog(upload_dir: Path) -> list[ReplayDataset]:
         return []
     results: list[ReplayDataset] = []
     for path in sorted(upload_dir.iterdir(), key=lambda item: item.name.lower()):
-        if not path.is_file() or path.suffix.lower() not in SUPPORTED_UPLOAD_SUFFIXES:
+        if (
+            path.name.startswith(".")
+            or not path.is_file()
+            or path.suffix.lower() not in SUPPORTED_UPLOAD_SUFFIXES
+        ):
             continue
         try:
             sources = discover_bags([path])
@@ -129,11 +134,57 @@ def _uploaded_catalog(upload_dir: Path) -> list[ReplayDataset]:
                 name=path.stem.replace("_", " ").replace("-", " ").strip().title(),
                 description="User-uploaded ROS recording stored in the local Docker volume.",
                 source="user_upload",
+                role="user_upload",
                 file_format=BAG_SUFFIXES[path.suffix.lower()],
                 path=path if status == "ready" else None,
                 status=status,
                 size_bytes=path.stat().st_size,
                 uploaded=True,
+            )
+        )
+    return results
+
+
+def _local_catalog(local_roots: Sequence[Path]) -> list[ReplayDataset]:
+    valid_roots: list[Path] = []
+    for root in local_roots:
+        candidate = Path(root).expanduser()
+        if not candidate.exists():
+            continue
+        if candidate.is_file() and candidate.suffix.lower() not in SUPPORTED_UPLOAD_SUFFIXES:
+            continue
+        valid_roots.append(candidate)
+    if not valid_roots:
+        return []
+    try:
+        sources = discover_bags(valid_roots)
+    except (OSError, ValueError):
+        sources = []
+        for candidate in valid_roots:
+            try:
+                sources.extend(discover_bags([candidate], on_error=lambda _path, _exc: None))
+            except (OSError, ValueError):
+                continue
+    results: list[ReplayDataset] = []
+    seen_ids: set[str] = set()
+    for source in sources:
+        dataset_id = f"local:{source.bag_id}"
+        if dataset_id in seen_ids:
+            continue
+        seen_ids.add(dataset_id)
+        label_source = source.path.stem if source.path.is_file() else source.path.name
+        name = label_source.replace("_", " ").replace("-", " ").strip().title() or source.bag_id
+        results.append(
+            ReplayDataset(
+                dataset_id=dataset_id,
+                name=name,
+                description="Local ROS recording discovered from configured local bag roots.",
+                source="local_filesystem",
+                role="local_recording",
+                file_format=source.format,
+                path=source.path,
+                status="ready",
+                size_bytes=source.size_bytes,
             )
         )
     return results
@@ -145,6 +196,7 @@ def dataset_catalog(
     fixture_path: Path,
     upload_dir: Path,
     manifest_path: Path | None = None,
+    local_roots: Sequence[Path] = (),
 ) -> list[ReplayDataset]:
     manifest_path = manifest_path or root / PUBLIC_DATASET_MANIFEST
     built_in = ReplayDataset(
@@ -164,8 +216,13 @@ def dataset_catalog(
     )
     public = {item.dataset_id: item for item in _manifest_catalog(root, manifest_path)}
     curated_path = root / "configs/investigations.yaml"
-    if curated_path.exists():
-        curated = yaml.safe_load(curated_path.read_text())["datasets"]
+    if curated_path.is_file():
+        try:
+            curated = (yaml.safe_load(curated_path.read_text(encoding="utf-8")) or {}).get(
+                "datasets"
+            ) or {}
+        except (OSError, yaml.YAMLError):
+            curated = {}
         for dataset_id, spec in curated.items():
             path = root / spec["input"]
             installed = path.is_file()
@@ -191,6 +248,7 @@ def dataset_catalog(
         built_in,
         *public.values(),
         *_uploaded_catalog(upload_dir),
+        *_local_catalog(local_roots),
     ]
 
 
@@ -201,12 +259,14 @@ def resolve_dataset(
     fixture_path: Path,
     upload_dir: Path,
     manifest_path: Path | None = None,
+    local_roots: Sequence[Path] = (),
 ) -> ReplayDataset:
     datasets = dataset_catalog(
         root=root,
         fixture_path=fixture_path,
         upload_dir=upload_dir,
         manifest_path=manifest_path,
+        local_roots=local_roots,
     )
     dataset = next((item for item in datasets if item.dataset_id == dataset_id), None)
     if dataset is None:

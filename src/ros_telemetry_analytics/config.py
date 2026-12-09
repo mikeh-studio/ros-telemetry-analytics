@@ -52,6 +52,7 @@ class DomainAnalyticsConfig:
     image_bright_warn_mean: float = 235.0
     image_sharpness_warn: float = 2.0
     laser_min_valid_range_fraction: float = 0.5
+    header_skew_warn_ms: float = 500.0
     event_merge_gap_ns: int = 500_000_000
 
     def is_command_topic(self, topic: str) -> bool:
@@ -311,6 +312,10 @@ def load_pipeline_config(
         laser_min_valid_range_fraction=_nonnegative_number(
             domain_raw.get("laser_min_valid_range_fraction", 0.5),
             "laser_min_valid_range_fraction",
+        ),
+        header_skew_warn_ms=_positive_number(
+            domain_raw.get("header_skew_warn_ms", 500.0),
+            "header_skew_warn_ms",
         ),
         event_merge_gap_ns=int(
             _positive_number(

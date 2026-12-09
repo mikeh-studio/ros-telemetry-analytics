@@ -8,7 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,7 @@ import polars as pl
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from demo.api import localization_investigation, recording_investigation
@@ -45,6 +45,53 @@ UPLOAD_DIR = Path(os.environ.get("DATASET_UPLOAD_DIR", ROOT / "data/uploads")).r
 MAX_UPLOAD_BYTES = int(os.environ.get("DATASET_UPLOAD_MAX_BYTES", 256 * 1024**2))
 if MAX_UPLOAD_BYTES <= 0:
     raise ValueError("DATASET_UPLOAD_MAX_BYTES must be a positive integer")
+VALID_WORKBENCH_MODES = frozenset({"offline", "streaming"})
+
+
+def workbench_mode() -> str:
+    mode = os.environ.get("WORKBENCH_MODE", "streaming").strip().lower() or "streaming"
+    if mode not in VALID_WORKBENCH_MODES:
+        raise ValueError(
+            f"Unsupported WORKBENCH_MODE {mode!r}; expected one of: offline, streaming"
+        )
+    return mode
+
+
+def local_bag_roots() -> tuple[Path, ...]:
+    raw = os.environ.get("LOCAL_BAG_ROOTS", "")
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for entry in raw.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        resolved = Path(cleaned).expanduser().resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _investigations_dir() -> Path:
+    return Path(os.environ.get("INVESTIGATIONS_DIR", ROOT / "data/investigations")).resolve()
+
+
+def _static_ui_dir() -> Path | None:
+    raw = os.environ.get("WORKBENCH_STATIC_DIR", "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser().resolve()
+    if candidate.is_dir() and (candidate / "index.html").is_file():
+        return candidate
+    return None
+
+
+def _require_streaming_mode() -> None:
+    if workbench_mode() == "offline":
+        raise HTTPException(
+            status_code=409,
+            detail="Replay streaming is disabled in offline mode.",
+        )
 
 
 def _evenly_spaced_indices(length: int, count: int) -> list[int]:
@@ -185,16 +232,31 @@ CONSUMER = ProjectionConsumer(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    if workbench_mode() == "offline":
+        yield
+        return
     await CONSUMER.start()
     await _resume_pending_summary_verification()
     yield
     await CONSUMER.stop()
 
 
+def _cors_config() -> dict[str, Any]:
+    explicit = os.environ.get("WEB_ORIGIN")
+    if explicit:
+        return {"allow_origins": [explicit]}
+    if workbench_mode() == "offline":
+        return {
+            "allow_origins": ["http://localhost:3000", "http://127.0.0.1:3000"],
+            "allow_origin_regex": r"^http://(localhost|127\.0\.0\.1)(:\d+)?$",
+        }
+    return {"allow_origins": ["http://localhost:3000", "http://127.0.0.1:3000"]}
+
+
 app = FastAPI(title="ROS Workbench API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[os.environ.get("WEB_ORIGIN", "http://localhost:3000")],
+    **_cors_config(),
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
@@ -202,7 +264,10 @@ app.add_middleware(
 
 app.include_router(
     recording_investigation.router(
-        ROOT, Path(os.environ.get("INVESTIGATIONS_DIR", ROOT / "data/investigations")).resolve()
+        ROOT,
+        _investigations_dir(),
+        upload_dir=lambda: UPLOAD_DIR,
+        local_roots=local_bag_roots,
     )
 )
 
@@ -240,6 +305,18 @@ async def _replayer_post(path: str, query: dict[str, str | int] | None = None) -
 @app.get("/healthz")
 @app.get("/api/health")
 async def health() -> JSONResponse:
+    mode = workbench_mode()
+    if mode == "offline":
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ready",
+                "mode": "offline",
+                "services": {"projection_api": "ready"},
+                "source": "offline_recordings",
+            },
+        )
+
     def probe(url: str) -> bool:
         try:
             with urllib.request.urlopen(url, timeout=2) as response:
@@ -272,6 +349,7 @@ async def health() -> JSONResponse:
         status_code=200 if ready else 503,
         content={
             "status": "ready" if ready else "starting",
+            "mode": "streaming",
             "services": services,
             "source": "recorded_replay",
         },
@@ -294,59 +372,181 @@ async def current_run() -> dict[str, Any]:
     }
 
 
+def _resolve_investigation_specs(
+    root: Path,
+    *,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+) -> dict[str, dict[str, Any]]:
+    resolver = getattr(recording_investigation.evidence, "resolve_specs", None)
+    if resolver is not None:
+        return resolver(root, upload_dir=upload_dir, local_roots=tuple(local_roots))
+    if (root / "configs/investigations.yaml").is_file():
+        return recording_investigation.evidence.specs(root)
+    return {}
+
+
+def _prepared_catalog(
+    root: Path,
+    output: Path,
+    *,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    specs = _resolve_investigation_specs(root, upload_dir=upload_dir, local_roots=local_roots)
+    records: list[dict[str, Any]] = []
+    for dataset_id, spec in specs.items():
+        row: dict[str, Any] = {
+            "dataset_id": dataset_id,
+            "name": spec.get("name", dataset_id),
+            "role": spec.get("role"),
+            "purpose": spec.get("purpose"),
+            "source_url": spec.get("source"),
+            "license": spec.get("license"),
+            "reference_topics": spec.get("reference_topics", []),
+            "_bundle_loaded": True,
+        }
+        try:
+            _, metadata = recording_investigation.evidence.load_bundle(
+                root,
+                output,
+                dataset_id,
+                upload_dir=upload_dir,
+                local_roots=tuple(local_roots),
+            )
+            for key in (
+                "status",
+                "analysis_id",
+                "duration_s",
+                "integrity",
+                "preview_count",
+                "coverage",
+                "created_at",
+                "interpretation",
+            ):
+                if key in metadata:
+                    row[key] = metadata[key]
+        except FileNotFoundError:
+            input_value = spec.get("input")
+            source_path = None
+            if input_value:
+                candidate = Path(input_value)
+                source_path = candidate if candidate.is_absolute() else root / candidate
+            row["status"] = (
+                "not_analyzed"
+                if (source_path is not None and source_path.exists())
+                else "not_installed"
+            )
+        except (OSError, ValueError, KeyError):
+            row["status"] = "stale"
+        records.append(row)
+    return records, specs
+
+
+def _recordings_capability(dataset: Any, item: dict[str, Any]) -> str:
+    status = item.get("status")
+    if status is not None:
+        return str(status)
+    if (
+        dataset.dataset_id == DEFAULT_DATASET_ID
+        or dataset.role == "controlled_demo"
+        or dataset.source == "built_in"
+    ):
+        return "unsupported"
+    if dataset.dataset_id.startswith(("upload:", "local:")) or dataset.source in {
+        "user_upload",
+        "local_filesystem",
+    }:
+        if dataset.selectable:
+            return "not_analyzed"
+        return "not_installed" if dataset.status == "not_installed" else "unsupported"
+    if dataset.status == "not_installed":
+        return "not_installed"
+    return "unsupported"
+
+
 @app.get("/api/datasets")
 async def datasets() -> dict[str, Any]:
+    roots = local_bag_roots()
     catalog = await asyncio.to_thread(
         dataset_catalog,
         root=ROOT,
         fixture_path=FIXTURE,
         upload_dir=UPLOAD_DIR,
+        local_roots=roots,
     )
-    prepared = (
-        await asyncio.to_thread(
-            recording_investigation.evidence.collection,
-            ROOT,
-            Path(os.environ.get("INVESTIGATIONS_DIR", ROOT / "data/investigations")),
+    output = _investigations_dir()
+    prepared, specs = await asyncio.to_thread(
+        _prepared_catalog,
+        ROOT,
+        output,
+        upload_dir=UPLOAD_DIR,
+        local_roots=roots,
+    )
+    admitted = {d["dataset_id"] for d in prepared if d.get("status") == "ready"}
+    fallback_default = (
+        next(
+            (d.dataset_id for d in catalog if d.selectable and d.dataset_id != DEFAULT_DATASET_ID),
+            DEFAULT_DATASET_ID,
         )
-        if (ROOT / "configs/investigations.yaml").exists()
-        else {"datasets": []}
+        if workbench_mode() == "offline"
+        else DEFAULT_DATASET_ID
     )
-    admitted = {d["dataset_id"] for d in prepared["datasets"] if d["status"] == "ready"}
     default = next(
         (d.dataset_id for d in catalog if d.selectable and d.dataset_id in admitted),
-        DEFAULT_DATASET_ID,
+        fallback_default,
     )
     return {
         "default_dataset_id": default,
-        "datasets": await asyncio.to_thread(workbench_catalog, catalog, prepared["datasets"]),
+        "datasets": await asyncio.to_thread(
+            workbench_catalog,
+            catalog,
+            prepared,
+            specs=specs,
+            upload_dir=UPLOAD_DIR,
+            local_roots=roots,
+        ),
     }
 
 
-def workbench_catalog(catalog, prepared):
+def workbench_catalog(
+    catalog,
+    prepared,
+    *,
+    specs: dict[str, dict[str, Any]] | None = None,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+):
     """Join inspectable sources without conflating replay admission with evidence readiness."""
     evidence = {row["dataset_id"]: row for row in prepared}
-    specs = (
-        recording_investigation.evidence.specs(ROOT)
-        if (ROOT / "configs/investigations.yaml").exists()
-        else {}
+    resolved_specs = (
+        specs
+        if specs is not None
+        else _resolve_investigation_specs(ROOT, upload_dir=upload_dir, local_roots=local_roots)
     )
-    output = Path(os.environ.get("INVESTIGATIONS_DIR", ROOT / "data/investigations"))
+    output = _investigations_dir()
     result = []
     for dataset in catalog:
         row = dataset.public_dict()
         item = dict(evidence.get(dataset.dataset_id, {}))
-        spec = specs.get(dataset.dataset_id, {})
-        item.update(
-            {
-                "source_url": spec.get("source"),
-                "license": spec.get("license"),
-                "reference_topics": spec.get("reference_topics", []),
-            }
-        )
-        if item.get("status") in {"ready", "limited"}:
+        bundle_loaded = bool(item.pop("_bundle_loaded", False))
+        spec = resolved_specs.get(dataset.dataset_id, {})
+        item.setdefault("source_url", spec.get("source"))
+        item.setdefault("license", spec.get("license"))
+        item.setdefault("reference_topics", spec.get("reference_topics", []))
+        if (
+            item.get("status") in {"ready", "limited"}
+            and not bundle_loaded
+            and "coverage" not in item
+        ):
             try:
+                load_kwargs: dict[str, Any] = {}
+                if upload_dir is not None:
+                    load_kwargs["upload_dir"] = upload_dir
+                if local_roots:
+                    load_kwargs["local_roots"] = tuple(local_roots)
                 _, metadata = recording_investigation.evidence.load_bundle(
-                    ROOT, output, dataset.dataset_id
+                    ROOT, output, dataset.dataset_id, **load_kwargs
                 )
                 item.update(
                     {key: metadata.get(key) for key in ("coverage", "created_at", "interpretation")}
@@ -373,7 +573,7 @@ def workbench_catalog(catalog, prepared):
             row["mission_duration_ms"] = item["duration_s"] * 1000
         row["capabilities"] = {
             "health": "ready" if dataset.selectable else dataset.status,
-            "recordings": item.get("status", "not_prepared"),
+            "recordings": _recordings_capability(dataset, item),
             "localization": "unsupported",
         }
         result.append(row)
@@ -495,9 +695,30 @@ async def upload_dataset(
         root=ROOT,
         fixture_path=FIXTURE,
         upload_dir=UPLOAD_DIR,
+        local_roots=local_bag_roots(),
     )
-    dataset = next(item for item in catalog if item.path == destination)
-    return dataset.public_dict()
+    resolved_destination = destination.resolve()
+    dataset = next(
+        (
+            item
+            for item in catalog
+            if item.path == destination
+            or (item.path is not None and item.path.resolve() == resolved_destination)
+        ),
+        None,
+    )
+    if dataset is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Uploaded recording could not be indexed in the catalog",
+        )
+    payload = dataset.public_dict()
+    payload["capabilities"] = {
+        "health": "ready" if dataset.selectable else dataset.status,
+        "recordings": "not_analyzed" if dataset.selectable else "unsupported",
+        "localization": "unsupported",
+    }
+    return payload
 
 
 @app.get("/api/localization/evaluation")
@@ -610,6 +831,7 @@ async def events(request: Request) -> StreamingResponse:
 
 @app.post("/api/replay/start")
 async def start_run(request: StartRequest) -> dict[str, Any]:
+    _require_streaming_mode()
     if request.rate not in CONFIG.demo.supported_rates:
         raise HTTPException(status_code=422, detail="Replay rate must be 1 or 5")
     if request.scenario and request.rate != 1:
@@ -627,21 +849,25 @@ async def start_run(request: StartRequest) -> dict[str, Any]:
 
 @app.post("/api/replay/pause")
 async def pause_run() -> dict[str, Any]:
+    _require_streaming_mode()
     return await _replayer_post("/pause")
 
 
 @app.post("/api/replay/resume")
 async def resume_run() -> dict[str, Any]:
+    _require_streaming_mode()
     return await _replayer_post("/resume")
 
 
 @app.post("/api/replay/restart")
 async def restart_run() -> dict[str, Any]:
+    _require_streaming_mode()
     return await _replayer_post("/restart")
 
 
 @app.post("/api/scenarios/camera-dropout")
 async def camera_dropout() -> dict[str, Any]:
+    _require_streaming_mode()
     return await _replayer_post("/scenarios/camera-dropout")
 
 
@@ -824,3 +1050,30 @@ async def flink_summary() -> dict[str, Any]:
     result = await asyncio.to_thread(fetch)
     result["projection_lag"] = CONSUMER.projection_lag()
     return result
+
+
+def mount_static_ui(target_app: FastAPI, static_dir: Path | None = None) -> bool:
+    """Serve a built frontend bundle and SPA fallback without shadowing API routes."""
+    directory = (
+        static_dir.resolve()
+        if static_dir is not None and static_dir.is_dir() and (static_dir / "index.html").is_file()
+        else _static_ui_dir()
+    )
+    if directory is None:
+        return False
+    index_file = directory / "index.html"
+
+    @target_app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str) -> FileResponse:
+        if full_path == "api" or full_path.startswith("api/") or full_path == "healthz":
+            raise HTTPException(status_code=404, detail="Not Found")
+        if full_path:
+            candidate = (directory / full_path).resolve()
+            if candidate.is_relative_to(directory) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_file)
+
+    return True
+
+
+mount_static_ui(app)

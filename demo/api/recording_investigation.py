@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
+from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query
 
@@ -12,23 +15,69 @@ from demo.api.evidence_preparation import EvidencePreparation
 from ros_telemetry_analytics import investigations as evidence
 
 
-def router(root: Path, output: Path) -> APIRouter:
+def router(
+    root: Path,
+    output: Path,
+    *,
+    upload_dir: Path | Callable[[], Path | None] | None = None,
+    local_roots: Callable[[], Sequence[Path]] | Sequence[Path] = (),
+) -> APIRouter:
     routes = APIRouter(prefix="/api/investigations", tags=["recorded evidence"])
-    preparation = EvidencePreparation(root, output)
+    preparation_lock = Lock()
+    preparation: EvidencePreparation | None = None
+
+    def _current_upload_dir() -> Path | None:
+        resolved = upload_dir() if callable(upload_dir) else upload_dir
+        return Path(resolved) if resolved is not None else None
+
+    def _current_local_roots() -> tuple[Path, ...]:
+        resolved = local_roots() if callable(local_roots) else local_roots
+        return tuple(Path(item) for item in resolved)
+
+    def _dynamic_kwargs() -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        current_upload = _current_upload_dir()
+        current_roots = _current_local_roots()
+        if current_upload is not None:
+            kwargs["upload_dir"] = current_upload
+        if current_roots:
+            kwargs["local_roots"] = current_roots
+        return kwargs
+
+    def _preparation() -> EvidencePreparation:
+        nonlocal preparation
+        current_upload = _current_upload_dir()
+        current_roots = _current_local_roots()
+        with preparation_lock:
+            if preparation is None:
+                kwargs: dict[str, Any] = {}
+                if current_upload is not None:
+                    kwargs["upload_dir"] = current_upload
+                if current_roots:
+                    kwargs["local_roots"] = current_roots
+                preparation = EvidencePreparation(root, output, **kwargs)
+            elif callable(upload_dir) or callable(local_roots):
+                with preparation.lock:
+                    if preparation.active is None:
+                        if callable(upload_dir) and hasattr(preparation, "upload_dir"):
+                            preparation.upload_dir = current_upload
+                        if callable(local_roots) and hasattr(preparation, "local_roots"):
+                            preparation.local_roots = current_roots
+            return preparation
 
     @routes.post("/{dataset_id}/preparation", status_code=202)
     def prepare(dataset_id: str, x_requested_with: str | None = Header(default=None)):
         if x_requested_with != "ROS-Workbench":
             raise HTTPException(403, "Rebuild requires the ROS Workbench request header")
-        return preparation.start(dataset_id)
+        return _preparation().start(dataset_id)
 
     @routes.get("/{dataset_id}/preparation")
     def preparation_status(dataset_id: str):
-        return preparation.status(dataset_id)
+        return _preparation().status(dataset_id)
 
     def load(dataset_id: str, analysis_id: str | None = None):
         try:
-            return evidence.load_bundle(root, output, dataset_id, analysis_id)
+            return evidence.load_bundle(root, output, dataset_id, analysis_id, **_dynamic_kwargs())
         except KeyError as exc:
             raise HTTPException(404, "Unknown recording or incomplete evidence") from exc
         except FileNotFoundError as exc:
@@ -53,7 +102,7 @@ def router(root: Path, output: Path) -> APIRouter:
 
     @routes.get("")
     def collection():
-        return evidence.collection(root, output)
+        return evidence.collection(root, output, **_dynamic_kwargs())
 
     @routes.get("/{dataset_id}")
     def detail(dataset_id: str):

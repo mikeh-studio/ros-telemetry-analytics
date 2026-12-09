@@ -341,3 +341,141 @@ def test_summary_and_report_prioritize_severe_findings_before_caps() -> None:
     assert "zz-warning" in report
     assert "late_error" in report
     assert report.index("late_error") < report.index("early_warning")
+
+
+def test_header_receive_skew_ignores_zero_or_missing_and_warns_above_threshold(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from ros_telemetry_analytics.config import load_pipeline_config
+
+    # Verify config parsing and validation of header_skew_warn_ms.
+    cfg_file = tmp_path / "pipeline.yaml"
+    cfg_file.write_text(
+        "analytics:\n  domain_analyzers:\n    header_skew_warn_ms: 250.0\n",
+        encoding="utf-8",
+    )
+    loaded = load_pipeline_config(cfg_file)
+    assert loaded.analytics.domain.header_skew_warn_ms == 250.0
+    cfg_file.write_text(
+        "analytics:\n  domain_analyzers:\n    header_skew_warn_ms: 0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="header_skew_warn_ms"):
+        load_pipeline_config(cfg_file)
+
+    bag_id = "skew-bag"
+    run_dir = tmp_path / "run"
+    records = {
+        "odometry": [
+            # Missing / zero stamps must be ignored completely.
+            {
+                "bag_id": bag_id,
+                "sequence": 1,
+                "topic": "/odom_zero",
+                "timestamp_ns": 10_000_000_000,
+                "source_timestamp_ns": 0,
+                "position_x": 0.0,
+                "position_y": 0.0,
+                "position_z": 0.0,
+                "linear_x": 0.0,
+                "linear_y": 0.0,
+                "linear_z": 0.0,
+            },
+            {
+                "bag_id": bag_id,
+                "sequence": 2,
+                "topic": "/odom_zero",
+                "timestamp_ns": 11_000_000_000,
+                "source_timestamp_ns": None,
+                "position_x": 0.0,
+                "position_y": 0.0,
+                "position_z": 0.0,
+                "linear_x": 0.0,
+                "linear_y": 0.0,
+                "linear_z": 0.0,
+            },
+            # Nominal topic well within 500ms threshold (10ms skew).
+            {
+                "bag_id": bag_id,
+                "sequence": 3,
+                "topic": "/odom_ok",
+                "timestamp_ns": 1_010_000_000,
+                "source_timestamp_ns": 1_000_000_000,
+                "position_x": 0.0,
+                "position_y": 0.0,
+                "position_z": 0.0,
+                "linear_x": 0.0,
+                "linear_y": 0.0,
+                "linear_z": 0.0,
+            },
+        ],
+        "imu": [
+            # Negative skew (-750 ms) and positive skew (+900 ms) exceed 500 ms.
+            {
+                "bag_id": bag_id,
+                "sequence": 10,
+                "topic": "/imu_skewed",
+                "timestamp_ns": 2_000_000_000,
+                "source_timestamp_ns": 2_750_000_000,
+                "angular_velocity_x": 0.0,
+                "angular_velocity_y": 0.0,
+                "angular_velocity_z": 0.0,
+                "linear_acceleration_x": 0.0,
+                "linear_acceleration_y": 0.0,
+                "linear_acceleration_z": 9.8,
+            },
+            {
+                "bag_id": bag_id,
+                "sequence": 11,
+                "topic": "/imu_skewed",
+                "timestamp_ns": 2_100_000_000,
+                "source_timestamp_ns": 1_200_000_000,
+                "angular_velocity_x": 0.0,
+                "angular_velocity_y": 0.0,
+                "angular_velocity_z": 0.0,
+                "linear_acceleration_x": 0.0,
+                "linear_acceleration_y": 0.0,
+                "linear_acceleration_z": 9.8,
+            },
+        ],
+    }
+    _write_records(run_dir, records)
+
+    metrics, events, _summary = run_domain_analysis(
+        run_dir, DomainAnalyticsConfig(header_skew_warn_ms=500.0)
+    )
+
+    skew_metrics = metrics.filter(pl.col("metric").str.starts_with("header_receive_skew_"))
+    assert "/odom_zero" not in set(skew_metrics.get_column("topic"))
+
+    odom_ok_max = skew_metrics.filter(
+        (pl.col("topic") == "/odom_ok") & (pl.col("metric") == "header_receive_skew_max_abs_ms")
+    ).row(0, named=True)
+    assert odom_ok_max["value"] == pytest.approx(10.0)
+    assert odom_ok_max["status"] == "ok"
+
+    imu_max = skew_metrics.filter(
+        (pl.col("topic") == "/imu_skewed") & (pl.col("metric") == "header_receive_skew_max_abs_ms")
+    ).row(0, named=True)
+    assert imu_max["value"] == pytest.approx(900.0)
+    assert imu_max["status"] == "warn"
+
+    imu_p95 = skew_metrics.filter(
+        (pl.col("topic") == "/imu_skewed") & (pl.col("metric") == "header_receive_skew_p95_ms")
+    ).row(0, named=True)
+    assert imu_p95["value"] == pytest.approx(900.0)
+    assert imu_p95["status"] == "warn"
+
+    skew_events = events.filter(pl.col("event_type") == "header_stamp_skew")
+    assert skew_events.height == 1
+    row = skew_events.row(0, named=True)
+    assert row["domain"] == "imu"
+    assert row["topic"] == "/imu_skewed"
+    assert row["severity"] == "warn"
+    assert row["observed_value"] == pytest.approx(900.0)
+    assert row["threshold"] == pytest.approx(500.0)
+    assert row["unit"] == "ms"
+    assert row["start_timestamp_ns"] == 2_000_000_000
+    assert row["end_timestamp_ns"] == 2_100_000_000

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
+import struct
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -412,12 +415,180 @@ def _diagnostic_rows(
     return rows
 
 
+def is_compressed_image(message: Any) -> bool:
+    return hasattr(message, "format") and not hasattr(message, "encoding")
+
+
+def _as_uint8_array(data: Any) -> np.ndarray:
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return np.frombuffer(data, dtype=np.uint8)
+    return np.asarray(data, dtype=np.uint8).reshape(-1)
+
+
+def _paeth_predictor(left: int, up: int, up_left: int) -> int:
+    estimate = left + up - up_left
+    dist_left = abs(estimate - left)
+    dist_up = abs(estimate - up)
+    dist_up_left = abs(estimate - up_left)
+    if dist_left <= dist_up and dist_left <= dist_up_left:
+        return left
+    if dist_up <= dist_up_left:
+        return up
+    return up_left
+
+
+def _decode_png_bytes(raw: bytes) -> tuple[np.ndarray, str] | None:
+    """Decode standard 8-bit non-interlaced grayscale/RGB/RGBA PNG bytes without Pillow."""
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    offset = 8
+    ihdr: bytes | None = None
+    idats: list[bytes] = []
+    while offset + 12 <= len(raw):
+        length, kind = struct.unpack(">I4s", raw[offset : offset + 8])
+        end = offset + 8 + length
+        if end + 4 > len(raw):
+            return None
+        payload = raw[offset + 8 : end]
+        offset = end + 4
+        if kind == b"IHDR":
+            if length != 13:
+                return None
+            ihdr = payload
+        elif kind == b"IDAT":
+            idats.append(payload)
+        elif kind == b"IEND":
+            break
+    if ihdr is None or not idats:
+        return None
+    width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
+        ">IIBBBBB", ihdr
+    )
+    channels = {0: 1, 2: 3, 6: 4}.get(color_type)
+    if (
+        width <= 0
+        or height <= 0
+        or bit_depth != 8
+        or channels is None
+        or compression != 0
+        or filter_method != 0
+        or interlace != 0
+        or width * height > 64_000_000
+    ):
+        return None
+    try:
+        decompressed = zlib.decompress(b"".join(idats))
+    except zlib.error:
+        return None
+    stride = width * channels
+    if len(decompressed) != height * (stride + 1):
+        return None
+    reconstructed = bytearray(height * stride)
+    prev = bytes(stride)
+    pos = 0
+    for row_index in range(height):
+        filter_type = decompressed[pos]
+        pos += 1
+        scanline = decompressed[pos : pos + stride]
+        pos += stride
+        row = bytearray(stride)
+        if filter_type == 0:
+            row[:] = scanline
+        elif filter_type == 1:
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                row[i] = (scanline[i] + left) & 0xFF
+        elif filter_type == 2:
+            for i in range(stride):
+                row[i] = (scanline[i] + prev[i]) & 0xFF
+        elif filter_type == 3:
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                row[i] = (scanline[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif filter_type == 4:
+            for i in range(stride):
+                left = row[i - channels] if i >= channels else 0
+                up = prev[i]
+                up_left = prev[i - channels] if i >= channels else 0
+                row[i] = (scanline[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        else:
+            return None
+        row_start = row_index * stride
+        reconstructed[row_start : row_start + stride] = row
+        prev = bytes(row)
+    pixels = np.frombuffer(reconstructed, dtype=np.uint8)
+    if color_type == 0:
+        return pixels.reshape(height, width).copy(), "mono8"
+    if color_type == 2:
+        return pixels.reshape(height, width, 3).copy(), "rgb8"
+    return pixels.reshape(height, width, 4)[:, :, :3].copy(), "rgb8"
+
+
+def decode_compressed_image(message: Any) -> tuple[np.ndarray, str] | None:
+    """Decode a ROS CompressedImage into a uint8 array and normalized encoding.
+
+    Returns `(array, encoding)` with `encoding` in `{"mono8", "rgb8"}` for supported
+    JPEG/PNG payloads, or `None` cleanly for corrupt or unsupported codecs (e.g. H.264).
+    """
+    try:
+        raw = _as_uint8_array(message.data).tobytes()
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        from PIL import Image as PILImage
+    except ImportError:
+        PILImage = None
+    if PILImage is not None:
+        try:
+            with PILImage.open(io.BytesIO(raw)) as img:
+                img.load()
+                if img.mode in {"L", "1"}:
+                    array = np.asarray(img.convert("L"), dtype=np.uint8)
+                    return array, "mono8"
+                if img.mode in {"I", "I;16", "I;16B", "I;16L"}:
+                    arr = np.asarray(img)
+                    if arr.dtype == np.uint16:
+                        scaled = (arr.astype(np.float32) / 257.0).clip(0, 255).astype(np.uint8)
+                        return scaled, "mono8"
+                array = np.asarray(img.convert("RGB"), dtype=np.uint8)
+                return array, "rgb8"
+        except Exception:
+            return None
+    return _decode_png_bytes(raw)
+
+
+def _grayscale_metrics(grayscale: np.ndarray) -> tuple[float | None, float | None]:
+    height, width = grayscale.shape[:2]
+    if height <= 0 or width <= 0:
+        return None, None
+    sample_stride = max(1, max(height, width) // 256)
+    sampled = grayscale[::sample_stride, ::sample_stride].astype(np.float32, copy=False)
+    mean_intensity = float(sampled.mean()) if sampled.size else None
+    differences: list[float] = []
+    if sampled.shape[0] > 1:
+        differences.append(float(np.abs(np.diff(sampled, axis=0)).mean()))
+    if sampled.shape[1] > 1:
+        differences.append(float(np.abs(np.diff(sampled, axis=1)).mean()))
+    sharpness = sum(differences) / len(differences) if differences else None
+    return mean_intensity, sharpness
+
+
 def _image_statistics(
     message: Any,
 ) -> tuple[int, float | None, float | None, float | None, float | None, str]:
-    data = np.asarray(message.data, dtype=np.uint8).reshape(-1)
+    data = _as_uint8_array(message.data)
     content_hash = hashlib.blake2b(memoryview(data), digest_size=8).hexdigest()
     data_bytes = int(data.nbytes)
+    if is_compressed_image(message):
+        decoded = decode_compressed_image(message)
+        if decoded is None:
+            return data_bytes, None, None, None, None, content_hash
+        pixels, _encoding = decoded
+        grayscale = pixels if pixels.ndim == 2 else pixels.mean(axis=2)
+        mean_intensity, sharpness = _grayscale_metrics(grayscale)
+        return data_bytes, mean_intensity, sharpness, None, None, content_hash
     height = int(message.height)
     width = int(message.width)
     step = int(message.step)
@@ -469,15 +640,7 @@ def _image_statistics(
         pixels = byte_rows[:, :active_width].reshape(height, width, channels)
         grayscale = pixels[:, :, 0] if channels == 1 else pixels.mean(axis=2)
 
-    sample_stride = max(1, max(height, width) // 256)
-    sampled = grayscale[::sample_stride, ::sample_stride].astype(np.float32, copy=False)
-    mean_intensity = float(sampled.mean()) if sampled.size else None
-    differences: list[float] = []
-    if sampled.shape[0] > 1:
-        differences.append(float(np.abs(np.diff(sampled, axis=0)).mean()))
-    if sampled.shape[1] > 1:
-        differences.append(float(np.abs(np.diff(sampled, axis=1)).mean()))
-    sharpness = sum(differences) / len(differences) if differences else None
+    mean_intensity, sharpness = _grayscale_metrics(grayscale)
     return data_bytes, mean_intensity, sharpness, None, None, content_hash
 
 
@@ -491,15 +654,22 @@ def _image_row(
     compressed: bool,
 ) -> dict[str, Any]:
     if compressed:
-        data = np.asarray(message.data, dtype=np.uint8).reshape(-1)
+        data = _as_uint8_array(message.data)
         data_bytes = int(data.nbytes)
-        mean_intensity = None
-        sharpness = None
+        content_hash = hashlib.blake2b(memoryview(data), digest_size=8).hexdigest()
+        decoded = decode_compressed_image(message)
+        if decoded is None:
+            height = 0
+            width = 0
+            mean_intensity = None
+            sharpness = None
+        else:
+            pixels, _normalized_encoding = decoded
+            height, width = int(pixels.shape[0]), int(pixels.shape[1])
+            grayscale = pixels if pixels.ndim == 2 else pixels.mean(axis=2)
+            mean_intensity, sharpness = _grayscale_metrics(grayscale)
         mean_depth_m = None
         valid_pixel_fraction = None
-        content_hash = hashlib.blake2b(memoryview(data), digest_size=8).hexdigest()
-        height = 0
-        width = 0
         encoding = str(message.format or "")
         step = 0
     else:

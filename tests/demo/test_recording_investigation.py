@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 
 from fastapi import FastAPI
 
+from demo.api import recording_investigation
 from demo.api.evidence_preparation import EvidencePreparation
 from demo.api.recording_investigation import router
 from ros_telemetry_analytics import investigations as evidence
@@ -111,3 +112,183 @@ def test_read_only_api_identity_and_interval_errors(tmp_path: Path, monkeypatch)
         == 202
     )
     assert calls == ["test"]
+
+
+def test_router_forwards_upload_dir_and_dynamic_local_roots(tmp_path: Path, monkeypatch):
+    upload_dir = tmp_path / "uploads"
+    root_a = tmp_path / "bags_a"
+    root_b = tmp_path / "bags_b"
+    current_roots = [root_a]
+
+    prep_calls: list[dict] = []
+
+    class FakePreparation:
+        def __init__(self, root: Path, output: Path, *, upload_dir=None, local_roots=()):
+            self.root = root
+            self.output = output
+            self.upload_dir = upload_dir
+            self.local_roots = local_roots
+            self.active = None
+            from threading import Lock
+
+            self.lock = Lock()
+            prep_calls.append({"init": (root, output, upload_dir, tuple(local_roots))})
+
+        def start(self, dataset_id: str) -> dict:
+            prep_calls.append(
+                {
+                    "start": dataset_id,
+                    "upload_dir": self.upload_dir,
+                    "local_roots": tuple(self.local_roots),
+                }
+            )
+            return {"status": "running"}
+
+        def status(self, dataset_id: str) -> dict:
+            prep_calls.append(
+                {
+                    "status": dataset_id,
+                    "upload_dir": self.upload_dir,
+                    "local_roots": tuple(self.local_roots),
+                }
+            )
+            return {"status": "idle"}
+
+    monkeypatch.setattr(recording_investigation, "EvidencePreparation", FakePreparation)
+
+    metadata = {"analysis_id": "a" * 32, "analysis_path": "analysis"}
+    load_calls: list[dict] = []
+    collection_calls: list[dict] = []
+
+    def fake_load(root, output, dataset_id, analysis_id=None, *, upload_dir=None, local_roots=()):
+        load_calls.append(
+            {
+                "dataset_id": dataset_id,
+                "analysis_id": analysis_id,
+                "upload_dir": upload_dir,
+                "local_roots": tuple(local_roots),
+            }
+        )
+        return tmp_path, metadata
+
+    def fake_collection(root, output, *, upload_dir=None, local_roots=()):
+        collection_calls.append({"upload_dir": upload_dir, "local_roots": tuple(local_roots)})
+        return {"datasets": []}
+
+    monkeypatch.setattr(evidence, "load_bundle", fake_load)
+    monkeypatch.setattr(evidence, "collection", fake_collection)
+    monkeypatch.setattr(evidence, "public_metadata", lambda *_args: dict(metadata))
+    monkeypatch.setattr(evidence, "rows", lambda _path: [])
+    monkeypatch.setattr(
+        evidence,
+        "interval",
+        lambda *_args: {"analysis_id": metadata["analysis_id"], "series": []},
+    )
+    monkeypatch.setattr(
+        evidence,
+        "incident_list",
+        lambda *_args: {"analysis_id": metadata["analysis_id"], "incidents": []},
+    )
+    monkeypatch.setattr(
+        evidence,
+        "incident_detail",
+        lambda *_args: {"analysis_id": metadata["analysis_id"], "incident_id": "inc-1"},
+    )
+
+    app = FastAPI()
+    app.include_router(
+        router(
+            tmp_path,
+            tmp_path / "evidence",
+            upload_dir=upload_dir,
+            local_roots=lambda: tuple(current_roots),
+        )
+    )
+
+    def request(method: str, path: str, params=None, headers=None):
+        async def call():
+            messages = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                messages.append(message)
+
+            await app(
+                {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": method,
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode(),
+                    "query_string": urlencode(params or {}).encode(),
+                    "headers": headers or [],
+                    "client": ("test", 123),
+                    "server": ("test", 80),
+                    "root_path": "",
+                },
+                receive,
+                send,
+            )
+            return SimpleNamespace(
+                status_code=messages[0]["status"],
+                json=lambda: json.loads(b"".join(m.get("body", b"") for m in messages)),
+            )
+
+        return asyncio.run(call())
+
+    assert request("GET", "/api/investigations").status_code == 200
+    assert collection_calls == [{"upload_dir": upload_dir, "local_roots": (root_a,)}]
+
+    assert request("GET", "/api/investigations/upload:mission.mcap").status_code == 200
+    assert (
+        request(
+            "GET",
+            "/api/investigations/local:bag__1234/interval",
+            params={"analysis_id": "a" * 32, "start_s": 0, "end_s": 1},
+        ).status_code
+        == 200
+    )
+    assert (
+        request(
+            "GET",
+            "/api/investigations/local:bag__1234/incidents",
+            params={"analysis_id": "a" * 32},
+        ).status_code
+        == 200
+    )
+    assert (
+        request(
+            "GET",
+            "/api/investigations/local:bag__1234/incidents/inc-1",
+            params={"analysis_id": "a" * 32},
+        ).status_code
+        == 200
+    )
+    assert len(load_calls) == 4
+    assert all(call["upload_dir"] == upload_dir for call in load_calls)
+    assert all(call["local_roots"] == (root_a,) for call in load_calls)
+
+    assert (
+        request(
+            "POST",
+            "/api/investigations/local:bag__1234/preparation",
+            headers=[(b"x-requested-with", b"ROS-Workbench")],
+        ).status_code
+        == 202
+    )
+    current_roots.append(root_b)
+    assert request("GET", "/api/investigations/local:bag__1234/preparation").status_code == 200
+    assert prep_calls[0]["init"][2:] == (upload_dir, (root_a,))
+    assert prep_calls[1] == {
+        "start": "local:bag__1234",
+        "upload_dir": upload_dir,
+        "local_roots": (root_a,),
+    }
+    assert prep_calls[2] == {
+        "status": "local:bag__1234",
+        "upload_dir": upload_dir,
+        "local_roots": (root_a, root_b),
+    }

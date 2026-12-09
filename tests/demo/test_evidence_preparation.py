@@ -228,3 +228,114 @@ def test_root_api_drops_worker_to_output_owner(tmp_path, monkeypatch):
     assert captured["user"] == output.stat().st_uid
     assert captured["group"] == output.stat().st_gid
     assert captured["extra_groups"] == []
+
+
+def test_worker_stderr_captured_logged_and_surfaced_safely(tmp_path, monkeypatch, caplog):
+    (tmp_path / "source.bag").touch()
+    output = tmp_path / "output"
+    monkeypatch.setattr(jobs.evidence, "specs", lambda root: {"a": {"input": "source.bag"}})
+    traceback_stderr = (
+        "Traceback (most recent call last):\n"
+        '  File "/secret/internal/module.py", line 42, in run\n'
+        "    raise RuntimeError('corrupt mcap footer')\n"
+        "RuntimeError: corrupt mcap footer\n"
+    )
+
+    def crashed(*args, **kwargs):
+        assert kwargs.get("capture_output") is True or kwargs.get("stderr") == subprocess.PIPE
+        return SimpleNamespace(returncode=1, stdout="", stderr=traceback_stderr)
+
+    monkeypatch.setattr(jobs.subprocess, "run", crashed)
+    manager = jobs.EvidencePreparation(tmp_path, output)
+    with caplog.at_level("ERROR", logger=jobs.logger.name):
+        manager.start("a")
+        result = wait_for_job(manager, "a")
+
+    assert result["status"] == "failed"
+    assert "RuntimeError: corrupt mcap footer" in result["error"]
+    assert "Traceback" not in result["error"]
+    assert "/secret/internal/module.py" not in result["error"]
+    assert "corrupt mcap footer" in caplog.text
+
+
+def test_dynamic_preparation_passes_flags_and_worker_skips_curated_publish(
+    tmp_path, monkeypatch, write_serialized_bag
+):
+    from rosbags.rosbag2 import StoragePlugin
+    from test_investigations import image
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    local_root = tmp_path / "local"
+    local_root.mkdir()
+    output = tmp_path / "output"
+
+    bag = write_serialized_bag(
+        tmp_path / "stage",
+        [("/camera", image(i), i * 1_000_000_000) for i in range(3)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    (upload_dir / "sample.mcap").write_bytes(next(bag.glob("*.mcap")).read_bytes())
+
+    # Verify EvidencePreparation rejects traversal and forwards dynamic flags.
+    seen_commands = []
+
+    def fake_run(command, **kwargs):
+        seen_commands.append(command)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"status": "completed", "analysis_id": "b" * 32}),
+            stderr="",
+        )
+
+    manager = jobs.EvidencePreparation(
+        root, output, upload_dir=upload_dir, local_roots=(local_root,)
+    )
+    with pytest.raises(HTTPException) as traversal:
+        manager.start("upload:../escape.mcap")
+    assert traversal.value.status_code == 404
+
+    with monkeypatch.context() as mp:
+        mp.setattr(jobs.subprocess, "run", fake_run)
+        assert manager.start("upload:sample.mcap")["status"] == "running"
+        result = wait_for_job(manager, "upload:sample.mcap")
+    assert result == {"status": "completed", "analysis_id": "b" * 32}
+    assert "--upload-dir" in seen_commands[0]
+    assert str(upload_dir) in seen_commands[0]
+    assert "--local-root" in seen_commands[0]
+    assert str(local_root) in seen_commands[0]
+    safe_job = output / f".preparation-{jobs.evidence.storage_key('upload:sample.mcap')}.json"
+    assert safe_job.is_file()
+
+    # Exercise the real worker subprocess for upload:sample.mcap without recording_cases.yaml.
+    real_output = tmp_path / "real_output"
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "demo.api.evidence_worker",
+            "--root",
+            str(root),
+            "--output",
+            str(real_output),
+            "--dataset",
+            "upload:sample.mcap",
+            "--upload-dir",
+            str(upload_dir),
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert process.returncode == 0, process.stderr
+    payload = json.loads(process.stdout.splitlines()[-1])
+    assert payload["status"] == "completed"
+    assert "warning" not in payload
+    _, metadata = jobs.evidence.load_bundle(
+        root, real_output, "upload:sample.mcap", upload_dir=upload_dir
+    )
+    assert metadata["status"] == "ready"
+    assert metadata["dataset_id"] == "upload:sample.mcap"

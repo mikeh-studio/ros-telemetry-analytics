@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 
 from demo.api import app as api_module
 from demo.api.app import app
@@ -200,7 +202,35 @@ def test_upload_validates_and_publishes_a_recording(tmp_path, monkeypatch, write
 
     assert result["dataset_id"] == "upload:my_mission.db3"
     assert result["selectable"] is True
+    assert result["capabilities"]["recordings"] == "not_analyzed"
     assert (upload_dir / "my_mission.db3").is_file()
+
+
+def test_upload_handles_missing_catalog_match_without_stop_iteration(
+    tmp_path, monkeypatch, write_bag
+) -> None:
+    bag_directory = write_bag(
+        tmp_path / "source",
+        [("/imu/data", "sensor_msgs/msg/Imu", 1_000_000)],
+    )
+    source = next(bag_directory.glob("*.db3"))
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    monkeypatch.setattr(api_module, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(api_module, "MAX_UPLOAD_BYTES", source.stat().st_size)
+    monkeypatch.setattr(api_module, "dataset_catalog", lambda **_kwargs: [])
+
+    class UploadRequest:
+        headers: dict[str, str] = {}
+
+        async def stream(self):
+            yield source.read_bytes()
+
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(api_module.upload_dataset(UploadRequest(), "missing_index.db3"))
+
+    assert raised.value.status_code == 500
+    assert "could not be indexed" in raised.value.detail
 
 
 @pytest.mark.parametrize("content_length", ["", "abc", "-1", "+1", "1.5", " 1", "1,1", "１２"])
@@ -366,6 +396,7 @@ def test_health_reports_each_runtime_authority(monkeypatch) -> None:
     payload = json.loads(response.body)
     assert response.status_code == 200
     assert payload["status"] == "ready"
+    assert payload["mode"] == "streaming"
     assert payload["services"] == {
         "kafka": "ready",
         "flink": "ready",
@@ -373,6 +404,57 @@ def test_health_reports_each_runtime_authority(monkeypatch) -> None:
         "projection_api": "ready",
         "replayer": "ready",
     }
+
+
+def test_offline_mode_health_lifespan_and_replay_guards(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("WORKBENCH_MODE", "offline")
+    upload_dir = tmp_path / "offline_uploads"
+    monkeypatch.setattr(api_module, "UPLOAD_DIR", upload_dir)
+
+    def fail_probe(*_args, **_kwargs):
+        pytest.fail("Offline health check must not probe replayer or Flink")
+
+    monkeypatch.setattr(api_module.urllib.request, "urlopen", fail_probe)
+
+    response = asyncio.run(api_module.health())
+    assert response.status_code == 200
+    assert json.loads(response.body) == {
+        "status": "ready",
+        "mode": "offline",
+        "services": {"projection_api": "ready"},
+        "source": "offline_recordings",
+    }
+
+    async def fail_async(*_args, **_kwargs):
+        pytest.fail("Offline lifespan must not touch ProjectionConsumer or streaming verification")
+
+    monkeypatch.setattr(api_module.CONSUMER, "start", fail_async)
+    monkeypatch.setattr(api_module.CONSUMER, "stop", fail_async)
+    monkeypatch.setattr(api_module, "_resume_pending_summary_verification", fail_async)
+
+    async def run_lifespan() -> None:
+        async with api_module.lifespan(app):
+            assert upload_dir.is_dir()
+
+    asyncio.run(run_lifespan())
+
+    for call in (
+        lambda: api_module.start_run(api_module.StartRequest()),
+        api_module.pause_run,
+        api_module.resume_run,
+        api_module.restart_run,
+        api_module.camera_dropout,
+    ):
+        with pytest.raises(HTTPException) as raised:
+            asyncio.run(call())
+        assert raised.value.status_code == 409
+        assert raised.value.detail == "Replay streaming is disabled in offline mode."
+
+
+def test_workbench_mode_rejects_unknown_value(monkeypatch) -> None:
+    monkeypatch.setenv("WORKBENCH_MODE", "invalid_mode")
+    with pytest.raises(ValueError, match="Unsupported WORKBENCH_MODE"):
+        api_module.workbench_mode()
 
 
 def test_flink_summary_exposes_curated_runtime_authorities(monkeypatch) -> None:
@@ -506,18 +588,212 @@ def test_workbench_catalog_separates_evaluation_from_replay(tmp_path, monkeypatc
         tmp_path / "a.bag",
         "ready",
         uploaded=True,
+        role="user_upload",
     )
-    result = api_module.workbench_catalog([upload], [])
+    demo = ReplayDataset(
+        "warehouse_run_17",
+        "Warehouse Run 17",
+        "Synthetic",
+        "built_in",
+        "rosbag2_mcap",
+        tmp_path / "demo.mcap",
+        "ready",
+        role="controlled_demo",
+    )
+    result = api_module.workbench_catalog([demo, upload], [])
     assert result[0]["capabilities"] == {
         "health": "ready",
-        "recordings": "not_prepared",
+        "recordings": "unsupported",
         "localization": "unsupported",
     }
-    assert result[1]["dataset_id"] == "localization:version1"
-    assert result[1]["selectable"] is False
-    assert result[1]["capabilities"]["localization"] == "ready"
-    assert len(result[1]["runs"]) == 1
-    assert "path" not in result[0]
+    assert result[1]["capabilities"] == {
+        "health": "ready",
+        "recordings": "not_analyzed",
+        "localization": "unsupported",
+    }
+    assert result[2]["dataset_id"] == "localization:version1"
+    assert result[2]["selectable"] is False
+    assert result[2]["capabilities"]["localization"] == "ready"
+    assert len(result[2]["runs"]) == 1
+    assert "path" not in result[1]
+
+
+def test_datasets_endpoint_loads_each_bundle_at_most_once_and_exposes_dynamic_states(
+    tmp_path, monkeypatch
+) -> None:
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    upload_bag = upload_dir / "sample.mcap"
+    upload_bag.write_bytes(b"upload-bag")
+
+    local_dir = tmp_path / "local_bags"
+    local_dir.mkdir()
+    local_bag = local_dir / "field_run.mcap"
+    local_bag.write_bytes(b"local-bag")
+
+    monkeypatch.setenv("WORKBENCH_MODE", "offline")
+    monkeypatch.setenv("LOCAL_BAG_ROOTS", str(local_dir))
+    monkeypatch.setenv("INVESTIGATIONS_DIR", str(tmp_path / "investigations"))
+    monkeypatch.setattr(api_module, "ROOT", tmp_path)
+    monkeypatch.setattr(api_module, "FIXTURE", tmp_path / "missing_fixture.mcap")
+    monkeypatch.setattr(api_module, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(
+        api_module.localization_investigation,
+        "metadata",
+        lambda _: {"status": "unavailable"},
+    )
+
+    from ros_telemetry_analytics.discovery import discover_bags
+
+    local_source = discover_bags([local_dir])[0]
+    local_id = f"local:{local_source.bag_id}"
+    upload_id = "upload:sample.mcap"
+
+    def fake_resolve_specs(root, *, upload_dir=None, local_roots=()):
+        assert upload_dir == tmp_path / "uploads"
+        assert tuple(local_roots) == (local_dir.resolve(),)
+        return {
+            upload_id: {
+                "name": "Sample",
+                "input": str(upload_bag),
+                "profile": None,
+                "role": "user_upload",
+                "purpose": "Uploaded recording",
+                "source": "user_upload",
+                "license": "not recorded",
+                "reference_topics": [],
+            },
+            local_id: {
+                "name": "Field Run",
+                "input": str(local_bag),
+                "profile": None,
+                "role": "local_recording",
+                "purpose": "Local recording",
+                "source": "local_filesystem",
+                "license": "not recorded",
+                "reference_topics": [],
+            },
+        }
+
+    built: set[str] = set()
+    load_counts: dict[str, int] = {}
+
+    def fake_load_bundle(
+        root, output, dataset_id, analysis_id=None, *, upload_dir=None, local_roots=()
+    ):
+        load_counts[dataset_id] = load_counts.get(dataset_id, 0) + 1
+        if dataset_id not in built:
+            raise FileNotFoundError(dataset_id)
+        return tmp_path / "bundle", {
+            "status": "ready",
+            "analysis_id": "a" * 32,
+            "duration_s": 12.5,
+            "integrity": {"verified": True},
+            "preview_count": 2,
+            "coverage": [{"topic": "/imu/data"}],
+            "created_at": "2026-01-01T00:00:00Z",
+            "interpretation": "Observed timing and sensor metrics.",
+        }
+
+    monkeypatch.setattr(
+        api_module.recording_investigation.evidence,
+        "resolve_specs",
+        fake_resolve_specs,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        api_module.recording_investigation.evidence, "load_bundle", fake_load_bundle
+    )
+
+    before = asyncio.run(api_module.datasets())
+    by_id_before = {row["dataset_id"]: row for row in before["datasets"]}
+    assert by_id_before[upload_id]["capabilities"]["recordings"] == "not_analyzed"
+    assert by_id_before[local_id]["capabilities"]["recordings"] == "not_analyzed"
+    assert by_id_before["warehouse_run_17"]["capabilities"]["recordings"] == "unsupported"
+    assert load_counts == {upload_id: 1, local_id: 1}
+
+    built.update({upload_id, local_id})
+    load_counts.clear()
+    after = asyncio.run(api_module.datasets())
+    by_id_after = {row["dataset_id"]: row for row in after["datasets"]}
+    assert by_id_after[upload_id]["capabilities"]["recordings"] == "ready"
+    assert by_id_after[local_id]["capabilities"]["recordings"] == "ready"
+    assert by_id_after[local_id]["coverage"] == [{"topic": "/imu/data"}]
+    assert by_id_after[local_id]["mission_duration_ms"] == 12_500
+    assert load_counts == {upload_id: 1, local_id: 1}
+
+
+def test_static_ui_mount_serves_spa_without_shadowing_api(tmp_path) -> None:
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html><body>Workbench UI</body></html>", encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("do-not-leak", encoding="utf-8")
+
+    test_app = FastAPI()
+
+    @test_app.get("/healthz")
+    async def healthz():
+        return {"status": "ready"}
+
+    @test_app.get("/api/health")
+    async def api_health():
+        return {"status": "ready", "mode": "offline"}
+
+    assert api_module.mount_static_ui(test_app, dist) is True
+
+    def get(path: str) -> SimpleNamespace:
+        async def call():
+            messages = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                messages.append(message)
+
+            await test_app(
+                {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode(),
+                    "query_string": b"",
+                    "headers": [],
+                    "client": ("test", 123),
+                    "server": ("test", 80),
+                    "root_path": "",
+                },
+                receive,
+                send,
+            )
+            return SimpleNamespace(
+                status_code=messages[0]["status"],
+                body=b"".join(m.get("body", b"") for m in messages).decode("utf-8"),
+            )
+
+        return asyncio.run(call())
+
+    assert get("/healthz").status_code == 200
+    assert json.loads(get("/api/health").body)["mode"] == "offline"
+    assert get("/api/nonexistent").status_code == 404
+    assert "Workbench UI" in get("/").body
+    assert "Workbench UI" in get("/recordings/local:bag").body
+    assert "console.log('ok');" in get("/assets/app.js").body
+    traversal = get("/../secret.txt")
+    assert "do-not-leak" not in traversal.body
+
+
+def test_local_bag_roots_parses_pathsep_and_deduplicates(tmp_path, monkeypatch) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    monkeypatch.setenv(
+        "LOCAL_BAG_ROOTS",
+        os.pathsep.join([str(dir_a), "", str(dir_b), str(dir_a)]),
+    )
+    assert api_module.local_bag_roots() == (dir_a.resolve(), dir_b.resolve())
 
 
 def test_selected_localization_rejects_other_dataset_and_obsolete_version(monkeypatch):

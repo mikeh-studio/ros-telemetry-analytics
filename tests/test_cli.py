@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -125,3 +128,119 @@ def test_cli_study_localization_uses_explicit_split(tmp_path, monkeypatch, capsy
         "manifest": Path("split.json"),
     }
     assert json.loads(capsys.readouterr().out)["evaluation"]["run_count"] == 6
+
+
+def test_cli_serve_defaults_and_wiring(tmp_path: Path, monkeypatch) -> None:
+    bag_a = tmp_path / "bags_a"
+    bag_b = tmp_path / "bags_b"
+    bag_a.mkdir()
+    bag_b.mkdir()
+    output_dir = tmp_path / "investigations"
+    upload_dir = tmp_path / "uploads"
+    static_dir = tmp_path / "dist"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    uvicorn_calls: list[tuple[str, str, int]] = []
+    fake_uvicorn = SimpleNamespace(
+        run=lambda app_target, host, port: uvicorn_calls.append((app_target, host, port))
+    )
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "fastapi", SimpleNamespace())
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    for var in (
+        "WORKBENCH_MODE",
+        "LOCAL_BAG_ROOTS",
+        "INVESTIGATIONS_DIR",
+        "DATASET_UPLOAD_DIR",
+        "WORKBENCH_STATIC_DIR",
+    ):
+        os.environ.pop(var, None)
+
+    exit_code = cli.main(
+        [
+            "serve",
+            str(bag_a),
+            "--input",
+            str(bag_b),
+            "--output",
+            str(output_dir),
+            "--upload-dir",
+            str(upload_dir),
+            "--static-dir",
+            str(static_dir),
+        ]
+    )
+
+    assert exit_code == 0
+    assert uvicorn_calls == [("demo.api.app:app", "127.0.0.1", 8000)]
+    assert os.environ["WORKBENCH_MODE"] == "offline"
+    assert os.environ["LOCAL_BAG_ROOTS"] == os.pathsep.join(
+        [str(bag_a.resolve()), str(bag_b.resolve())]
+    )
+    assert os.environ["INVESTIGATIONS_DIR"] == str(output_dir.resolve())
+    assert os.environ["DATASET_UPLOAD_DIR"] == str(upload_dir.resolve())
+    assert os.environ["WORKBENCH_STATIC_DIR"] == str(static_dir.resolve())
+
+
+def test_cli_serve_auto_detects_static_dir_and_custom_host_port(
+    tmp_path: Path, monkeypatch
+) -> None:
+    uvicorn_calls: list[tuple[str, str, int]] = []
+    fake_uvicorn = SimpleNamespace(
+        run=lambda app_target, host, port: uvicorn_calls.append((app_target, host, port))
+    )
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "fastapi", SimpleNamespace())
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    os.environ.pop("WORKBENCH_STATIC_DIR", None)
+    os.environ.pop("LOCAL_BAG_ROOTS", None)
+
+    exit_code = cli.main(
+        [
+            "serve",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8123",
+            "--output",
+            str(tmp_path / "out"),
+        ]
+    )
+
+    assert exit_code == 0
+    assert uvicorn_calls == [("demo.api.app:app", "0.0.0.0", 8123)]
+    assert os.environ["WORKBENCH_MODE"] == "offline"
+    repo_dist = Path(cli.__file__).resolve().parents[2] / "demo/web/dist"
+    if (repo_dist / "index.html").is_file():
+        assert os.environ["WORKBENCH_STATIC_DIR"] == str(repo_dist.resolve())
+    else:
+        assert "WORKBENCH_STATIC_DIR" not in os.environ
+
+    # When demo/web/dist is absent, any stale WORKBENCH_STATIC_DIR is cleared.
+    os.environ["WORKBENCH_STATIC_DIR"] = "/stale/dist"
+    fake_cli_path = tmp_path / "src" / "ros_telemetry_analytics" / "cli.py"
+    fake_cli_path.parent.mkdir(parents=True)
+    fake_cli_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "__file__", str(fake_cli_path))
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 0
+    assert "WORKBENCH_STATIC_DIR" not in os.environ
+
+
+def test_cli_serve_rejects_invalid_port_and_missing_static_index(tmp_path: Path) -> None:
+    assert cli.main(["serve", "--port", "0"]) == 2
+    assert cli.main(["serve", "--port", "70000"]) == 2
+    assert cli.main(["serve", "--static-dir", str(tmp_path)]) == 2
+
+
+def test_cli_serve_reports_missing_demo_dependencies(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setitem(sys.modules, "uvicorn", None)
+    monkeypatch.delenv("WORKBENCH_STATIC_DIR", raising=False)
+    # Point cli.__file__ to a temp location without demo/web/dist to cover the no-dist branch too.
+    fake_cli_path = tmp_path / "src" / "ros_telemetry_analytics" / "cli.py"
+    fake_cli_path.parent.mkdir(parents=True)
+    fake_cli_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "__file__", str(fake_cli_path))
+
+    assert cli.main(["serve"]) == 2
+    assert "pip install 'ros-telemetry-analytics[demo]'" in capsys.readouterr().err
