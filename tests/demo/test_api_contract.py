@@ -473,9 +473,12 @@ def test_flink_summary_exposes_curated_runtime_authorities(monkeypatch) -> None:
         def read(self) -> bytes:
             return json.dumps(self.payload).encode()
 
+    calls: list[str] = []
+
     def urlopen(url: str, timeout: int):
         del timeout
         path = url.split("http://flink-jobmanager:8081", 1)[-1]
+        calls.append(path)
         if path == "/jobs/overview":
             return FakeResponse({"jobs": [{"jid": "job-1", "state": "RUNNING"}]})
         if path == "/jobs/job-1/checkpoints":
@@ -533,9 +536,14 @@ def test_flink_summary_exposes_curated_runtime_authorities(monkeypatch) -> None:
             "numRestarts": 4,
         }
         if "?get=" in path:
-            metric_id = path.split("?get=", 1)[1].split("&", 1)[0]
+            metric_ids = path.split("?get=", 1)[1].split("&", 1)[0].split(",")
             aggregate = path.split("&agg=", 1)[1]
-            return FakeResponse([{aggregate: str(metric_values[metric_id])}])
+            return FakeResponse(
+                [
+                    {"id": metric_id, aggregate: str(metric_values[metric_id])}
+                    for metric_id in metric_ids
+                ]
+            )
         raise AssertionError(f"Unexpected Flink URL: {url}")
 
     monkeypatch.setattr(api_module.urllib.request, "urlopen", urlopen)
@@ -561,6 +569,49 @@ def test_flink_summary_exposes_curated_runtime_authorities(monkeypatch) -> None:
     assert payload["duplicate_events"] == 1
     assert payload["too_late_events"] == 0
     assert payload["projection_lag"] is None
+
+    topic_metrics_prefix = "/jobs/job-1/vertices/topic-health/subtasks/metrics"
+    topic_list_calls = [call for call in calls if call == topic_metrics_prefix]
+    topic_metric_calls = [call for call in calls if call.startswith(topic_metrics_prefix)]
+    assert len(topic_list_calls) == 1
+    assert len(topic_metric_calls) == 3
+    assert len(calls) == 10
+    assert any(
+        call.startswith("/jobs/job-1/vertices/topic-health/subtasks/metrics?get=")
+        and call.endswith("&agg=sum")
+        and "robot_telemetry.events_processed" in call
+        and "robot_telemetry.accepted_late_events" in call
+        and "robot_telemetry.duplicate_events" in call
+        and "robot_telemetry.too_late_events" in call
+        for call in topic_metric_calls
+    )
+
+
+def test_flink_summary_offline_mode_skips_flink_probes(monkeypatch) -> None:
+    monkeypatch.setenv("WORKBENCH_MODE", "offline")
+
+    def fail_urlopen(*_args, **_kwargs):
+        pytest.fail("Offline flink_summary must not probe FLINK_URL")
+
+    monkeypatch.setattr(api_module.urllib.request, "urlopen", fail_urlopen)
+
+    payload = asyncio.run(api_module.flink_summary())
+
+    assert payload == {
+        "status": "unknown",
+        "job": None,
+        "consumer_lag": None,
+        "watermark_ms": None,
+        "checkpoints": None,
+        "restarts": None,
+        "records_in": None,
+        "records_out": None,
+        "events_processed": None,
+        "accepted_late_events": None,
+        "duplicate_events": None,
+        "too_late_events": None,
+        "projection_lag": None,
+    }
 
 
 def test_workbench_catalog_separates_evaluation_from_replay(tmp_path, monkeypatch):

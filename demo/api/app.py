@@ -873,6 +873,25 @@ async def camera_dropout() -> dict[str, Any]:
 
 @app.get("/api/flink/summary")
 async def flink_summary() -> dict[str, Any]:
+    def unknown_summary() -> dict[str, Any]:
+        return {
+            "status": "unknown",
+            "job": None,
+            "consumer_lag": None,
+            "watermark_ms": None,
+            "checkpoints": None,
+            "restarts": None,
+            "records_in": None,
+            "records_out": None,
+            "events_processed": None,
+            "accepted_late_events": None,
+            "duplicate_events": None,
+            "too_late_events": None,
+        }
+
+    if workbench_mode() == "offline":
+        return {**unknown_summary(), "projection_lag": None}
+
     def fetch() -> dict[str, Any]:
         def get_json(path: str) -> dict[str, Any] | list[dict[str, Any]]:
             with urllib.request.urlopen(f"{FLINK_URL}{path}", timeout=3) as response:
@@ -882,37 +901,11 @@ async def flink_summary() -> dict[str, Any]:
             overview = get_json("/jobs/overview")
             assert isinstance(overview, dict)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-            return {
-                "status": "unknown",
-                "job": None,
-                "consumer_lag": None,
-                "watermark_ms": None,
-                "checkpoints": None,
-                "restarts": None,
-                "records_in": None,
-                "records_out": None,
-                "events_processed": None,
-                "accepted_late_events": None,
-                "duplicate_events": None,
-                "too_late_events": None,
-            }
+            return unknown_summary()
         jobs = overview.get("jobs", [])
         job = jobs[0] if jobs else None
         if job is None:
-            return {
-                "status": "unknown",
-                "job": None,
-                "consumer_lag": None,
-                "watermark_ms": None,
-                "checkpoints": None,
-                "restarts": None,
-                "records_in": None,
-                "records_out": None,
-                "events_processed": None,
-                "accepted_late_events": None,
-                "duplicate_events": None,
-                "too_late_events": None,
-            }
+            return unknown_summary()
         job_id = str(job["jid"])
         checkpoint_summary = None
         records_in = None
@@ -925,10 +918,10 @@ async def flink_summary() -> dict[str, Any]:
         too_late_events = None
         restart_count = None
 
-        def aggregated_metric(values: Any, aggregate: str) -> int | None:
-            if not isinstance(values, list) or not values or not isinstance(values[0], dict):
+        def parse_metric_int(item: Any, aggregate: str) -> int | None:
+            if not isinstance(item, dict):
                 return None
-            value = values[0].get("value", values[0].get(aggregate))
+            value = item.get("value", item.get(aggregate))
             if value is None:
                 return None
             try:
@@ -936,21 +929,56 @@ async def flink_summary() -> dict[str, Any]:
             except (TypeError, ValueError, OverflowError):
                 return None
 
-        def metric_value(vertex_id: str, suffix: str, aggregate: str) -> int | None:
+        def aggregated_metric(values: Any, aggregate: str) -> int | None:
+            if not isinstance(values, list) or not values:
+                return None
+            return parse_metric_int(values[0], aggregate)
+
+        def vertex_metrics(
+            vertex_id: str,
+            requests: Sequence[tuple[str, str]],
+        ) -> dict[str, int | None]:
+            results: dict[str, int | None] = {suffix: None for suffix, _ in requests}
             available = get_json(f"/jobs/{job_id}/vertices/{vertex_id}/subtasks/metrics")
             if not isinstance(available, list):
-                return None
-            metric_id = next(
-                (str(item["id"]) for item in available if str(item.get("id", "")).endswith(suffix)),
-                None,
-            )
-            if metric_id is None:
-                return None
-            values = get_json(
-                f"/jobs/{job_id}/vertices/{vertex_id}/subtasks/metrics"
-                f"?get={urllib.parse.quote(metric_id)}&agg={aggregate}"
-            )
-            return aggregated_metric(values, aggregate)
+                return results
+            available_ids = [
+                str(item["id"])
+                for item in available
+                if isinstance(item, dict) and item.get("id") is not None
+            ]
+            grouped: dict[str, list[tuple[str, str]]] = {}
+            for suffix, aggregate in requests:
+                metric_id = next(
+                    (candidate for candidate in available_ids if candidate.endswith(suffix)),
+                    None,
+                )
+                if metric_id is not None:
+                    grouped.setdefault(aggregate, []).append((suffix, metric_id))
+            for aggregate, pairs in grouped.items():
+                unique_ids = list(dict.fromkeys(metric_id for _, metric_id in pairs))
+                encoded = ",".join(urllib.parse.quote(metric_id) for metric_id in unique_ids)
+                values = get_json(
+                    f"/jobs/{job_id}/vertices/{vertex_id}/subtasks/metrics"
+                    f"?get={encoded}&agg={aggregate}"
+                )
+                if not isinstance(values, list):
+                    continue
+                by_id = {
+                    str(item["id"]): parse_metric_int(item, aggregate)
+                    for item in values
+                    if isinstance(item, dict) and item.get("id") is not None
+                }
+                if (
+                    not by_id
+                    and len(unique_ids) == 1
+                    and len(values) == 1
+                    and isinstance(values[0], dict)
+                ):
+                    by_id[unique_ids[0]] = parse_metric_int(values[0], aggregate)
+                for suffix, metric_id in pairs:
+                    results[suffix] = by_id.get(metric_id)
+            return results
 
         def job_metric_value(suffix: str, aggregate: str) -> int | None:
             available = get_json(f"/jobs/{job_id}/metrics")
@@ -1006,19 +1034,21 @@ async def flink_summary() -> dict[str, Any]:
                 None,
             )
             if topic_vertex:
-                watermark = metric_value(topic_vertex["id"], "currentInputWatermark", "min")
-                events_processed = metric_value(
-                    topic_vertex["id"], "robot_telemetry.events_processed", "sum"
+                topic_values = vertex_metrics(
+                    topic_vertex["id"],
+                    (
+                        ("currentInputWatermark", "min"),
+                        ("robot_telemetry.events_processed", "sum"),
+                        ("robot_telemetry.accepted_late_events", "sum"),
+                        ("robot_telemetry.duplicate_events", "sum"),
+                        ("robot_telemetry.too_late_events", "sum"),
+                    ),
                 )
-                accepted_late_events = metric_value(
-                    topic_vertex["id"], "robot_telemetry.accepted_late_events", "sum"
-                )
-                duplicate_events = metric_value(
-                    topic_vertex["id"], "robot_telemetry.duplicate_events", "sum"
-                )
-                too_late_events = metric_value(
-                    topic_vertex["id"], "robot_telemetry.too_late_events", "sum"
-                )
+                watermark = topic_values["currentInputWatermark"]
+                events_processed = topic_values["robot_telemetry.events_processed"]
+                accepted_late_events = topic_values["robot_telemetry.accepted_late_events"]
+                duplicate_events = topic_values["robot_telemetry.duplicate_events"]
+                too_late_events = topic_values["robot_telemetry.too_late_events"]
             source_vertex = next(
                 (
                     vertex
@@ -1028,7 +1058,10 @@ async def flink_summary() -> dict[str, Any]:
                 None,
             )
             if source_vertex:
-                source_lag = metric_value(source_vertex["id"], "records-lag-max", "max")
+                source_lag = vertex_metrics(
+                    source_vertex["id"],
+                    (("records-lag-max", "max"),),
+                )["records-lag-max"]
             restart_count = job_metric_value("numRestarts", "max")
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
             pass

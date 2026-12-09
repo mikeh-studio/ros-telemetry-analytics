@@ -1,8 +1,13 @@
 PYTHON ?= .venv/bin/python
 SYSTEM_PYTHON ?= python3
 CONFIG ?= configs/pipeline.yaml
+INPUTS ?=
+SERVE_ARGS ?=
+BASELINE ?=
+CANDIDATE ?=
+DIFF_ARGS ?=
 
-.PHONY: setup test test-contract lint format discover analyze analyze-public-data force-analyze download-visual-slam download-nvblox clean-derived
+.PHONY: setup test test-contract lint format serve diff discover analyze analyze-public-data force-analyze download-visual-slam download-nvblox clean-derived
 
 setup:
 	$(SYSTEM_PYTHON) -m venv .venv
@@ -22,6 +27,12 @@ lint:
 format:
 	$(PYTHON) -m ruff check --fix .
 	$(PYTHON) -m ruff format .
+
+serve:
+	$(PYTHON) -m ros_telemetry_analytics serve $(INPUTS) $(SERVE_ARGS)
+
+diff:
+	$(PYTHON) -m ros_telemetry_analytics diff --baseline $(BASELINE) --candidate $(CANDIDATE) $(DIFF_ARGS)
 
 discover:
 	$(PYTHON) -m ros_telemetry_analytics discover --config $(CONFIG)

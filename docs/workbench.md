@@ -2,38 +2,105 @@
 
 [Back to README](../README.md)
 
-The self-contained demo replays selectable ROS recordings through Kafka,
-computes stateful event-time metrics in a Java Flink DataStream job, projects
-revisions into SQLite through FastAPI, and presents the results in a responsive
-React operations console. It includes the deterministic 90-second MCAP mission
-for `robot-17`, installed public validation datasets, and user uploads.
+ROS Workbench is an offline-first local interface for ROS bag triage, with an
+optional Kafka/Flink streaming stack for recorded mission replay and live ROS 2
+telemetry.
 
-Select a recording once, then use **Telemetry**, **Recording**, or **Localization**.
-Telemetry covers replay delivery; Recording provides offline incident explanations
-and source evidence; Localization shows prepared detector evaluation results.
-Navigation is archived from the active UI; its offline evaluator and viewer source
-remain available for future integration. Availability is shown separately for each
-active tab. See the
-[recording guide](recording-investigations.md) for preparation and the **Rebuild evidence** flow.
+Select a recording once, then use **Recording**, **Telemetry**, or
+**Localization**:
 
-Start the stack:
+- **Recording (default in offline mode):** analyze local folders, browser
+  uploads, or installed public datasets; inspect deterministic incident
+  explanations, synchronized plots, and source previews; and export bounded
+  `.mcap` incident clips.
+- **Telemetry (optional streaming overlay):** replay a selectable recording
+  through Kafka and Flink to inspect event-time topic delivery, gaps, and
+  checkpoint recovery.
+- **Localization:** inspect prepared AMCL failure-detector evaluations against
+  reference trajectories and labels.
+
+Navigation is archived from the active UI; its offline evaluator and viewer
+source remain available for future integration. Availability is shown separately
+for each active tab. See the [recording guide](recording-investigations.md) for
+the **Analyze recording**, **Rebuild evidence**, and clip export flows.
+
+## Start ROS Workbench
+
+### Option 1: Single-process offline mode (no Docker, no Kafka/Flink)
+
+Build the frontend bundle once (`demo/web/dist`), then point `ros-telemetry serve`
+at any local folder of `.mcap`, `.bag`, or `.db3` recordings:
 
 ```bash
+make setup
+npm --prefix demo/web ci && npm --prefix demo/web run build
+.venv/bin/ros-telemetry serve ./my-bags
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The API runs with
+`WORKBENCH_MODE=offline`: the header shows an **Offline mode** badge, the app
+opens directly on **Recording**, and SSE/Flink polling is disabled. Uploading a
+file in the browser automatically selects it and opens **Recording** so you can
+click **Analyze recording** immediately.
+
+### Option 2: Lean Docker Compose (default, offline mode)
+
+```bash
+mkdir -p data/investigations data/raw/local
 docker compose up --build
 ```
 
-Then open:
+Starts only `api` (`WORKBENCH_MODE=offline`, mounting `./data/raw/local`
+read-only as `LOCAL_BAG_ROOTS`) and `web`. Open
+[http://localhost:3000](http://localhost:3000).
+
+### Option 3: Optional streaming replay stack (Kafka + Flink + Replayer)
+
+```bash
+mkdir -p data/investigations
+docker compose -f compose.yaml -f compose.streaming.yaml up --build
+```
+
+Starts Kafka 4.1, Flink 2.2, the MCAP replayer, FastAPI projection (`WORKBENCH_MODE=streaming`),
+and the React UI, including the deterministic 90-second warehouse MCAP mission
+for `robot-17`. Then open:
 
 - ROS Workbench: [http://localhost:3000](http://localhost:3000)
 - Projection API: [http://localhost:8000/api/runs/current/snapshot](http://localhost:8000/api/runs/current/snapshot)
 - Flink dashboard: [http://localhost:8081](http://localhost:8081)
 
+## Offline triage and CI diffs
+
+In offline mode, pick any local recording (`LOCAL_BAG_ROOTS`), uploaded file
+(`upload:*`), or installed public dataset, then click **Analyze recording** in
+the **Recording** tab. Once preparation finishes, select any detected incident
+to inspect deterministic observations, linked plots, and source samples, click
+**Download clip (.mcap)** to export a bounded `.mcap` slice (default ±2 s
+padding) for Foxglove or Rerun, or click **Copy time range** to copy both
+relative seconds and nanosecond bounds.
+
+For automated CI regression gates between two runs (raw bags or analyzed
+directories), run `ros-telemetry diff`:
+
+```bash
+.venv/bin/ros-telemetry diff \
+  --baseline run_a.mcap \
+  --candidate run_b.mcap \
+  --output diff_out
+```
+
+This writes `diff_out/diff.json` ([`schemas/bag-diff-v1.schema.json`](../schemas/bag-diff-v1.schema.json))
+and `diff_out/diff_report.md`, and returns exit code `0` (`PASS`), `1`
+(`REGRESSION`), or `2` (`INVALID`).
+
 ## Local demo security boundary
 
-The default stack is for one trusted local operator. Compose binds the web
-(3000), API (8000), and Flink management (8081) ports to `127.0.0.1`, including
-when the live gateway and simulation overlays are used. Container services
-still listen on their internal network so the stack can communicate.
+Both `ros-telemetry serve` and Docker Compose are intended for one trusted
+local operator. `ros-telemetry serve` binds `127.0.0.1:8000` by default;
+Compose binds the web (`3000`), API (`8000`), and—when the streaming overlay is
+enabled—Flink management (`8081`) ports to `127.0.0.1`, including when the live
+gateway and simulation overlays are used. Container services still listen on
+their internal network so the stack can communicate.
 
 The API and Flink endpoints have no authentication or authorization. Loopback
 binding limits host network exposure; it does not protect against untrusted
@@ -58,16 +125,19 @@ and an upload retention policy. Monitor the persistent `dataset-uploads`
 volume even for local use. Existing running containers must be recreated to
 apply changed port bindings or upload settings.
 
-## Replay recordings
+## Replay recordings (streaming overlay)
 
-Choose an available dataset in ROS Workbench before starting a 1x or 5x
+Start the streaming overlay (`docker compose -f compose.yaml -f compose.streaming.yaml up --build`)
+and choose an available dataset in **Telemetry** before starting a 1x or 5x
 replay. The catalog lists the TUM and LILocBench datasets in
 `configs/public_test_datasets.yaml`; datasets that have not been downloaded or
 extracted remain visible but disabled. Uploads accept one
 direct `.bag`, `.mcap`, or `.db3` recording at a time and persist in the local
-`dataset-uploads` Docker volume. The built-in warehouse mission also supports
-the 1x camera-dropout scenario for exercising late arrivals, gap detection, and
-recovery. The demo includes:
+`dataset-uploads` Docker volume (or `--upload-dir` under `ros-telemetry serve`).
+Uploaded recordings can be both analyzed offline in **Recording** and replayed
+in **Telemetry** when the streaming stack is running. The built-in warehouse
+mission also supports the 1x camera-dropout scenario for exercising late
+arrivals, gap detection, and recovery. The streaming overlay includes:
 
 - independent Kafka, Flink, projection, and replayer readiness
 - bounded out-of-orderness, allowed lateness, idle-partition detection, and
@@ -124,14 +194,16 @@ See [`docs/architecture.md`](../docs/architecture.md) for the
 data flow, [`configs/streaming_demo.yaml`](../configs/streaming_demo.yaml) for
 runtime values, and [`schemas/`](../schemas/) for versioned JSON contracts.
 
-The grouping regression tests use recorded-demo and Nav2 API fixtures and can
-run against a local Vite server with WebKit, without Chrome:
+The browser regression tests (`e2e/offline-triage.spec.js`,
+`e2e/recording-incidents.spec.js`, and `e2e/signal-groups.spec.js`) use mocked
+API fixtures and can run against a local Vite server with Chromium or WebKit,
+without Docker, Kafka, or Flink:
 
 ```bash
 cd demo/web
 npx playwright install webkit
 # Start npm run dev in another terminal.
-WORKBENCH_BROWSER=webkit npm run test:e2e -- e2e/signal-groups.spec.js
+WORKBENCH_BROWSER=webkit npm run test:e2e -- e2e/offline-triage.spec.js e2e/signal-groups.spec.js
 ```
 
 These browser fixtures validate presentation and interaction; they do not replace

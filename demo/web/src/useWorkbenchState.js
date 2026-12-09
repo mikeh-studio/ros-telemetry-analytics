@@ -110,10 +110,25 @@ export default function useWorkbenchState({ onUploaded } = {}) {
   useEffect(() => {
     if (!streamingEnabled) return;
     refresh().catch((reason) => setError(reason.message));
+    const SSE_REFRESH_THROTTLE_MS = 250;
     let events;
     let reconnectTimer;
+    let refreshTimer;
     let stopped = false;
     let retryMs = 500;
+    const clearRefreshTimer = () => {
+      if (refreshTimer !== undefined) {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+      }
+    };
+    const scheduleRefresh = () => {
+      if (stopped || refreshTimer !== undefined) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        if (!stopped) refresh().catch(() => {});
+      }, SSE_REFRESH_THROTTLE_MS);
+    };
     const connect = () => {
       const source = new EventSource(`${API_URL}/api/runs/current/events`);
       events = source;
@@ -124,6 +139,7 @@ export default function useWorkbenchState({ onUploaded } = {}) {
       };
       source.onerror = () => {
         if (stopped || events !== source) return;
+        clearRefreshTimer();
         setConnected(false);
         setAwaitingSnapshot(true);
         setError(CONNECTION_ERROR);
@@ -135,16 +151,27 @@ export default function useWorkbenchState({ onUploaded } = {}) {
       };
       source.addEventListener("snapshot", (event) => {
         if (stopped || events !== source) return;
+        clearRefreshTimer();
         applySnapshot(JSON.parse(event.data));
         setAwaitingSnapshot(false);
         setError((current) => (current === CONNECTION_ERROR ? "" : current));
       });
-      ["metric", "anomaly", "completed"].forEach((type) =>
-        events.addEventListener(type, () => refresh().catch(() => {})),
+      ["metric", "anomaly"].forEach((type) =>
+        source.addEventListener(type, () => {
+          if (stopped || events !== source) return;
+          scheduleRefresh();
+        }),
       );
-      events.addEventListener("completion_failed", (event) => {
+      source.addEventListener("completed", () => {
+        if (stopped || events !== source) return;
+        clearRefreshTimer();
+        refresh().catch(() => {});
+      });
+      source.addEventListener("completion_failed", (event) => {
+        if (stopped || events !== source) return;
         const payload = JSON.parse(event.data);
         if (payload.run_id !== currentRunId.current) return;
+        clearRefreshTimer();
         setError(
           `${payload.detail}. Inspect the Flink checkpoint and summary-file diagnostics.`,
         );
@@ -154,6 +181,7 @@ export default function useWorkbenchState({ onUploaded } = {}) {
     connect();
     return () => {
       stopped = true;
+      clearRefreshTimer();
       window.clearTimeout(reconnectTimer);
       events?.close();
     };

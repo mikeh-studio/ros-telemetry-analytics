@@ -1572,6 +1572,47 @@ describe("ROS Workbench", () => {
     ).toBeVisible();
   });
 
+  it("coalesces burst metric SSE events while refreshing completed immediately", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(FakeEventSource.instances.length).toBeGreaterThan(0),
+    );
+    const snapshotCalls = () =>
+      fetch.mock.calls.filter(([url]) =>
+        String(url).includes("/api/runs/current/snapshot"),
+      ).length;
+    await waitFor(() => expect(snapshotCalls()).toBe(1));
+
+    const source = FakeEventSource.instances.at(-1);
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        for (let i = 0; i < 5; i += 1) {
+          source.emit("metric", { seq: i });
+        }
+      });
+      expect(snapshotCalls()).toBe(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      expect(snapshotCalls()).toBe(2);
+
+      await act(async () => {
+        source.emit("anomaly", { id: "a-1" });
+        source.emit("completed", { run_id: "run-1" });
+      });
+      expect(snapshotCalls()).toBe(3);
+
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(snapshotCalls()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("resolves same-origin API URL when served directly by FastAPI", () => {
     expect(
       resolveApiUrl({ VITE_API_URL: "https://api.example.com" }, { port: "8000" }),
