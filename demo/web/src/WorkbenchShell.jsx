@@ -16,6 +16,71 @@ export default function WorkbenchShell({
     <main className="workbench-theme">
       <header className="command-header">
         <div className="title-lockup">
+          <svg
+            className="brand-mark"
+            viewBox="0 0 64 64"
+            width="34"
+            height="34"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <rect
+              x="2"
+              y="2"
+              width="60"
+              height="60"
+              rx="14"
+              fill="#090C0F"
+              stroke="#26313A"
+              strokeWidth="2"
+            />
+            <polygon points="32,12 50,22 32,32 14,22" fill="#17222A" />
+            <polygon points="14,22 32,32 32,52 14,42" fill="#0F161C" />
+            <polygon points="50,22 32,32 32,52 50,42" fill="#131C23" />
+            <polygon
+              points="32,12 50,22 50,42 32,52 14,42 14,22"
+              stroke="#3B505C"
+              strokeWidth="2"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M32 32V16"
+              stroke="#63C4BD"
+              strokeWidth="2.8"
+              strokeLinecap="round"
+            />
+            <path
+              d="M32 32L46 40"
+              stroke="#63C4BD"
+              strokeWidth="2.8"
+              strokeLinecap="round"
+            />
+            <path
+              d="M32 32L18 40"
+              stroke="#63C4BD"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeOpacity="0.65"
+            />
+            <circle
+              cx="32"
+              cy="32"
+              r="3.4"
+              fill="#E8F1F5"
+              stroke="#090C0F"
+              strokeWidth="1.2"
+            />
+            <circle cx="32" cy="14.5" r="5.5" fill="#D59644" fillOpacity="0.22" />
+            <circle
+              cx="32"
+              cy="14.5"
+              r="3.1"
+              fill="#D59644"
+              stroke="#090C0F"
+              strokeWidth="1.2"
+            />
+          </svg>
           <h1>ROS Workbench</h1>
         </div>
         <div className="header-meta">

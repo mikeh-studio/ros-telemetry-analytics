@@ -1,4 +1,4 @@
-# ROS Telemetry Analytics
+# <img src="docs/images/ros-workbench-logo.svg" alt="" width="32" height="32" align="absmiddle" /> ROS Telemetry Analytics
 
 Offline-first ROS bag triage and CI regression workbench. Find suspicious
 intervals in `.mcap`, `.bag`, and `.db3` recordings, inspect deterministic

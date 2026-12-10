@@ -3326,6 +3326,15 @@ footer {
   padding: 0 0 16px;
   gap: 24px;
 }
+.workbench-theme .title-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.workbench-theme .brand-mark {
+  flex: none;
+  display: block;
+}
 .workbench-theme .command-header h1 {
   font: 600 30px/1.2 var(--font-heading);
   letter-spacing: 0.025em;
