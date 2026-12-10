@@ -18,23 +18,13 @@ export default function WorkbenchShell({
         <div className="title-lockup">
           <svg
             className="brand-mark"
-            viewBox="0 0 64 64"
+            viewBox="8 8 48 48"
             width="34"
             height="34"
             fill="none"
             aria-hidden="true"
             focusable="false"
           >
-            <rect
-              x="2"
-              y="2"
-              width="60"
-              height="60"
-              rx="14"
-              fill="#090C0F"
-              stroke="#26313A"
-              strokeWidth="2"
-            />
             <polygon points="32,12 50,22 32,32 14,22" fill="#17222A" />
             <polygon points="14,22 32,32 32,52 14,42" fill="#0F161C" />
             <polygon points="50,22 32,32 32,52 50,42" fill="#131C23" />
