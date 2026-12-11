@@ -12,6 +12,16 @@ export default function WorkbenchShell({
   dialog,
   children,
 }) {
+  const visibleTabs = offlineMode
+    ? [
+        ["recordings", "Recording", RecordIcon],
+        ["localization", "Localization", NavigationArrowIcon],
+      ]
+    : [
+        ["health", "Telemetry", PulseIcon],
+        ["recordings", "Recording", RecordIcon],
+        ["localization", "Localization", NavigationArrowIcon],
+      ];
   return (
     <main className="workbench-theme">
       <header className="command-header">
@@ -87,17 +97,13 @@ export default function WorkbenchShell({
         className="workspace-tabs"
         role="tablist"
         aria-label="ROS Workbench views"
+        style={{ "--workspace-columns": visibleTabs.length }}
       >
-        {[
-          ["health", "Telemetry", PulseIcon],
-          ["recordings", "Recording", RecordIcon],
-          ["localization", "Localization", NavigationArrowIcon],
-        ].map(([id, label, Icon], index) => (
+        {visibleTabs.map(([id, label, Icon], index) => (
           <button
             key={id}
             id={`view-${id}`}
             role="tab"
-            className={offlineMode && id === "health" ? "tab-offline" : undefined}
             aria-label={label}
             aria-describedby={`availability-${id}`}
             aria-selected={activeView === id}
@@ -110,7 +116,7 @@ export default function WorkbenchShell({
               )
                 return;
               event.preventDefault();
-              const tabs = ["health", "recordings", "localization"];
+              const tabs = visibleTabs.map(([tabId]) => tabId);
               const next =
                 event.key === "Home"
                   ? tabs[0]
@@ -122,7 +128,7 @@ export default function WorkbenchShell({
                           tabs.length
                       ];
               setActiveView(next);
-              document.getElementById(`view-${next}`).focus();
+              document.getElementById(`view-${next}`)?.focus();
             }}
           >
             <span className="tab-label">

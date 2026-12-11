@@ -3314,7 +3314,7 @@ footer {
 /* Shared workspace typography and surfaces. */
 .workbench-theme {
   max-width: 1440px;
-  padding: 24px 32px 48px;
+  padding: 14px 32px 40px;
   font: 14px/1.5 var(--font-body);
   color: var(--white);
 }
@@ -3322,21 +3322,23 @@ footer {
   display: none !important;
 }
 .workbench-theme .command-header {
-  min-height: 56px;
-  padding: 0 0 16px;
-  gap: 24px;
+  min-height: 40px;
+  padding: 0 0 10px;
+  gap: 16px;
 }
 .workbench-theme .title-lockup {
   display: inline-flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 .workbench-theme .brand-mark {
   flex: none;
   display: block;
+  width: 28px;
+  height: 28px;
 }
-.workbench-theme .command-header h1 {
-  font: 600 30px/1.2 var(--font-heading);
+.workbench-theme .command-header .title-lockup h1 {
+  font: 600 26px/1.15 var(--font-heading);
   letter-spacing: 0.025em;
   margin: 0;
 }
@@ -3350,28 +3352,23 @@ footer {
   margin: 0;
   gap: 0;
 }
-@media (max-width: 480px) {
-  .workbench-theme .workspace-tabs {
-    --workspace-columns: 3;
-  }
-}
 .workbench-theme .workspace-tabs button {
-  padding: 16px 16px 12px;
-  grid-template-rows: 28px minmax(36px, auto);
-  gap: 4px;
-  font: 600 22px/1.25 var(--font-heading);
+  padding: 10px 14px 8px;
+  grid-template-rows: 24px minmax(18px, auto);
+  gap: 2px;
+  font: 600 19px/1.2 var(--font-heading);
 }
 .workbench-theme .workspace-tabs .tab-availability {
   font: 12px/18px var(--font-body);
   color: var(--muted);
 }
 .workbench-theme .dataset-context {
-  padding: 24px 0;
+  padding: 12px 0;
   border-bottom: 1px solid var(--border);
 }
 .workbench-theme .dataset-toolbar {
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 .workbench-theme .dataset-purpose,
@@ -3379,23 +3376,27 @@ footer {
 .workbench-theme .dataset-signals,
 .workbench-theme .dataset-details,
 .workbench-theme .dataset-overview {
-  font: 13px/1.6 var(--font-body);
+  font: 13px/1.55 var(--font-body);
   letter-spacing: normal;
 }
 .workbench-theme .recording-label {
-  font: 600 11px/1.5 var(--font-body);
+  font: 600 11px/1.4 var(--font-body);
   letter-spacing: 0.08em;
 }
 .workbench-theme .dataset-overview {
-  margin-top: 16px;
-  gap: 24px;
+  margin-top: 8px;
+  gap: 16px;
+}
+.workbench-theme .dataset-signals {
+  margin-top: 6px;
 }
 .workbench-theme .dataset-purpose {
   max-width: 680px;
 }
-.workbench-theme .recording-trigger {
-  font: 600 20px/1.3 var(--font-heading);
-  min-height: 44px;
+.workbench-theme button.recording-trigger {
+  font: 600 18px/1.25 var(--font-heading);
+  min-height: 40px;
+  padding: 8px 14px;
 }
 .workbench-theme :is(button:not([role="tab"]), select, input[type="number"]) {
   font-family: var(--font-body);
@@ -3429,7 +3430,7 @@ footer {
   max-width: none;
   width: 100%;
   margin: 0;
-  padding-top: 24px;
+  padding-top: 16px;
   font: 14px/1.5 var(--font-body);
   color: var(--white);
 }
@@ -3584,28 +3585,31 @@ footer {
 }
 @media (max-width: 800px) {
   .workbench-theme {
-    padding: 20px 24px 40px;
+    padding: 14px 20px 36px;
   }
   .workbench-theme .dataset-toolbar {
-    gap: 12px;
+    gap: 10px;
   }
   .workbench-theme .workspace-tabs button {
-    font-size: 20px;
-    padding: 16px 10px 12px;
+    font-size: 18px;
+    padding: 10px 10px 8px;
   }
 }
 @media (max-width: 600px) {
   .workbench-theme,
   .navigation-workspace.workbench-theme {
-    padding: 16px;
+    padding: 12px 16px 28px;
+  }
+  .workbench-theme .command-header .title-lockup h1 {
+    font-size: 22px;
   }
   .workbench-subtitle {
     display: none;
   }
   .workbench-theme .workspace-tabs button {
-    font-size: 17px;
-    padding: 14px 4px 10px;
-    grid-template-rows: 24px minmax(36px, auto);
+    font-size: 16px;
+    padding: 8px 6px;
+    grid-template-rows: 22px minmax(18px, auto);
   }
   .workbench-theme .workspace-tabs .tab-icon {
     display: none;
@@ -3653,6 +3657,63 @@ footer {
   color: #77d6d0;
   border-color: #3a6c6f;
 }
-.workbench-theme .workspace-tabs button.tab-offline:not([aria-selected="true"]) {
-  opacity: 0.65;
+.recording-options .recording-option-name {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.recording-options .recording-option-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.recording-options .recording-option-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font:
+    500 11px/1.1 "IBM Plex Mono",
+    monospace;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.recording-options .recording-option-status-ok {
+  color: var(--green);
+  border-color: rgba(91, 215, 138, 0.38);
+  background: rgba(91, 215, 138, 0.08);
+}
+.recording-options .recording-option-status-accent {
+  color: #77d6d0;
+  border-color: rgba(119, 214, 208, 0.4);
+  background: rgba(119, 214, 208, 0.08);
+}
+.recording-options .recording-option-status-warn {
+  color: var(--amber);
+  border-color: rgba(211, 169, 76, 0.42);
+  background: rgba(211, 169, 76, 0.09);
+}
+.recording-options .recording-option-status-muted {
+  color: var(--muted);
+  border-color: var(--border);
+  background: rgba(255, 255, 255, 0.03);
+}
+.workbench-theme .analysis-unavailable-actions {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.workbench-theme .analysis-switch-button {
+  padding: 8px 16px;
+  background: var(--white);
+  color: #111;
+  border: 1px solid var(--white);
+  font-weight: 600;
+  cursor: pointer;
+}
+.workbench-theme .analysis-switch-button:hover {
+  background: #d9d9e4;
+  border-color: #d9d9e4;
 }

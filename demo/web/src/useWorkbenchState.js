@@ -68,12 +68,15 @@ export default function useWorkbenchState({ onUploaded } = {}) {
     const entries = payload.datasets || EMPTY_DATASETS.datasets;
     setSelectedDatasetId((current) => {
       if (
-        entries.some((d) => d.dataset_id === current) ||
+        entries.some(
+          (d) => d.dataset_id === current && d.catalog_visible !== false,
+        ) ||
         current === currentLiveId.current
       )
         return current;
       const next =
         payload.default_dataset_id ||
+        entries.find((d) => d.catalog_visible !== false)?.dataset_id ||
         entries[0]?.dataset_id ||
         EMPTY_DATASETS.default_dataset_id;
       if (datasetSelectionTouched.current)
@@ -494,6 +497,7 @@ export default function useWorkbenchState({ onUploaded } = {}) {
     connected,
     flink,
     readiness,
+    readinessLoaded,
     isOffline,
     localization,
     selectedDatasetId,

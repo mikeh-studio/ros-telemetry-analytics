@@ -860,3 +860,182 @@ def test_selected_localization_rejects_other_dataset_and_obsolete_version(monkey
         with pytest.raises(HTTPException) as error:
             asyncio.run(api_module.localization_evaluation(dataset_id))
         assert error.value.status_code == 409
+
+
+def test_offline_datasets_hides_synthetic_fixture_and_prioritizes_defaults(
+    tmp_path, monkeypatch
+) -> None:
+    from demo.common.datasets import ReplayDataset
+
+    monkeypatch.setenv("WORKBENCH_MODE", "offline")
+    monkeypatch.setenv("LOCAL_BAG_ROOTS", "")
+    monkeypatch.setenv("INVESTIGATIONS_DIR", str(tmp_path / "investigations"))
+    monkeypatch.setattr(api_module, "ROOT", tmp_path)
+    monkeypatch.setattr(api_module, "UPLOAD_DIR", tmp_path / "uploads")
+
+    demo_fixture = ReplayDataset(
+        "warehouse_run_17",
+        "Warehouse Run 17 · Controlled demo",
+        "Synthetic",
+        "built_in",
+        "rosbag2_mcap",
+        tmp_path / "demo.mcap",
+        "ready",
+        role="controlled_demo",
+    )
+
+    def make_recording(
+        dataset_id: str, *, catalog_visible: bool = True, selectable: bool = True
+    ) -> ReplayDataset:
+        return ReplayDataset(
+            dataset_id,
+            dataset_id,
+            "Recording",
+            "public_dataset",
+            "rosbag1",
+            (tmp_path / f"{dataset_id}.bag") if selectable else None,
+            "ready" if selectable else "not_installed",
+            role="real_recording",
+            catalog_visible=catalog_visible,
+        )
+
+    def run_datasets(
+        catalog_items: list[ReplayDataset],
+        prepared_rows: list[dict],
+        *,
+        localization_available: bool = False,
+    ) -> dict:
+        monkeypatch.setattr(api_module, "dataset_catalog", lambda **_kwargs: catalog_items)
+        monkeypatch.setattr(
+            api_module,
+            "_prepared_catalog",
+            lambda *_args, **_kwargs: (
+                [{**row, "_bundle_loaded": True} for row in prepared_rows],
+                {},
+            ),
+        )
+        monkeypatch.setattr(
+            api_module.localization_investigation,
+            "metadata",
+            lambda _: (
+                {
+                    "status": "available",
+                    "evaluation_id": "eval_v1",
+                    "dataset": "tuhh_robot_localization_failure_prediction_v1",
+                    "runs": [{"run_id": "r1"}],
+                    "recordings": ["r1.parquet"],
+                    "duration_ms": 500,
+                }
+                if localization_available
+                else {"status": "unavailable"}
+            ),
+        )
+        return asyncio.run(api_module.datasets())
+
+    # 1. ready beats limited, not_analyzed, stale, localization; synthetic demo is hidden
+    payload = run_datasets(
+        [
+            demo_fixture,
+            make_recording("hidden_ready", catalog_visible=False),
+            make_recording("stale_rec"),
+            make_recording("not_analyzed_rec"),
+            make_recording("limited_rec"),
+            make_recording("ready_rec"),
+        ],
+        [
+            {"dataset_id": "hidden_ready", "status": "ready"},
+            {"dataset_id": "stale_rec", "status": "stale"},
+            {"dataset_id": "not_analyzed_rec", "status": "not_analyzed"},
+            {"dataset_id": "limited_rec", "status": "limited"},
+            {"dataset_id": "ready_rec", "status": "ready"},
+        ],
+        localization_available=True,
+    )
+    by_id = {row["dataset_id"]: row for row in payload["datasets"]}
+    assert by_id["warehouse_run_17"]["catalog_visible"] is False
+    assert payload["default_dataset_id"] == "ready_rec"
+
+    # 2. limited beats not_analyzed, stale, localization
+    payload = run_datasets(
+        [
+            demo_fixture,
+            make_recording("stale_rec"),
+            make_recording("not_analyzed_rec"),
+            make_recording("limited_rec"),
+        ],
+        [
+            {"dataset_id": "stale_rec", "status": "stale"},
+            {"dataset_id": "not_analyzed_rec", "status": "not_analyzed"},
+            {"dataset_id": "limited_rec", "status": "limited"},
+        ],
+        localization_available=True,
+    )
+    assert payload["default_dataset_id"] == "limited_rec"
+
+    # 3. not_analyzed beats stale, localization
+    payload = run_datasets(
+        [
+            demo_fixture,
+            make_recording("stale_rec"),
+            make_recording("not_analyzed_rec"),
+        ],
+        [
+            {"dataset_id": "stale_rec", "status": "stale"},
+            {"dataset_id": "not_analyzed_rec", "status": "not_analyzed"},
+        ],
+        localization_available=True,
+    )
+    assert payload["default_dataset_id"] == "not_analyzed_rec"
+
+    # 4. stale beats localization
+    payload = run_datasets(
+        [demo_fixture, make_recording("stale_rec")],
+        [{"dataset_id": "stale_rec", "status": "stale"}],
+        localization_available=True,
+    )
+    assert payload["default_dataset_id"] == "stale_rec"
+
+    # 5. localization beats fallback DEFAULT_DATASET_ID when no visible recording exists
+    payload = run_datasets(
+        [demo_fixture, make_recording("uninstalled_rec", catalog_visible=False, selectable=False)],
+        [{"dataset_id": "uninstalled_rec", "status": "not_installed"}],
+        localization_available=True,
+    )
+    assert payload["default_dataset_id"] == "localization:eval_v1"
+
+    # 6. fallback to DEFAULT_DATASET_ID only when nothing else exists
+    payload = run_datasets([demo_fixture], [], localization_available=False)
+    assert payload["default_dataset_id"] == "warehouse_run_17"
+
+
+def test_streaming_datasets_keeps_synthetic_fixture_visible(tmp_path, monkeypatch) -> None:
+    from demo.common.datasets import ReplayDataset
+
+    monkeypatch.setenv("WORKBENCH_MODE", "streaming")
+    monkeypatch.setenv("LOCAL_BAG_ROOTS", "")
+    monkeypatch.setenv("INVESTIGATIONS_DIR", str(tmp_path / "investigations"))
+    monkeypatch.setattr(api_module, "ROOT", tmp_path)
+    monkeypatch.setattr(api_module, "UPLOAD_DIR", tmp_path / "uploads")
+
+    demo_fixture = ReplayDataset(
+        "warehouse_run_17",
+        "Warehouse Run 17 · Controlled demo",
+        "Synthetic",
+        "built_in",
+        "rosbag2_mcap",
+        tmp_path / "demo.mcap",
+        "ready",
+        role="controlled_demo",
+    )
+    monkeypatch.setattr(api_module, "dataset_catalog", lambda **_kwargs: [demo_fixture])
+    monkeypatch.setattr(api_module, "_prepared_catalog", lambda *_args, **_kwargs: ([], {}))
+    monkeypatch.setattr(
+        api_module.localization_investigation,
+        "metadata",
+        lambda _: {"status": "unavailable"},
+    )
+
+    payload = asyncio.run(api_module.datasets())
+    by_id = {row["dataset_id"]: row for row in payload["datasets"]}
+    assert by_id["warehouse_run_17"]["catalog_visible"] is not False
+    assert payload["default_dataset_id"] == "warehouse_run_17"

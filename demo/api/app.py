@@ -443,15 +443,19 @@ def _prepared_catalog(
     return records, specs
 
 
+def _is_synthetic_streaming_fixture(dataset: Any) -> bool:
+    return (
+        dataset.dataset_id == DEFAULT_DATASET_ID
+        or dataset.role == "controlled_demo"
+        or dataset.source == "built_in"
+    )
+
+
 def _recordings_capability(dataset: Any, item: dict[str, Any]) -> str:
     status = item.get("status")
     if status is not None:
         return str(status)
-    if (
-        dataset.dataset_id == DEFAULT_DATASET_ID
-        or dataset.role == "controlled_demo"
-        or dataset.source == "built_in"
-    ):
+    if _is_synthetic_streaming_fixture(dataset):
         return "unsupported"
     if dataset.dataset_id.startswith(("upload:", "local:")) or dataset.source in {
         "user_upload",
@@ -465,8 +469,48 @@ def _recordings_capability(dataset: Any, item: dict[str, Any]) -> str:
     return "unsupported"
 
 
+def _select_default_dataset_id(rows: Sequence[dict[str, Any]], *, mode: str) -> str:
+    if mode == "offline":
+        visible = [row for row in rows if row.get("catalog_visible") is not False]
+        for capability_status in ("ready", "limited", "not_analyzed", "stale"):
+            match = next(
+                (
+                    row["dataset_id"]
+                    for row in visible
+                    if (row.get("capabilities") or {}).get("recordings") == capability_status
+                ),
+                None,
+            )
+            if match is not None:
+                return str(match)
+        localization_match = next(
+            (
+                row["dataset_id"]
+                for row in visible
+                if str(row.get("dataset_id", "")).startswith("localization:")
+                and (row.get("capabilities") or {}).get("localization") == "ready"
+            ),
+            None,
+        )
+        if localization_match is not None:
+            return str(localization_match)
+        return DEFAULT_DATASET_ID
+    return str(
+        next(
+            (
+                row["dataset_id"]
+                for row in rows
+                if row.get("selectable")
+                and (row.get("capabilities") or {}).get("recordings") == "ready"
+            ),
+            DEFAULT_DATASET_ID,
+        )
+    )
+
+
 @app.get("/api/datasets")
 async def datasets() -> dict[str, Any]:
+    mode = workbench_mode()
     roots = local_bag_roots()
     catalog = await asyncio.to_thread(
         dataset_catalog,
@@ -483,29 +527,17 @@ async def datasets() -> dict[str, Any]:
         upload_dir=UPLOAD_DIR,
         local_roots=roots,
     )
-    admitted = {d["dataset_id"] for d in prepared if d.get("status") == "ready"}
-    fallback_default = (
-        next(
-            (d.dataset_id for d in catalog if d.selectable and d.dataset_id != DEFAULT_DATASET_ID),
-            DEFAULT_DATASET_ID,
-        )
-        if workbench_mode() == "offline"
-        else DEFAULT_DATASET_ID
-    )
-    default = next(
-        (d.dataset_id for d in catalog if d.selectable and d.dataset_id in admitted),
-        fallback_default,
+    rows = await asyncio.to_thread(
+        workbench_catalog,
+        catalog,
+        prepared,
+        specs=specs,
+        upload_dir=UPLOAD_DIR,
+        local_roots=roots,
     )
     return {
-        "default_dataset_id": default,
-        "datasets": await asyncio.to_thread(
-            workbench_catalog,
-            catalog,
-            prepared,
-            specs=specs,
-            upload_dir=UPLOAD_DIR,
-            local_roots=roots,
-        ),
+        "default_dataset_id": _select_default_dataset_id(rows, mode=mode),
+        "datasets": rows,
     }
 
 
@@ -525,9 +557,12 @@ def workbench_catalog(
         else _resolve_investigation_specs(ROOT, upload_dir=upload_dir, local_roots=local_roots)
     )
     output = _investigations_dir()
+    offline = workbench_mode() == "offline"
     result = []
     for dataset in catalog:
         row = dataset.public_dict()
+        if offline and _is_synthetic_streaming_fixture(dataset):
+            row["catalog_visible"] = False
         item = dict(evidence.get(dataset.dataset_id, {}))
         bundle_loaded = bool(item.pop("_bundle_loaded", False))
         spec = resolved_specs.get(dataset.dataset_id, {})

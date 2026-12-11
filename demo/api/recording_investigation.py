@@ -102,6 +102,16 @@ def router(
             Path(directory), json.loads(metadata_json), start, end, topic, field
         )
 
+    def _resolve_source_path(dataset_id: str, metadata: dict[str, Any]) -> Path | None:
+        spec = evidence.resolve_specs(root, **_dynamic_kwargs()).get(dataset_id)
+        raw_input = spec.get("input") if isinstance(spec, dict) else None
+        if raw_input is None:
+            raw_input = metadata.get("source_input")
+        if not raw_input:
+            return None
+        input_path = Path(raw_input)
+        return input_path if input_path.is_absolute() else (root / input_path)
+
     @routes.get("")
     def collection():
         return evidence.collection(root, output, **_dynamic_kwargs())
@@ -113,6 +123,8 @@ def router(
         payload["continuity_checks"] = evidence.rows(
             directory / metadata["analysis_path"] / "vslam_quality.parquet"
         )[:200]
+        source_path = _resolve_source_path(dataset_id, metadata)
+        payload["clip_export_available"] = bool(source_path is not None and source_path.exists())
         return evidence.clean(payload)
 
     @routes.get("/{dataset_id}/interval")
@@ -182,14 +194,9 @@ def router(
         except (ValueError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
-        spec = evidence.resolve_specs(root, **_dynamic_kwargs()).get(dataset_id)
-        raw_input = spec.get("input") if isinstance(spec, dict) else None
-        if raw_input is None:
-            raw_input = metadata.get("source_input")
-        if not raw_input:
+        source_path = _resolve_source_path(dataset_id, metadata)
+        if source_path is None:
             raise HTTPException(404, "Recording source is missing")
-        input_path = Path(raw_input)
-        source_path = input_path if input_path.is_absolute() else (root / input_path)
 
         try:
             if "start_timestamp_ns" in detail_payload and "end_timestamp_ns" in detail_payload:

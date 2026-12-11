@@ -2,6 +2,19 @@ import RecordingPicker from "./RecordingPicker";
 import { useState } from "react";
 import { ArrowRightIcon } from "@phosphor-icons/react";
 
+const SUPPORTED_RECORDING_STATES = new Set([
+  "ready",
+  "limited",
+  "stale",
+  "not_analyzed",
+]);
+
+const VIEW_LABELS = {
+  recordings: "Recording",
+  localization: "Localization",
+  health: "Telemetry",
+};
+
 export function capability(dataset, view) {
   return (
     dataset?.capabilities?.[view] ||
@@ -12,7 +25,38 @@ export function capability(dataset, view) {
       : "not_prepared")
   );
 }
-export function AnalysisUnavailable({ dataset, view }) {
+
+export function datasetSupportsView(dataset, view, offlineMode = false) {
+  if (!dataset) return false;
+  const state = capability(dataset, view);
+  if (state === "loading") return true;
+  if (view === "recordings") return SUPPORTED_RECORDING_STATES.has(state);
+  if (view === "localization") return state === "ready";
+  if (view === "health") return !offlineMode && state === "ready";
+  return false;
+}
+
+export function bestSupportedView(
+  dataset,
+  offlineMode = false,
+  excludeView = null,
+) {
+  const candidates = offlineMode
+    ? ["recordings", "localization"]
+    : ["recordings", "localization", "health"];
+  return (
+    candidates.find(
+      (v) => v !== excludeView && datasetSupportsView(dataset, v, offlineMode),
+    ) || null
+  );
+}
+
+export function AnalysisUnavailable({
+  dataset,
+  view,
+  onSwitchView,
+  offlineMode = false,
+}) {
   const status = capability(dataset, view);
   if (status === "loading")
     return (
@@ -25,10 +69,15 @@ export function AnalysisUnavailable({ dataset, view }) {
       "No localization evaluation is attached to this dataset. Compatible estimates, reference data and evaluation inputs are required.",
     recordings:
       dataset?.source === "user_upload"
-        ? "Your upload is available for replay. Sensor evidence has not been prepared yet."
+        ? offlineMode
+          ? "Your upload is available for offline analysis. Sensor evidence has not been prepared yet."
+          : "Your upload is available for replay. Sensor evidence has not been prepared yet."
         : "Prepared sensor evidence is not available for this dataset.",
     health: "This dataset does not contain an available replayable recording.",
   };
+  const alternativeView = onSwitchView
+    ? bestSupportedView(dataset, offlineMode, view)
+    : null;
   return (
     <section className="analysis-unavailable" role="status">
       <h2>
@@ -38,9 +87,22 @@ export function AnalysisUnavailable({ dataset, view }) {
       </h2>
       <p>{explanations[view]}</p>
       <p>
-        Status: {status.replaceAll("_", " ")}. Choose a compatible dataset
-        above.
+        Status: {status.replaceAll("_", " ")}.{" "}
+        {alternativeView
+          ? `${VIEW_LABELS[alternativeView]} is available for this dataset, or choose another dataset above.`
+          : "Choose a compatible dataset above."}
       </p>
+      {alternativeView && (
+        <div className="analysis-unavailable-actions">
+          <button
+            type="button"
+            className="analysis-switch-button"
+            onClick={() => onSwitchView(alternativeView)}
+          >
+            Open {VIEW_LABELS[alternativeView]}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

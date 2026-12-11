@@ -1,6 +1,8 @@
-import { useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import DatasetContext, {
   capability,
+  datasetSupportsView,
+  bestSupportedView,
   AnalysisUnavailable,
 } from "./DatasetContext";
 import WorkbenchShell from "./WorkbenchShell";
@@ -15,12 +17,23 @@ import { API_URL, EMPTY_LOCALIZATION } from "./workbenchConfig";
 
 export default function App() {
   const onUploadedRef = useRef(null);
+  const initialOfflineHandoffDone = useRef(false);
   const state = useWorkbenchState({
     onUploaded: () => onUploadedRef.current?.(),
   });
-  const [activeView, setActiveView] = useWorkspaceView(state.isOffline);
+  const [activeView, setActiveView] = useWorkspaceView(
+    state.isOffline,
+    state.readinessLoaded,
+  );
+  const handleTabSelect = useCallback(
+    (next) => {
+      initialOfflineHandoffDone.current = true;
+      setActiveView(next);
+    },
+    [setActiveView],
+  );
   onUploadedRef.current = () => {
-    if (state.isOffline) setActiveView("recordings");
+    if (state.isOffline) handleTabSelect("recordings");
   };
   const {
     tabAvailability,
@@ -40,10 +53,51 @@ export default function App() {
     isOffline,
   } = state;
   const recordingCapability = capability(selectedDataset, "recordings");
+  const localizationCapability = capability(selectedDataset, "localization");
+
+  // On initial catalog resolution in offline mode, land on a supported view for the selected dataset.
+  useEffect(() => {
+    if (!isOffline || initialOfflineHandoffDone.current) return;
+    if (
+      recordingCapability === "loading" ||
+      localizationCapability === "loading"
+    ) {
+      return;
+    }
+    initialOfflineHandoffDone.current = true;
+    if (!datasetSupportsView(selectedDataset, activeView, true)) {
+      const nextView = bestSupportedView(selectedDataset, true);
+      if (nextView) setActiveView(nextView);
+    }
+  }, [
+    isOffline,
+    selectedDataset,
+    recordingCapability,
+    localizationCapability,
+    activeView,
+    setActiveView,
+  ]);
+
+  const handleSelectDataset = useCallback(
+    (id) => {
+      initialOfflineHandoffDone.current = true;
+      chooseDataset(id);
+      const nextDataset = availableDatasets.find((d) => d.dataset_id === id);
+      if (
+        nextDataset &&
+        !datasetSupportsView(nextDataset, activeView, isOffline)
+      ) {
+        const nextView = bestSupportedView(nextDataset, isOffline);
+        if (nextView) setActiveView(nextView);
+      }
+    },
+    [availableDatasets, activeView, isOffline, chooseDataset, setActiveView],
+  );
+
   return (
     <WorkbenchShell
       activeView={activeView}
-      setActiveView={setActiveView}
+      setActiveView={handleTabSelect}
       tabAvailability={tabAvailability}
       offlineMode={isOffline}
       dialog={
@@ -52,13 +106,14 @@ export default function App() {
           uploading={uploading}
           error={state.uploadError}
           onUpload={state.uploadDataset}
+          offlineMode={isOffline}
         />
       }
     >
       <DatasetContext
         datasets={availableDatasets}
         selected={selectedDataset}
-        onSelect={chooseDataset}
+        onSelect={handleSelectDataset}
         notice={catalogNotice}
         action={
           <button
@@ -86,7 +141,7 @@ export default function App() {
               <button
                 onClick={() => {
                   chooseDataset(snapshot.dataset_id);
-                  setActiveView("health");
+                  handleTabSelect("health");
                 }}
               >
                 Return to active replay
@@ -96,19 +151,26 @@ export default function App() {
         </aside>
       )}
 
-      <TelemetryView
-        state={state}
-        activeView={activeView}
-        setActiveView={setActiveView}
-      />
+      {!isOffline && (
+        <TelemetryView
+          state={state}
+          activeView={activeView}
+          setActiveView={handleTabSelect}
+        />
+      )}
       <section
         id="panel-localization"
         role="tabpanel"
         aria-labelledby="view-localization"
         hidden={activeView !== "localization"}
       >
-        {capability(selectedDataset, "localization") !== "ready" ? (
-          <AnalysisUnavailable dataset={selectedDataset} view="localization" />
+        {localizationCapability !== "ready" ? (
+          <AnalysisUnavailable
+            dataset={selectedDataset}
+            view="localization"
+            onSwitchView={handleTabSelect}
+            offlineMode={isOffline}
+          />
         ) : (
           <LocalizationInvestigation
             key={selectedDatasetId}
@@ -154,7 +216,12 @@ export default function App() {
             onEvidenceRebuilt={refreshEvidenceCatalog}
           />
         ) : (
-          <AnalysisUnavailable dataset={selectedDataset} view="recordings" />
+          <AnalysisUnavailable
+            dataset={selectedDataset}
+            view="recordings"
+            onSwitchView={handleTabSelect}
+            offlineMode={isOffline}
+          />
         )}
       </section>
     </WorkbenchShell>

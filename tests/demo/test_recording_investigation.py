@@ -81,7 +81,11 @@ def test_read_only_api_identity_and_interval_errors(tmp_path: Path, monkeypatch)
 
     client = Client()
     assert client.get("/api/investigations").json() == {"datasets": []}
-    assert client.get("/api/investigations/test").json() == {**metadata, "continuity_checks": []}
+    assert client.get("/api/investigations/test").json() == {
+        **metadata,
+        "continuity_checks": [],
+        "clip_export_available": False,
+    }
     assert client.get("/api/investigations/unknown").status_code == 404
     assert client.get("/api/investigations/missing").status_code == 404
     path = "/api/investigations/test/interval"
@@ -483,3 +487,96 @@ def test_incident_clip_endpoint_exports_mcap_and_maps_errors(
         ).status_code
         == 413
     )
+
+
+def test_investigation_detail_reports_clip_export_availability(tmp_path: Path, monkeypatch):
+    present_bag = tmp_path / "present.mcap"
+    present_bag.write_bytes(b"bag-bytes")
+    missing_bag = tmp_path / "absent.mcap"
+    relative_present = tmp_path / "rel" / "nested.bag"
+    relative_present.parent.mkdir()
+    relative_present.write_bytes(b"rel-bytes")
+
+    metadata_by_id = {
+        "from_spec_present": {"analysis_id": "a" * 32, "analysis_path": "analysis"},
+        "from_spec_absent": {"analysis_id": "b" * 32, "analysis_path": "analysis"},
+        "from_metadata_present": {
+            "analysis_id": "c" * 32,
+            "analysis_path": "analysis",
+            "source_input": "rel/nested.bag",
+        },
+        "from_metadata_absent": {
+            "analysis_id": "d" * 32,
+            "analysis_path": "analysis",
+            "source_input": str(missing_bag),
+        },
+    }
+
+    monkeypatch.setattr(
+        evidence,
+        "load_bundle",
+        lambda root, output, dataset_id, analysis_id=None, **_kwargs: (
+            tmp_path,
+            metadata_by_id[dataset_id],
+        ),
+    )
+    monkeypatch.setattr(evidence, "public_metadata", lambda _dir, meta: dict(meta))
+    monkeypatch.setattr(evidence, "rows", lambda _path: [])
+    monkeypatch.setattr(
+        evidence,
+        "resolve_specs",
+        lambda *_args, **_kwargs: {
+            "from_spec_present": {"input": str(present_bag)},
+            "from_spec_absent": {"input": str(missing_bag)},
+        },
+    )
+
+    app = FastAPI()
+    app.include_router(router(tmp_path, tmp_path / "evidence"))
+
+    def get_json(path: str):
+        async def call():
+            messages = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                messages.append(message)
+
+            await app(
+                {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode(),
+                    "query_string": b"",
+                    "headers": [],
+                    "client": ("test", 123),
+                    "server": ("test", 80),
+                    "root_path": "",
+                },
+                receive,
+                send,
+            )
+            return messages[0]["status"], json.loads(b"".join(m.get("body", b"") for m in messages))
+
+        return asyncio.run(call())
+
+    status, payload = get_json("/api/investigations/from_spec_present")
+    assert status == 200
+    assert payload["clip_export_available"] is True
+
+    status, payload = get_json("/api/investigations/from_spec_absent")
+    assert status == 200
+    assert payload["clip_export_available"] is False
+
+    status, payload = get_json("/api/investigations/from_metadata_present")
+    assert status == 200
+    assert payload["clip_export_available"] is True
+
+    status, payload = get_json("/api/investigations/from_metadata_absent")
+    assert status == 200
+    assert payload["clip_export_available"] is False

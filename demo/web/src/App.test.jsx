@@ -109,7 +109,7 @@ describe("ROS Workbench", () => {
 
   it.each(["url", "saved"])(
     "falls back from archived Navigation in %s",
-    (source) => {
+    async (source) => {
       if (source === "url")
         window.history.replaceState(null, "", "/?view=navigation");
       else localStorage.setItem("workbench.view", "navigation");
@@ -119,8 +119,10 @@ describe("ROS Workbench", () => {
         "aria-selected",
         "true",
       );
-      expect(window.location.search).toBe("?view=health");
-      expect(localStorage.getItem("workbench.view")).toBe("health");
+      await waitFor(() => {
+        expect(window.location.search).toBe("?view=health");
+        expect(localStorage.getItem("workbench.view")).toBe("health");
+      });
     },
   );
 
@@ -1375,13 +1377,23 @@ describe("ROS Workbench", () => {
         await Promise.resolve();
       });
 
+      const tabs = screen.getAllByRole("tab");
+      expect(tabs.map((tab) => tab.getAttribute("aria-label"))).toEqual([
+        "Recording",
+        "Localization",
+      ]);
+      expect(
+        screen.queryByRole("tab", { name: "Telemetry" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Start replay" }),
+      ).not.toBeInTheDocument();
       expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
         "aria-selected",
         "true",
       );
-      expect(
-        screen.getByRole("tab", { name: "Telemetry" }),
-      ).toHaveAccessibleDescription("Offline mode");
+      expect(window.location.search).toBe("?view=recordings");
+      expect(localStorage.getItem("workbench.view")).toBe("recordings");
       expect(container.querySelector(".offline-badge")).toHaveTextContent(
         "Offline mode",
       );
@@ -1394,6 +1406,20 @@ describe("ROS Workbench", () => {
         screen.getByRole("button", { name: "Analyze recording" }),
       ).toBeVisible();
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      // Keyboard navigation cycles strictly across the 2 offline tabs
+      const recordingTab = screen.getByRole("tab", { name: "Recording" });
+      const localizationTab = screen.getByRole("tab", { name: "Localization" });
+      fireEvent.keyDown(recordingTab, { key: "ArrowRight" });
+      expect(localizationTab).toHaveFocus();
+      expect(localizationTab).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(localizationTab, { key: "ArrowRight" });
+      expect(recordingTab).toHaveFocus();
+      expect(recordingTab).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(recordingTab, { key: "End" });
+      expect(localizationTab).toHaveFocus();
+      fireEvent.keyDown(localizationTab, { key: "Home" });
+      expect(recordingTab).toHaveFocus();
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(12_000);
@@ -1532,13 +1558,22 @@ describe("ROS Workbench", () => {
     });
 
     const { container } = render(<App />);
-    await waitFor(() =>
+    await waitFor(() => {
       expect(
-        screen.getByRole("tab", { name: "Telemetry" }),
-      ).toHaveAccessibleDescription("Offline mode"),
-    );
-    // Explicit ?view=health is preserved until user uploads or changes tab
-    expect(screen.getByRole("tab", { name: "Telemetry" })).toHaveAttribute(
+        screen.queryByRole("tab", { name: "Telemetry" }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
+    // Coerced away from ?view=health cleanly on offline load
+    expect(window.location.search).toBe("?view=recordings");
+    expect(localStorage.getItem("workbench.view")).toBe("recordings");
+
+    // Explicitly switch to Localization before uploading so upload switches back to Recording
+    fireEvent.click(screen.getByRole("tab", { name: "Localization" }));
+    expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -1551,6 +1586,11 @@ describe("ROS Workbench", () => {
       dialog.open = false;
     };
     fireEvent.click(screen.getByRole("button", { name: "Upload recording" }));
+    expect(
+      within(dialog).getByText(
+        "After validation, your recording will open for offline analysis.",
+      ),
+    ).toBeInTheDocument();
     fireEvent.change(container.querySelector('input[type="file"]'), {
       target: { files: [new File(["mcap"], "drone.mcap")] },
     });
@@ -1570,6 +1610,262 @@ describe("ROS Workbench", () => {
     expect(
       await screen.findByRole("slider", { name: "Recorded time cursor" }),
     ).toBeVisible();
+  });
+
+  it("avoids writing ?view=health before readiness resolves and coerces saved health in offline mode", async () => {
+    localStorage.setItem("workbench.view", "health");
+    let resolveHealth;
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return new Promise((resolve) => {
+          resolveHealth = resolve;
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "local:run1.bag",
+            datasets: [
+              {
+                dataset_id: "local:run1.bag",
+                name: "Run 1",
+                source: "local_filesystem",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "not_analyzed",
+                  localization: "unsupported",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.endsWith("/preparation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: "idle" }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    // Before /api/health resolves, URL must not be polluted with ?view=health
+    expect(window.location.search).toBe("");
+
+    await act(async () => {
+      resolveHealth({
+        ok: true,
+        json: async () => ({
+          status: "ready",
+          mode: "offline",
+          services: { projection_api: "ready" },
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(window.location.search).toBe("?view=recordings");
+      expect(localStorage.getItem("workbench.view")).toBe("recordings");
+    });
+    expect(
+      screen.queryByRole("tab", { name: "Telemetry" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("auto-switches views on dataset selection and offers 1-click view switch in AnalysisUnavailable", async () => {
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "local:bag.mcap",
+            datasets: [
+              {
+                dataset_id: "local:bag.mcap",
+                name: "Warehouse Bag",
+                source: "local_filesystem",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "not_analyzed",
+                  localization: "unsupported",
+                },
+              },
+              {
+                dataset_id: "localization:tuhh",
+                name: "TUHH · Saved localization evaluation",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "unsupported",
+                  localization: "ready",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/localization/evaluation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "available",
+            dataset_id: "localization:tuhh",
+            summary: {
+              sample_metrics: { precision: 0.9, recall: 0.8, f1: 0.85 },
+              event_metrics: {
+                precision: 0.88,
+                recall: 0.75,
+                false_alarm_event_count: 1,
+              },
+            },
+            trajectory: [],
+            event_matches: [],
+          }),
+        });
+      }
+      if (url.endsWith("/preparation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: "idle" }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Dataset")).toHaveValue("local:bag.mcap");
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
+
+    // Selecting a localization dataset while on Recording auto-switches to Localization
+    fireEvent.click(screen.getByLabelText("Dataset"));
+    fireEvent.click(
+      screen.getByRole("option", { name: /TUHH · Saved localization evaluation/ }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+
+    // Clicking Recording tab explicitly does NOT auto-switch; shows 1-click "Open Localization"
+    fireEvent.click(screen.getByRole("tab", { name: "Recording" }));
+    expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const openLoc = screen.getByRole("button", { name: "Open Localization" });
+    expect(openLoc).toBeVisible();
+    fireEvent.click(openLoc);
+    expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    // Selecting a bag recording while on Localization auto-switches back to Recording
+    fireEvent.click(screen.getByLabelText("Dataset"));
+    fireEvent.click(screen.getByRole("option", { name: /Warehouse Bag/ }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+
+    // Clicking Localization tab explicitly on bag shows 1-click "Open Recording"
+    fireEvent.click(screen.getByRole("tab", { name: "Localization" }));
+    const openRec = screen.getByRole("button", { name: "Open Recording" });
+    expect(openRec).toBeVisible();
+    fireEvent.click(openRec);
+    expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("lands directly on Localization on initial offline catalog load when default dataset is a localization evaluation", async () => {
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "localization:tuhh",
+            datasets: [
+              {
+                dataset_id: "localization:tuhh",
+                name: "TUHH · Saved localization evaluation",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "unsupported",
+                  localization: "ready",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/localization/evaluation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "available",
+            dataset_id: "localization:tuhh",
+            summary: {
+              sample_metrics: { precision: 0.9, recall: 0.8, f1: 0.85 },
+              event_metrics: {
+                precision: 0.88,
+                recall: 0.75,
+                false_alarm_event_count: 1,
+              },
+            },
+            trajectory: [],
+            event_matches: [],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(window.location.search).toBe("?view=localization");
   });
 
   it("coalesces burst metric SSE events while refreshing completed immediately", async () => {

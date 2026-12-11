@@ -1,39 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { saved, remember } from "./workbenchConfig";
 
-export default function useWorkspaceView(offlineMode = false) {
-  const explicitUrlView = useRef(
-    Boolean(new URLSearchParams(window.location.search).get("view")),
-  );
+const VALID_VIEWS = ["health", "recordings", "localization"];
+
+export default function useWorkspaceView(
+  offlineMode = false,
+  readinessLoaded = true,
+) {
   const userSelectedView = useRef(false);
   const [activeView, setActiveView] = useState(() => {
     const view =
       new URLSearchParams(window.location.search).get("view") ||
       saved("workbench.view", "health");
-    return ["health", "recordings", "localization"].includes(view)
-      ? view
-      : "health";
+    const resolved = VALID_VIEWS.includes(view) ? view : "health";
+    return offlineMode && resolved === "health" ? "recordings" : resolved;
   });
-  const selectView = useCallback((next) => {
-    userSelectedView.current = true;
-    setActiveView(next);
-  }, []);
+  const selectView = useCallback(
+    (next) => {
+      userSelectedView.current = true;
+      setActiveView(offlineMode && next === "health" ? "recordings" : next);
+    },
+    [offlineMode],
+  );
   useEffect(() => {
-    if (
-      offlineMode &&
-      !explicitUrlView.current &&
-      !userSelectedView.current
-    ) {
-      setActiveView((current) =>
-        current === "health" ? "recordings" : current,
-      );
+    if (offlineMode && activeView === "health") {
+      setActiveView("recordings");
     }
-  }, [offlineMode]);
+  }, [offlineMode, activeView]);
   useEffect(() => {
+    if (!readinessLoaded && !userSelectedView.current) return;
+    if (offlineMode && activeView === "health") return;
     remember("workbench.view", activeView);
     const url = new URL(window.location.href);
     url.searchParams.set("view", activeView);
     window.history.replaceState(null, "", url);
-  }, [activeView]);
+  }, [activeView, offlineMode, readinessLoaded]);
   return [activeView, selectView];
 }
