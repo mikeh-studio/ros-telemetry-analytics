@@ -2424,9 +2424,10 @@ footer {
   border: 0;
   white-space: nowrap;
 }
-.workbench-theme button.text-action:hover {
+.workbench-theme button.text-action:hover:not(:disabled) {
   background: transparent;
   color: #fff;
+  border-color: transparent;
 }
 .recording-about {
   flex: none;
@@ -3531,9 +3532,24 @@ footer {
 .workbench-theme .recording-scrubber-bar {
   background: rgba(11, 11, 11, 0.96);
 }
+.workbench-theme button.recording-trigger:hover:not(:disabled) {
+  background: var(--chip);
+  color: var(--white);
+  border-color: var(--white);
+}
+.workbench-theme .recording-incident-options button:hover:not(:disabled) {
+  background: var(--chip);
+  color: var(--white);
+  border-color: var(--white);
+}
 .workbench-theme .recording-incident-actions button.text-action {
   min-height: 0;
   padding: 4px 0;
+}
+.workbench-theme .recording-incident-actions button.text-action:hover:not(:disabled) {
+  background: transparent;
+  color: #fff;
+  border-color: transparent;
 }
 .workbench-theme .recording-triage-split .recording-incident-pagination button {
   min-height: 36px;
