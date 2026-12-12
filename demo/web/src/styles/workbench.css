@@ -2641,10 +2641,11 @@ footer {
   border-radius: 0;
 }
 .workbench-theme .recording-summary span {
-  background: transparent;
-  border-radius: 0;
-  padding: 0 16px 0 0;
-  color: var(--muted);
+  background: var(--chip);
+  border: 1px solid var(--border);
+  border-radius: var(--panel-radius);
+  padding: 6px 12px;
+  color: var(--white);
 }
 .workbench-theme .recording-plots > div,
 .workbench-theme .recording-preview,
@@ -3543,6 +3544,9 @@ footer {
   min-height: 40px;
   padding-top: 0;
   padding-bottom: 0;
+}
+.workbench-theme .recording-case {
+  padding: 16px 20px;
 }
 .workbench-theme :is(.nav-badge, .nav-selected, .recording-summary span) {
   background: var(--chip);
