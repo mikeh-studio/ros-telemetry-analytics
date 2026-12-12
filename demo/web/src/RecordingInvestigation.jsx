@@ -279,6 +279,7 @@ export default function RecordingInvestigation({
   datasetId,
   recordingStatus,
   onEvidenceRebuilt,
+  readOnly = false,
 }) {
   const selected = datasetId;
   const [detail, setDetail] = useState(null);
@@ -553,8 +554,12 @@ export default function RecordingInvestigation({
   const isStale =
     !detail &&
     ((recordingStatus === "stale" && refresh === 0) || /stale/i.test(error));
-  const showInlinePrep = Boolean(active && selected && (needsInitialAnalysis || isStale));
-  const showHeaderPrep = Boolean(active && selected && !showInlinePrep);
+  const showInlinePrep = Boolean(
+    !readOnly && active && selected && (needsInitialAnalysis || isStale),
+  );
+  const showHeaderPrep = Boolean(
+    !readOnly && active && selected && !showInlinePrep,
+  );
   const isZoomed = Boolean(
     detail &&
       window &&
@@ -593,20 +598,24 @@ export default function RecordingInvestigation({
       {error && !isStale && (
         <p role="alert" className="recording-error">
           {error}.
-          {/evidence|analysis changed|source|not prepared/i.test(error) &&
+          {!readOnly &&
+            /evidence|analysis changed|source|not prepared/i.test(error) &&
             " Use Rebuild evidence to analyze this recording again."}
         </p>
       )}
       {selected && isStale && (
         <section className="recording-stale" role="alert">
           <div className="recording-callout-copy">
-            <h3>Evidence needs refreshing</h3>
+            <h3>
+              {readOnly ? "Evidence unavailable" : "Evidence needs refreshing"}
+            </h3>
             <p>
               {error && /stale/i.test(error)
                 ? `${error}.`
                 : "Evidence is stale because the analysis recipe or source recording changed."}{" "}
-              Refresh the analysis to inspect current incidents, signals, and
-              source samples.
+              {readOnly
+                ? "Prepared evidence for this recording is not currently available in this read-only demo."
+                : "Refresh the analysis to inspect current incidents, signals, and source samples."}
             </p>
           </div>
           {showInlinePrep && (
@@ -626,8 +635,9 @@ export default function RecordingInvestigation({
           <div className="recording-callout-copy">
             <h3>Recording not analyzed yet</h3>
             <p>
-              Run offline analysis to extract topic signals, detect sensor and
-              timing incidents, and inspect recorded samples.
+              {readOnly
+                ? "Prepared evidence is not available for this recording in this read-only demo."
+                : "Run offline analysis to extract topic signals, detect sensor and timing incidents, and inspect recorded samples."}
             </p>
           </div>
           {showInlinePrep && (

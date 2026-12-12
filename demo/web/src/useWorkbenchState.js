@@ -108,7 +108,9 @@ export default function useWorkbenchState({ onUploaded } = {}) {
   }, [loadDatasets]);
 
   const isOffline = readinessLoaded && readiness.mode === "offline";
-  const streamingEnabled = readinessLoaded && !isOffline;
+  const isPublicDemo =
+    readinessLoaded && Boolean(readiness.public_demo || readiness.read_only);
+  const streamingEnabled = readinessLoaded && !isOffline && !isPublicDemo;
 
   useEffect(() => {
     if (!streamingEnabled) return;
@@ -499,6 +501,7 @@ export default function useWorkbenchState({ onUploaded } = {}) {
     readiness,
     readinessLoaded,
     isOffline,
+    isPublicDemo,
     localization,
     selectedDatasetId,
     uploading,

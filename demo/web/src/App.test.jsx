@@ -1926,4 +1926,235 @@ describe("ROS Workbench", () => {
     expect(resolveApiUrl({ MODE: "production" }, { port: "9090" })).toBe("");
     expect(resolveApiUrl({ MODE: "production" }, { port: "" })).toBe("");
   });
+
+  it("hides write controls, Telemetry, and dead Localization tab in public read-only demo mode", async () => {
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            read_only: true,
+            public_demo: true,
+            services: { projection_api: "ready" },
+            source: "offline_recordings",
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "demo_bag",
+            datasets: [
+              {
+                dataset_id: "demo_bag",
+                name: "Demo Field Run",
+                source: "public_dataset",
+                file_format: "rosbag2_mcap",
+                license: "CC-BY-4.0",
+                selectable: false,
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/investigations/demo_bag/interval?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            analysis_id: "d".repeat(32),
+            previews: [],
+            events: [],
+            event_count: 0,
+            series: [
+              {
+                topic: "/cam",
+                domain: "images",
+                field: "mean_intensity",
+                frame: "cam",
+                unit: "0–255",
+                points: [{ t: 1, min: 10, max: 30, value: 20, count: 2 }],
+              },
+            ],
+          }),
+        });
+      }
+      if (url.endsWith("/api/investigations/demo_bag")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            dataset_id: "demo_bag",
+            analysis_id: "d".repeat(32),
+            origin_ns: "1700000000000000000",
+            duration_s: 10,
+            message_count: 100,
+            preview_count: 0,
+            verified_previews: 0,
+            extraction_errors: 0,
+            incident_count: 0,
+            cases: [],
+            reference_topics: [],
+            coverage: [],
+            topic_health: [],
+            integrity: "local_digest_only",
+            source_sha256: "abc",
+            clip_export_available: false,
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    const { container } = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Read-only demo")).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
+
+    expect(screen.queryByText("Offline mode")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: "Telemetry" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: "Localization" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(
+      screen.queryByRole("button", { name: /upload recording/i }),
+    ).not.toBeInTheDocument();
+    expect(container.querySelector("dialog")).not.toBeInTheDocument();
+
+    // Recording evidence renders cleanly without any rebuild/analyze controls
+    expect(
+      await screen.findByRole("slider", { name: "Recorded time cursor" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /rebuild evidence/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /analyze recording/i }),
+    ).not.toBeInTheDocument();
+
+    // About drawer keeps provenance/license visible while hiding Refresh catalog
+    fireEvent.click(
+      screen.getByRole("button", { name: "About this recording" }),
+    );
+    expect(screen.getByText(/CC-BY-4\.0/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /refresh.*catalog/i }),
+    ).not.toBeInTheDocument();
+
+    // Zero /preparation or /upload requests ever issued
+    expect(
+      fetch.mock.calls.some(([url]) => String(url).includes("/preparation")),
+    ).toBe(false);
+    expect(
+      fetch.mock.calls.some(([url]) => String(url).includes("/upload")),
+    ).toBe(false);
+    expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
+  it("keeps the Localization tab visible in public demo mode when a localization evaluation is available", async () => {
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            read_only: true,
+            public_demo: true,
+            services: { projection_api: "ready" },
+            source: "offline_recordings",
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "demo_bag",
+            datasets: [
+              {
+                dataset_id: "demo_bag",
+                name: "Demo Field Run",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+              {
+                dataset_id: "localization:tuhh",
+                name: "TUHH Localization",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "unsupported",
+                  localization: "ready",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/interval?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            analysis_id: "d".repeat(32),
+            previews: [],
+            events: [],
+            event_count: 0,
+            series: [],
+          }),
+        });
+      }
+      if (url.endsWith("/api/investigations/demo_bag")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            dataset_id: "demo_bag",
+            analysis_id: "d".repeat(32),
+            origin_ns: "1700000000000000000",
+            duration_s: 10,
+            message_count: 100,
+            preview_count: 0,
+            verified_previews: 0,
+            extraction_errors: 0,
+            incident_count: 0,
+            cases: [],
+            reference_topics: [],
+            coverage: [],
+            topic_health: [],
+            integrity: "local_digest_only",
+            source_sha256: "abc",
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("Read-only demo")).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Recording" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Localization" })).toBeVisible();
+    });
+    expect(
+      screen.queryByRole("tab", { name: "Telemetry" }),
+    ).not.toBeInTheDocument();
+  });
 });

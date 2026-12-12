@@ -227,6 +227,29 @@ def test_cli_serve_auto_detects_static_dir_and_custom_host_port(
     assert "WORKBENCH_STATIC_DIR" not in os.environ
 
 
+def test_cli_serve_public_demo_sets_env_var(tmp_path: Path, monkeypatch) -> None:
+    uvicorn_calls: list[tuple[str, str, int]] = []
+    fake_uvicorn = SimpleNamespace(
+        run=lambda app_target, host, port: uvicorn_calls.append((app_target, host, port))
+    )
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "fastapi", SimpleNamespace())
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    os.environ.pop("WORKBENCH_PUBLIC_DEMO", None)
+
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 0
+    assert "WORKBENCH_PUBLIC_DEMO" not in os.environ
+
+    assert cli.main(["serve", "--public-demo", "--output", str(tmp_path / "out")]) == 0
+    assert os.environ["WORKBENCH_PUBLIC_DEMO"] == "1"
+    assert os.environ["WORKBENCH_MODE"] == "offline"
+    assert len(uvicorn_calls) == 2
+
+    # Without --public-demo, an existing WORKBENCH_PUBLIC_DEMO=1 is preserved.
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 0
+    assert os.environ["WORKBENCH_PUBLIC_DEMO"] == "1"
+
+
 def test_cli_serve_rejects_invalid_port_and_missing_static_index(tmp_path: Path) -> None:
     assert cli.main(["serve", "--port", "0"]) == 2
     assert cli.main(["serve", "--port", "70000"]) == 2

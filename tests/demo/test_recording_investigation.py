@@ -580,3 +580,128 @@ def test_investigation_detail_reports_clip_export_availability(tmp_path: Path, m
     status, payload = get_json("/api/investigations/from_metadata_absent")
     assert status == 200
     assert payload["clip_export_available"] is False
+
+
+def test_read_only_and_frozen_bundle_router_behavior(
+    tmp_path: Path, monkeypatch, write_serialized_bag
+):
+    import numpy as np
+    import yaml
+    from rosbags.rosbag2 import StoragePlugin
+    from rosbags.typesys import Stores, get_typestore
+
+    types = get_typestore(Stores.ROS2_HUMBLE).types
+
+    def make_image(stamp: int):
+        return types["sensor_msgs/msg/Image"](
+            types["std_msgs/msg/Header"](types["builtin_interfaces/msg/Time"](stamp, 0), "camera"),
+            2,
+            2,
+            "mono8",
+            0,
+            2,
+            np.array([10, 30, 50, 90], dtype=np.uint8),
+        )
+
+    bag_dir = write_serialized_bag(
+        tmp_path / "recording",
+        [("/camera", make_image(i), i * 1_000_000_000) for i in range(4)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    source = next(bag_dir.glob("*.mcap"))
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "profile.yaml").write_text(
+        "pipeline:\n  project_root: ..\nanalytics:\n  domain_analyzers:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    (configs / "investigations.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "datasets": {
+                    "frozen_demo": {
+                        "name": "Frozen Demo",
+                        "input": str(source.relative_to(tmp_path)),
+                        "profile": "configs/profile.yaml",
+                        "role": "real_recording",
+                        "purpose": "Frozen bundle test",
+                        "source": "https://example.test/data",
+                        "license": "test",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "evidence"
+    evidence.build_bundle(tmp_path, "frozen_demo", output)
+    source.unlink()
+
+    start_calls: list[str] = []
+    monkeypatch.setattr(
+        EvidencePreparation,
+        "start",
+        lambda self, dataset_id: start_calls.append(dataset_id) or {"status": "running"},
+    )
+
+    app = FastAPI()
+    app.include_router(
+        router(
+            tmp_path,
+            output,
+            read_only=lambda: True,
+            allow_frozen_bundle=lambda: True,
+        )
+    )
+
+    def request(method: str, path: str, headers=None):
+        async def call():
+            messages = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                messages.append(message)
+
+            await app(
+                {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": method,
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode(),
+                    "query_string": b"",
+                    "headers": headers or [],
+                    "client": ("test", 123),
+                    "server": ("test", 80),
+                    "root_path": "",
+                },
+                receive,
+                send,
+            )
+            return messages[0]["status"], json.loads(b"".join(m.get("body", b"") for m in messages))
+
+        return asyncio.run(call())
+
+    # POST preparation is blocked with 403 even with X-Requested-With header.
+    prep_status, prep_body = request(
+        "POST",
+        "/api/investigations/frozen_demo/preparation",
+        headers=[(b"x-requested-with", b"ROS-Workbench")],
+    )
+    assert prep_status == 403
+    assert "public demo mode" in prep_body["detail"].lower()
+    assert start_calls == []
+
+    # Frozen bundle loads cleanly via collection and detail without raw bag on disk.
+    col_status, col_body = request("GET", "/api/investigations")
+    assert col_status == 200
+    assert col_body["datasets"][0]["dataset_id"] == "frozen_demo"
+    assert col_body["datasets"][0]["status"] == "ready"
+
+    detail_status, detail_body = request("GET", "/api/investigations/frozen_demo")
+    assert detail_status == 200
+    assert detail_body["dataset_id"] == "frozen_demo"
+    assert detail_body["clip_export_available"] is False

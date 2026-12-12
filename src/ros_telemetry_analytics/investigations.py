@@ -649,6 +649,7 @@ def load_bundle(
     *,
     upload_dir: Path | None = None,
     local_roots: Sequence[Path] = (),
+    allow_frozen_bundle: bool = False,
 ) -> tuple[Path, dict]:
     spec = resolve_specs(root, upload_dir=upload_dir, local_roots=local_roots).get(dataset_id)
     if spec is None:
@@ -667,15 +668,19 @@ def load_bundle(
     analysis = (directory / metadata["analysis_path"]).resolve()
     if not analysis.is_relative_to(directory.resolve()):
         raise ValueError("Invalid evidence location")
-    sources = discover_bags([_source_path(root, spec)])
-    if (
-        len(sources) != 1
-        or metadata["source_fingerprint"] != sources[0].fingerprint
-        or metadata["recipe_signature"] != recipe_signature(root, spec)
-    ):
+    source_path = _source_path(root, spec)
+    if not (allow_frozen_bundle and not source_path.exists()):
+        sources = discover_bags([source_path])
+        if (
+            len(sources) != 1
+            or metadata["source_fingerprint"] != sources[0].fingerprint
+            or metadata["recipe_signature"] != recipe_signature(root, spec)
+        ):
+            raise ValueError("Evidence is stale; prepare this recording again")
+        if _checked_source_digest(sources[0].path) != metadata["source_sha256"]:
+            raise ValueError("Source bytes changed; prepare this recording again")
+    elif metadata.get("recipe_signature") != recipe_signature(root, spec):
         raise ValueError("Evidence is stale; prepare this recording again")
-    if _checked_source_digest(sources[0].path) != metadata["source_sha256"]:
-        raise ValueError("Source bytes changed; prepare this recording again")
     if set(metadata.get("incident_artifacts", {})) != set(explanations.ARTIFACTS):
         raise ValueError("Incident evidence is not prepared; prepare this recording again")
     for name, expected in metadata["incident_artifacts"].items():
@@ -695,6 +700,7 @@ def collection(
     *,
     upload_dir: Path | None = None,
     local_roots: Sequence[Path] = (),
+    allow_frozen_bundle: bool = False,
 ) -> dict:
     records = []
     for dataset_id, spec in resolve_specs(
@@ -713,6 +719,7 @@ def collection(
                 dataset_id,
                 upload_dir=upload_dir,
                 local_roots=local_roots,
+                allow_frozen_bundle=allow_frozen_bundle,
             )
             row.update(
                 {

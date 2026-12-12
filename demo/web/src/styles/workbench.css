@@ -3657,6 +3657,11 @@ footer {
   color: #77d6d0;
   border-color: #3a6c6f;
 }
+.workbench-theme .demo-badge {
+  color: #e4b96a;
+  border-color: rgba(213, 150, 68, 0.55);
+  background: rgba(213, 150, 68, 0.08);
+}
 .recording-options .recording-option-name {
   min-width: 0;
   flex: 1 1 auto;

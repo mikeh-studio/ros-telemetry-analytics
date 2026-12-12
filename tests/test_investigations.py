@@ -482,3 +482,57 @@ def test_compressed_image_preview_reconciles_and_unsupported_codec_is_safe(
     # Unsupported codec preview returns None cleanly.
     unsupported = compressed_image(0, "h264", b"\x00\x00\x00\x01\x67bad")
     assert evidence.png_preview(unsupported) is None
+
+
+def test_frozen_bundle_loads_without_raw_bag_and_still_verifies_integrity(prepared):
+    root, output, metadata, source = prepared
+    directory, _ = evidence.load_bundle(root, output, "test")
+
+    # While raw source exists, allow_frozen_bundle=True still checks source digest.
+    stat = source.stat()
+    original_bytes = source.read_bytes()
+    tampered = bytearray(original_bytes)
+    tampered[-1] ^= 1
+    source.write_bytes(bytes(tampered))
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    with pytest.raises(ValueError, match="Source bytes changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    source.write_bytes(original_bytes)
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    # Remove the raw source bag to simulate a hosted frozen container.
+    source.unlink()
+
+    # Default mode rejects missing raw bag.
+    with pytest.raises(FileNotFoundError):
+        evidence.load_bundle(root, output, "test")
+    assert evidence.collection(root, output)["datasets"][0]["status"] == "not_installed"
+
+    # Frozen mode loads cleanly without the raw bag.
+    loaded_dir, loaded_meta = evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    assert loaded_dir == directory
+    assert loaded_meta["analysis_id"] == metadata["analysis_id"]
+    assert (
+        evidence.collection(root, output, allow_frozen_bundle=True)["datasets"][0]["status"]
+        == "ready"
+    )
+
+    # Tampering with an incident artifact is still rejected in frozen mode.
+    incidents_path = directory / "incidents.json"
+    original_incidents = incidents_path.read_text(encoding="utf-8")
+    incidents_path.write_text(original_incidents + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Incident artifact changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    assert (
+        evidence.collection(root, output, allow_frozen_bundle=True)["datasets"][0]["status"]
+        == "stale"
+    )
+    incidents_path.write_text(original_incidents, encoding="utf-8")
+
+    # Changing the recipe/profile is still rejected in frozen mode.
+    profile = root / "configs/profile.yaml"
+    profile.write_text(
+        profile.read_text(encoding="utf-8") + "\n# recipe-change\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="stale"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)

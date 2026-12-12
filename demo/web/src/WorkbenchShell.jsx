@@ -9,19 +9,20 @@ export default function WorkbenchShell({
   setActiveView,
   tabAvailability,
   offlineMode = false,
+  publicDemo = false,
+  hasLocalization = true,
   dialog,
   children,
 }) {
-  const visibleTabs = offlineMode
-    ? [
-        ["recordings", "Recording", RecordIcon],
-        ["localization", "Localization", NavigationArrowIcon],
-      ]
-    : [
-        ["health", "Telemetry", PulseIcon],
-        ["recordings", "Recording", RecordIcon],
-        ["localization", "Localization", NavigationArrowIcon],
-      ];
+  const hideHealth = offlineMode || publicDemo;
+  const showLocalization = !(publicDemo && hasLocalization === false);
+  const visibleTabs = [
+    ...(!hideHealth ? [["health", "Telemetry", PulseIcon]] : []),
+    ["recordings", "Recording", RecordIcon],
+    ...(showLocalization
+      ? [["localization", "Localization", NavigationArrowIcon]]
+      : []),
+  ];
   return (
     <main className="workbench-theme">
       <header className="command-header">
@@ -84,8 +85,12 @@ export default function WorkbenchShell({
           <h1>ROS Workbench</h1>
         </div>
         <div className="header-meta">
-          {offlineMode && (
-            <span className="status-pill offline-badge">Offline mode</span>
+          {publicDemo ? (
+            <span className="status-pill demo-badge">Read-only demo</span>
+          ) : (
+            offlineMode && (
+              <span className="status-pill offline-badge">Offline mode</span>
+            )
           )}
           <span className="workbench-subtitle">
             Robotics evidence & analysis

@@ -23,10 +23,18 @@ def router(
     *,
     upload_dir: Path | Callable[[], Path | None] | None = None,
     local_roots: Callable[[], Sequence[Path]] | Sequence[Path] = (),
+    read_only: bool | Callable[[], bool] = False,
+    allow_frozen_bundle: bool | Callable[[], bool] = False,
 ) -> APIRouter:
     routes = APIRouter(prefix="/api/investigations", tags=["recorded evidence"])
     preparation_lock = Lock()
     preparation: EvidencePreparation | None = None
+
+    def _is_read_only() -> bool:
+        return bool(read_only() if callable(read_only) else read_only)
+
+    def _allow_frozen_bundle() -> bool:
+        return bool(allow_frozen_bundle() if callable(allow_frozen_bundle) else allow_frozen_bundle)
 
     def _current_upload_dir() -> Path | None:
         resolved = upload_dir() if callable(upload_dir) else upload_dir
@@ -44,6 +52,12 @@ def router(
             kwargs["upload_dir"] = current_upload
         if current_roots:
             kwargs["local_roots"] = current_roots
+        return kwargs
+
+    def _bundle_kwargs() -> dict[str, Any]:
+        kwargs = _dynamic_kwargs()
+        if _allow_frozen_bundle():
+            kwargs["allow_frozen_bundle"] = True
         return kwargs
 
     def _preparation() -> EvidencePreparation:
@@ -69,6 +83,10 @@ def router(
 
     @routes.post("/{dataset_id}/preparation", status_code=202)
     def prepare(dataset_id: str, x_requested_with: str | None = Header(default=None)):
+        if _is_read_only():
+            raise HTTPException(
+                403, "Recording analysis rebuilds are disabled in public demo mode."
+            )
         if x_requested_with != "ROS-Workbench":
             raise HTTPException(403, "Rebuild requires the ROS Workbench request header")
         return _preparation().start(dataset_id)
@@ -79,7 +97,7 @@ def router(
 
     def load(dataset_id: str, analysis_id: str | None = None):
         try:
-            return evidence.load_bundle(root, output, dataset_id, analysis_id, **_dynamic_kwargs())
+            return evidence.load_bundle(root, output, dataset_id, analysis_id, **_bundle_kwargs())
         except KeyError as exc:
             raise HTTPException(404, "Unknown recording or incomplete evidence") from exc
         except FileNotFoundError as exc:
@@ -114,7 +132,7 @@ def router(
 
     @routes.get("")
     def collection():
-        return evidence.collection(root, output, **_dynamic_kwargs())
+        return evidence.collection(root, output, **_bundle_kwargs())
 
     @routes.get("/{dataset_id}")
     def detail(dataset_id: str):

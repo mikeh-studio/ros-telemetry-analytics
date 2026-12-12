@@ -654,3 +654,112 @@ it("auto-selects the first incident, propagates clip_export_available, resets zo
     screen.getByRole("slider", { name: "Recorded time cursor" }),
   ).toHaveValue("0");
 });
+
+it("renders incidents, plots, and previews in readOnly mode without mounting EvidencePreparation or fetching /preparation", async () => {
+  const m = {
+    ...metadata("a"),
+    origin_ns: "1000000000000000000",
+    incident_count: 1,
+    clip_export_available: false,
+  };
+  const entry = {
+    incident_id: "ro-inc",
+    title: "Dark camera frames",
+    topics: ["/a"],
+    start_s: 2,
+    end_s: 4,
+    member_count: 2,
+    explanation_status: "supported",
+  };
+  const incDetail = {
+    ...entry,
+    analysis_id: m.analysis_id,
+    display_start_s: 1,
+    display_end_s: 5,
+    focus_s: 2,
+    plot_hints: [{ topic: "/a", field: "mean_intensity" }],
+    observations: [
+      { rule_id: "dark_frames", text: "Read-only observation", evidence_refs: [] },
+    ],
+    evidence: [],
+    possibilities: [],
+    limits: ["Hardware status not established"],
+    next_checks: [],
+    member_events: [],
+    member_offset: 0,
+  };
+  const intervalWithPreview = {
+    ...interval("a"),
+    previews: [
+      {
+        id: "p1",
+        t: 2.5,
+        topic: "/a",
+        frame_id: "camera_optical",
+        timestamp_ns: "1000000002500000000",
+        verified: true,
+        preview_scale: "640x480",
+        image: "data:image/png;base64,iVBORw0KGgo=",
+      },
+    ],
+  };
+  const fetch = vi.fn(async (url) => {
+    if (url.includes("/incidents/ro-inc?")) return response(incDetail);
+    if (url.includes("/incidents?"))
+      return response({
+        analysis_id: m.analysis_id,
+        total_count: 1,
+        incidents: [entry],
+      });
+    if (url.includes("/interval?")) return response(intervalWithPreview);
+    return response(m);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  render(<RecordingInvestigation apiUrl="" active datasetId="a" readOnly />);
+
+  expect(await screen.findByText("Read-only observation")).toBeInTheDocument();
+  expect(
+    await screen.findByRole("img", { name: "mean_intensity for /a" }),
+  ).toBeVisible();
+  expect(
+    await screen.findByRole("button", {
+      name: /Jump to sample \/a at 2\.5 seconds/,
+    }),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Source bag unavailable for clip export"),
+  ).toBeVisible();
+
+  // Never mounts Rebuild evidence / Analyze recording or calls /preparation
+  expect(
+    screen.queryByRole("button", { name: /rebuild evidence/i }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /analyze recording/i }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /checking evidence/i }),
+  ).not.toBeInTheDocument();
+  expect(
+    fetch.mock.calls.some(([url]) => String(url).includes("/preparation")),
+  ).toBe(false);
+});
+
+it("omits Rebuild evidence guidance from errors in readOnly mode", async () => {
+  const fetch = vi.fn(async () => ({
+    ok: false,
+    status: 500,
+    json: async () => ({ detail: "Recorded evidence is not prepared" }),
+  }));
+  vi.stubGlobal("fetch", fetch);
+
+  render(<RecordingInvestigation apiUrl="" active datasetId="a" readOnly />);
+
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Recorded evidence is not prepared.");
+  expect(alert).not.toHaveTextContent(/Rebuild evidence/i);
+  expect(
+    fetch.mock.calls.some(([url]) => String(url).includes("/preparation")),
+  ).toBe(false);
+});

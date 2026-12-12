@@ -447,3 +447,250 @@ test("offline triage mode opens on Recording, analyzes an unanalyzed upload, and
   expect(eventSourceUrls).toEqual([]);
   expect(errors).toEqual([]);
 });
+
+test("public demo mode hides upload and rebuild controls while keeping full triage interactive", async ({
+  page,
+}) => {
+  const errors = [];
+  const apiRequests = [];
+  const demoDatasetId = "demo:field_run";
+
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (
+      message.type() === "error" &&
+      /same key|unique.*key/.test(message.text())
+    ) {
+      errors.push(message.text());
+    }
+  });
+
+  await page.addInitScript(() => {
+    window.__eventSourceUrls = [];
+    window.__copiedTimeRange = null;
+    window.EventSource = class {
+      constructor(url) {
+        window.__eventSourceUrls.push(String(url));
+      }
+      addEventListener() {}
+      close() {}
+    };
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          window.__copiedTimeRange = text;
+        },
+      },
+    });
+  });
+
+  await page.route("**/api/**", (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const decodedPath = decodeURIComponent(url.pathname);
+    apiRequests.push({
+      method: request.method(),
+      pathname: url.pathname,
+      decodedPath,
+      search: url.search,
+    });
+
+    if (url.pathname.endsWith("/health")) {
+      return route.fulfill({
+        status: 200,
+        json: {
+          status: "ready",
+          mode: "offline",
+          read_only: true,
+          public_demo: true,
+          services: { projection_api: "ready" },
+          source: "offline_recordings",
+        },
+      });
+    }
+
+    if (url.pathname.endsWith("/datasets")) {
+      return route.fulfill({
+        status: 200,
+        json: {
+          default_dataset_id: demoDatasetId,
+          datasets: [
+            {
+              dataset_id: demoDatasetId,
+              name: "Public Demo Field Run",
+              source: "public_dataset",
+              file_format: "rosbag2_mcap",
+              license: "CC-BY-4.0",
+              selectable: false,
+              capabilities: {
+                recordings: "ready",
+                health: "unsupported",
+                localization: "unsupported",
+              },
+            },
+          ],
+        },
+      });
+    }
+
+    if (
+      decodedPath.endsWith(
+        `/investigations/${demoDatasetId}/incidents/${incidentId}`,
+      )
+    ) {
+      return route.fulfill({ status: 200, json: incidentDetail });
+    }
+
+    if (decodedPath.endsWith(`/investigations/${demoDatasetId}/incidents`)) {
+      return route.fulfill({
+        status: 200,
+        json: {
+          analysis_id: analysisId,
+          incidents: [incidentSummary],
+          total_count: 1,
+          returned_count: 1,
+          next_offset: null,
+        },
+      });
+    }
+
+    if (decodedPath.endsWith(`/investigations/${demoDatasetId}/interval`)) {
+      return route.fulfill({
+        status: 200,
+        json: {
+          analysis_id: analysisId,
+          events: [],
+          event_count: 0,
+          previews: [],
+          series: [
+            {
+              topic: "/camera/image_raw/compressed",
+              field: "mean_intensity",
+              unit: "0–255",
+              frame: "camera_optical",
+              domain: "images",
+              points: [{ t: 2.0, count: 3, min: 6, max: 12, value: 8.4 }],
+            },
+          ],
+        },
+      });
+    }
+
+    if (decodedPath.endsWith(`/investigations/${demoDatasetId}`)) {
+      return route.fulfill({
+        status: 200,
+        json: {
+          dataset_id: demoDatasetId,
+          analysis_id: analysisId,
+          origin_ns: originNs,
+          duration_s: 12,
+          message_count: 240,
+          preview_count: 0,
+          verified_previews: 0,
+          extraction_errors: 0,
+          incident_count: 1,
+          cases: [],
+          reference_topics: [],
+          coverage: [],
+          topic_health: [],
+          integrity: "local_digest_only",
+          source_sha256: "f".repeat(64),
+          clip_export_available: false,
+        },
+      });
+    }
+
+    return route.fulfill({ status: 404, json: { detail: "Unexpected route" } });
+  });
+
+  await page.goto("/");
+
+  // Header shows Read-only demo badge instead of Offline mode, and hides dead tabs & write controls.
+  await expect(page.locator(".demo-badge")).toHaveText("Read-only demo");
+  await expect(page.locator(".offline-badge")).toHaveCount(0);
+  await expect(
+    page.getByRole("tab", { name: "Recording", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(
+    page.getByRole("tab", { name: "Telemetry", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("tab", { name: "Localization", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: /upload recording/i }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: /rebuild evidence/i }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: /analyze recording/i }),
+  ).toHaveCount(0);
+
+  // About drawer shows provenance while hiding Refresh catalog.
+  await page
+    .getByRole("button", { name: "About this recording", exact: true })
+    .click();
+  await expect(page.locator("#recording-details")).toContainText("CC-BY-4.0");
+  await expect(
+    page.getByRole("button", { name: /refresh.*catalog/i }),
+  ).toHaveCount(0);
+
+  // First incident auto-selects with full triage explanation, Copy time range, and clip unavailability notice.
+  const explanation = page.getByRole("article", {
+    name: "Incident explanation",
+  });
+  await expect(explanation).toBeVisible();
+  await expect(explanation).toContainText(
+    "Three analyzed compressed frames had mean intensity below 20.",
+  );
+  await expect(
+    explanation.getByText("Source bag unavailable for clip export"),
+  ).toBeVisible();
+  await expect(
+    explanation.getByRole("button", { name: "Download clip (.mcap)" }),
+  ).toHaveCount(0);
+
+  const copyButton = explanation.getByRole("button", {
+    name: "Copy time range",
+    exact: true,
+  });
+  await expect(copyButton).toBeVisible();
+  await copyButton.click();
+  await expect(explanation.getByText("Copied time range")).toBeVisible();
+  const copied = await page.evaluate(() => window.__copiedTimeRange);
+  expect(copied).toBe(
+    "1.500s–3.250s (1700000001500000000–1700000003250000000 ns)",
+  );
+
+  // Inspect evidence ref and Reset to full recording remain interactive.
+  await explanation
+    .getByRole("button", {
+      name: /Inspect \/camera\/image_raw\/compressed/,
+    })
+    .click();
+  await expect(
+    page.getByText("Inspecting /camera/image_raw/compressed · mean_intensity"),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Reset to full recording", exact: true })
+    .click();
+  await expect(
+    page.getByRole("slider", { name: "Recorded time cursor" }),
+  ).toHaveAttribute("max", "12");
+
+  // Confirm zero /preparation, /upload, or streaming requests occurred.
+  expect(
+    apiRequests.some((req) => req.pathname.includes("/preparation")),
+  ).toBe(false);
+  expect(apiRequests.some((req) => req.pathname.includes("/upload"))).toBe(
+    false,
+  );
+  expect(
+    apiRequests.some((req) => req.pathname.includes("/api/flink/summary")),
+  ).toBe(false);
+  const eventSourceUrls = await page.evaluate(() => window.__eventSourceUrls);
+  expect(eventSourceUrls).toEqual([]);
+  expect(errors).toEqual([]);
+});

@@ -138,6 +138,19 @@ when streaming is enabled) to `127.0.0.1` only without authentication. See the
 [local demo security boundary](docs/workbench.md#local-demo-security-boundary)
 before changing network access or upload limits.
 
+### Hosted read-only demo
+
+Serve pre-built investigation bundles and the saved localization evaluation in
+read-only mode (uploads and analysis rebuilds disabled):
+
+```bash
+# Local preview of hosted read-only mode
+.venv/bin/ros-telemetry serve --public-demo
+
+# Single non-root container (serves built SPA + API on port 8000)
+docker build -f Dockerfile.hosted -t ros-workbench-demo . && docker run -p 8000:8000 ros-workbench-demo
+```
+
 ## Guides
 
 | Use case                                            | Guide                                                                                           |

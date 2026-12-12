@@ -71,6 +71,8 @@ export const SERVICE_LABELS = {
 
 export const EMPTY_READINESS = {
   status: "starting",
+  read_only: false,
+  public_demo: false,
   services: Object.fromEntries(
     Object.keys(SERVICE_LABELS).map((name) => [name, "unknown"]),
   ),

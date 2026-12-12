@@ -23,8 +23,24 @@ Recordings, uploaded files and downloaded archives are treated as untrusted inpu
   with [`rosbags`](https://gitlab.com/ternaris/rosbags). Deserialization failures
   are counted and reported; timing analysis still completes.
 - **Uploads** to the local API are limited by `DATASET_UPLOAD_MAX_BYTES`
-  (default 4 GiB) and stored in a dedicated Docker volume.
+  (default 256 MiB) and stored in a dedicated Docker volume.
 
 The Docker Compose stack is a local development demo. Its API, web UI and Flink
 dashboard have no authentication and publish ports on the host. Do not expose them
 to an untrusted network.
+
+## Hosted read-only demo mode
+
+For public hosting, enable `WORKBENCH_PUBLIC_DEMO=1` (or `ros-telemetry serve --public-demo`)
+and build the single-container image from `Dockerfile.hosted`:
+
+- **Read-only enforcement**: Forces offline mode, rejects `POST /api/datasets/upload`
+  and `POST /api/investigations/{dataset_id}/preparation` with HTTP `403`, and excludes
+  local filesystem roots and user uploads from the dataset catalog.
+- **Frozen bundle verification**: Pre-built `data/investigations/` bundles load without
+  shipping raw bag files while still enforcing analysis identity, path containment,
+  `recipe_signature`, and SHA-256 verification of every incident artifact.
+- **Container & HTTP hardening**: `Dockerfile.hosted` runs as the non-root `workbench`
+  user (UID `10001`), disables cross-origin CORS by default when `WEB_ORIGIN` is unset,
+  and attaches `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
+  `Permissions-Policy`, and `Content-Security-Policy` headers on every response.

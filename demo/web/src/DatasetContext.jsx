@@ -113,6 +113,7 @@ export default function DatasetContext({
   onRefresh,
   notice,
   action,
+  readOnly = false,
 }) {
   const [aboutOpen, setAboutOpen] = useState(false);
   const coverage = selected?.coverage || [];
@@ -253,13 +254,15 @@ export default function DatasetContext({
         {!!selected?.reference_topics?.length && (
           <p>Reference topics: {selected.reference_topics.join(", ")}</p>
         )}
-        <button
-          className="text-action"
-          onClick={onRefresh}
-          aria-label="Refresh dataset catalog"
-        >
-          Refresh catalog
-        </button>
+        {!readOnly && (
+          <button
+            className="text-action"
+            onClick={onRefresh}
+            aria-label="Refresh dataset catalog"
+          >
+            Refresh catalog
+          </button>
+        )}
       </div>
     </section>
   );

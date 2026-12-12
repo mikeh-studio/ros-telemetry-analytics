@@ -421,6 +421,8 @@ def test_offline_mode_health_lifespan_and_replay_guards(tmp_path, monkeypatch) -
     assert json.loads(response.body) == {
         "status": "ready",
         "mode": "offline",
+        "read_only": False,
+        "public_demo": False,
         "services": {"projection_api": "ready"},
         "source": "offline_recordings",
     }
@@ -1039,3 +1041,235 @@ def test_streaming_datasets_keeps_synthetic_fixture_visible(tmp_path, monkeypatc
     by_id = {row["dataset_id"]: row for row in payload["datasets"]}
     assert by_id["warehouse_run_17"]["catalog_visible"] is not False
     assert payload["default_dataset_id"] == "warehouse_run_17"
+
+
+def test_public_demo_mode_enforces_read_only_catalog_defaults_and_security_headers(
+    tmp_path, monkeypatch
+) -> None:
+    from demo.common.datasets import ReplayDataset
+
+    monkeypatch.setenv("WORKBENCH_MODE", "streaming")
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "1")
+    monkeypatch.delenv("WEB_ORIGIN", raising=False)
+    monkeypatch.delenv("WORKBENCH_DEFAULT_DATASET", raising=False)
+
+    assert api_module.public_demo_mode() is True
+    assert api_module.workbench_mode() == "offline"
+    assert api_module._cors_config() == {"allow_origins": []}
+
+    # /api/health reports offline + read_only + public_demo and attaches security headers.
+    async def get_health() -> tuple[int, dict[str, str], dict]:
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        await app(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/api/health",
+                "raw_path": b"/api/health",
+                "query_string": b"",
+                "headers": [],
+                "client": ("test", 123),
+                "server": ("test", 80),
+                "root_path": "",
+            },
+            receive,
+            send,
+        )
+        headers = {
+            key.decode("latin1").lower(): value.decode("latin1")
+            for key, value in messages[0].get("headers", [])
+        }
+        body = json.loads(b"".join(m.get("body", b"") for m in messages))
+        return messages[0]["status"], headers, body
+
+    status, headers, health_body = asyncio.run(get_health())
+    assert status == 200
+    assert health_body == {
+        "status": "ready",
+        "mode": "offline",
+        "read_only": True,
+        "public_demo": True,
+        "services": {"projection_api": "ready"},
+        "source": "offline_recordings",
+    }
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["x-frame-options"] == "DENY"
+    assert headers["referrer-policy"] == "no-referrer"
+    assert headers["permissions-policy"] == "camera=(), microphone=(), geolocation=()"
+    assert "default-src 'self'" in headers["content-security-policy"]
+    assert "img-src 'self' data:" in headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in headers["content-security-policy"]
+
+    # POST /api/datasets/upload is blocked with 403 before reading body or touching disk.
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    monkeypatch.setattr(api_module, "UPLOAD_DIR", upload_dir)
+
+    class FailStreamRequest:
+        headers: dict[str, str] = {}
+
+        async def stream(self):
+            pytest.fail("Public demo mode must reject uploads before reading body")
+            yield b""
+
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(api_module.upload_dataset(FailStreamRequest(), "mission.mcap"))
+    assert raised.value.status_code == 403
+    assert "public demo mode" in raised.value.detail.lower()
+    assert not list(upload_dir.iterdir())
+
+    # Catalog hides unready/not_analyzed/not_installed/synthetic, excludes uploads/local,
+    # exposes frozen ready/limited bundles, and honors WORKBENCH_DEFAULT_DATASET.
+    monkeypatch.setattr(api_module, "ROOT", tmp_path)
+    monkeypatch.setenv("INVESTIGATIONS_DIR", str(tmp_path / "investigations"))
+    monkeypatch.setenv("LOCAL_BAG_ROOTS", str(tmp_path / "local"))
+
+    catalog_items = [
+        ReplayDataset(
+            "warehouse_run_17",
+            "Warehouse Run 17",
+            "Synthetic",
+            "built_in",
+            "rosbag2_mcap",
+            None,
+            "not_installed",
+            role="controlled_demo",
+        ),
+        ReplayDataset(
+            "upload:secret.mcap",
+            "Secret",
+            "Upload",
+            "user_upload",
+            "rosbag2_mcap",
+            upload_dir / "secret.mcap",
+            "ready",
+            uploaded=True,
+            role="user_upload",
+        ),
+        ReplayDataset(
+            "local:private_run",
+            "Private Run",
+            "Local",
+            "local_filesystem",
+            "rosbag2_mcap",
+            tmp_path / "private.mcap",
+            "ready",
+            role="local_recording",
+        ),
+        ReplayDataset(
+            "frozen_ready_a",
+            "Frozen Ready A",
+            "Prepared frozen bundle",
+            "public_dataset",
+            "rosbag1",
+            None,
+            "not_installed",
+            role="real_recording",
+            catalog_visible=False,
+        ),
+        ReplayDataset(
+            "frozen_ready_b",
+            "Frozen Ready B",
+            "Preferred frozen bundle",
+            "public_dataset",
+            "rosbag1",
+            None,
+            "not_installed",
+            role="real_recording",
+            catalog_visible=False,
+        ),
+        ReplayDataset(
+            "not_analyzed_rec",
+            "Not Analyzed",
+            "Unprepared",
+            "public_dataset",
+            "rosbag1",
+            tmp_path / "unprepared.bag",
+            "ready",
+            role="real_recording",
+            catalog_visible=True,
+        ),
+        ReplayDataset(
+            "not_installed_rec",
+            "Not Installed",
+            "Missing",
+            "public_dataset",
+            "rosbag1",
+            None,
+            "not_installed",
+            role="real_recording",
+            catalog_visible=False,
+        ),
+    ]
+    prepared_calls: list[dict] = []
+
+    def fake_prepared(
+        _root, _output, *, upload_dir=None, local_roots=(), allow_frozen_bundle=False
+    ):
+        prepared_calls.append(
+            {
+                "upload_dir": upload_dir,
+                "local_roots": tuple(local_roots),
+                "allow_frozen_bundle": allow_frozen_bundle,
+            }
+        )
+        return (
+            [
+                {"dataset_id": "frozen_ready_a", "status": "ready", "_bundle_loaded": True},
+                {"dataset_id": "frozen_ready_b", "status": "limited", "_bundle_loaded": True},
+                {
+                    "dataset_id": "not_analyzed_rec",
+                    "status": "not_analyzed",
+                    "_bundle_loaded": True,
+                },
+                {
+                    "dataset_id": "not_installed_rec",
+                    "status": "not_installed",
+                    "_bundle_loaded": True,
+                },
+            ],
+            {},
+        )
+
+    monkeypatch.setattr(api_module, "dataset_catalog", lambda **_kwargs: catalog_items)
+    monkeypatch.setattr(api_module, "_prepared_catalog", fake_prepared)
+    monkeypatch.setattr(
+        api_module.localization_investigation,
+        "metadata",
+        lambda _: {
+            "status": "available",
+            "evaluation_id": "eval_demo",
+            "dataset": "tuhh_robot_localization_failure_prediction_v1",
+            "runs": [{"run_id": "r1"}],
+            "recordings": ["r1.parquet"],
+            "duration_ms": 500,
+        },
+    )
+
+    monkeypatch.setenv("WORKBENCH_DEFAULT_DATASET", "frozen_ready_b")
+    payload = asyncio.run(api_module.datasets())
+    assert prepared_calls == [{"upload_dir": None, "local_roots": (), "allow_frozen_bundle": True}]
+    by_id = {row["dataset_id"]: row for row in payload["datasets"]}
+    assert "upload:secret.mcap" not in by_id
+    assert "local:private_run" not in by_id
+    assert by_id["warehouse_run_17"]["catalog_visible"] is False
+    assert by_id["not_analyzed_rec"]["catalog_visible"] is False
+    assert by_id["not_installed_rec"]["catalog_visible"] is False
+    assert by_id["frozen_ready_a"]["catalog_visible"] is True
+    assert by_id["frozen_ready_b"]["catalog_visible"] is True
+    assert by_id["localization:eval_demo"]["catalog_visible"] is True
+    assert payload["default_dataset_id"] == "frozen_ready_b"
+
+    # Unready WORKBENCH_DEFAULT_DATASET falls back to existing priority order.
+    monkeypatch.setenv("WORKBENCH_DEFAULT_DATASET", "not_analyzed_rec")
+    fallback_payload = asyncio.run(api_module.datasets())
+    assert fallback_payload["default_dataset_id"] == "frozen_ready_a"

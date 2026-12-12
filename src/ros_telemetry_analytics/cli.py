@@ -138,6 +138,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Built frontend directory containing index.html (auto-detects demo/web/dist).",
     )
+    serve.add_argument(
+        "--public-demo",
+        action="store_true",
+        help=(
+            "Run in read-only public demo mode "
+            "(disables uploads and analysis rebuilds; serves pre-built bundles)."
+        ),
+    )
 
     diff_parser = subparsers.add_parser(
         "diff",
@@ -181,6 +189,8 @@ def _serve(args: argparse.Namespace) -> int:
         return 2
 
     os.environ["WORKBENCH_MODE"] = "offline"
+    if args.public_demo:
+        os.environ["WORKBENCH_PUBLIC_DEMO"] = "1"
     os.environ["INVESTIGATIONS_DIR"] = str(args.output.resolve())
     os.environ["DATASET_UPLOAD_DIR"] = str(args.upload_dir.resolve())
     raw_inputs = [*(args.paths or ()), *(args.inputs or ())]

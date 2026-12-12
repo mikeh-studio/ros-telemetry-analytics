@@ -21,8 +21,9 @@ export default function App() {
   const state = useWorkbenchState({
     onUploaded: () => onUploadedRef.current?.(),
   });
+  const offlineLike = state.isOffline || state.isPublicDemo;
   const [activeView, setActiveView] = useWorkspaceView(
-    state.isOffline,
+    offlineLike,
     state.readinessLoaded,
   );
   const handleTabSelect = useCallback(
@@ -33,7 +34,7 @@ export default function App() {
     [setActiveView],
   );
   onUploadedRef.current = () => {
-    if (state.isOffline) handleTabSelect("recordings");
+    if (offlineLike) handleTabSelect("recordings");
   };
   const {
     tabAvailability,
@@ -50,14 +51,19 @@ export default function App() {
     selectedDatasetId,
     localization,
     refreshEvidenceCatalog,
+    readinessLoaded,
     isOffline,
+    isPublicDemo,
   } = state;
   const recordingCapability = capability(selectedDataset, "recordings");
   const localizationCapability = capability(selectedDataset, "localization");
+  const hasLocalization = availableDatasets.some(
+    (d) => capability(d, "localization") === "ready",
+  );
 
   // On initial catalog resolution in offline mode, land on a supported view for the selected dataset.
   useEffect(() => {
-    if (!isOffline || initialOfflineHandoffDone.current) return;
+    if (!offlineLike || initialOfflineHandoffDone.current) return;
     if (
       recordingCapability === "loading" ||
       localizationCapability === "loading"
@@ -70,13 +76,24 @@ export default function App() {
       if (nextView) setActiveView(nextView);
     }
   }, [
-    isOffline,
+    offlineLike,
     selectedDataset,
     recordingCapability,
     localizationCapability,
     activeView,
     setActiveView,
   ]);
+
+  useEffect(() => {
+    if (
+      isPublicDemo &&
+      !hasLocalization &&
+      activeView === "localization" &&
+      datasetSupportsView(selectedDataset, "recordings", true)
+    ) {
+      setActiveView("recordings");
+    }
+  }, [isPublicDemo, hasLocalization, activeView, selectedDataset, setActiveView]);
 
   const handleSelectDataset = useCallback(
     (id) => {
@@ -85,13 +102,13 @@ export default function App() {
       const nextDataset = availableDatasets.find((d) => d.dataset_id === id);
       if (
         nextDataset &&
-        !datasetSupportsView(nextDataset, activeView, isOffline)
+        !datasetSupportsView(nextDataset, activeView, offlineLike)
       ) {
-        const nextView = bestSupportedView(nextDataset, isOffline);
+        const nextView = bestSupportedView(nextDataset, offlineLike);
         if (nextView) setActiveView(nextView);
       }
     },
-    [availableDatasets, activeView, isOffline, chooseDataset, setActiveView],
+    [availableDatasets, activeView, offlineLike, chooseDataset, setActiveView],
   );
 
   return (
@@ -100,14 +117,18 @@ export default function App() {
       setActiveView={handleTabSelect}
       tabAvailability={tabAvailability}
       offlineMode={isOffline}
+      publicDemo={isPublicDemo}
+      hasLocalization={hasLocalization}
       dialog={
-        <UploadRecordingDialog
-          dialogRef={uploadDialog}
-          uploading={uploading}
-          error={state.uploadError}
-          onUpload={state.uploadDataset}
-          offlineMode={isOffline}
-        />
+        isPublicDemo ? null : (
+          <UploadRecordingDialog
+            dialogRef={uploadDialog}
+            uploading={uploading}
+            error={state.uploadError}
+            onUpload={state.uploadDataset}
+            offlineMode={isOffline}
+          />
+        )
       }
     >
       <DatasetContext
@@ -115,18 +136,21 @@ export default function App() {
         selected={selectedDataset}
         onSelect={handleSelectDataset}
         notice={catalogNotice}
+        readOnly={isPublicDemo}
         action={
-          <button
-            className="header-upload"
-            disabled={uploading}
-            onClick={() => {
-              setUploadError("");
-              if (uploadDialog.current && !uploadDialog.current.open)
-                uploadDialog.current.showModal();
-            }}
-          >
-            {uploading ? "Uploading…" : "Upload recording"}
-          </button>
+          isPublicDemo ? null : (
+            <button
+              className="header-upload"
+              disabled={uploading}
+              onClick={() => {
+                setUploadError("");
+                if (uploadDialog.current && !uploadDialog.current.open)
+                  uploadDialog.current.showModal();
+              }}
+            >
+              {uploading ? "Uploading…" : "Upload recording"}
+            </button>
+          )
         }
         onRefresh={() => refreshEvidenceCatalog()}
       />
@@ -151,53 +175,55 @@ export default function App() {
         </aside>
       )}
 
-      {!isOffline && (
+      {!offlineLike && (
         <TelemetryView
           state={state}
           activeView={activeView}
           setActiveView={handleTabSelect}
         />
       )}
-      <section
-        id="panel-localization"
-        role="tabpanel"
-        aria-labelledby="view-localization"
-        hidden={activeView !== "localization"}
-      >
-        {localizationCapability !== "ready" ? (
-          <AnalysisUnavailable
-            dataset={selectedDataset}
-            view="localization"
-            onSwitchView={handleTabSelect}
-            offlineMode={isOffline}
-          />
-        ) : (
-          <LocalizationInvestigation
-            key={selectedDatasetId}
-            standalone
-            active={activeView === "localization"}
-            evaluation={
-              localization.dataset_id === selectedDatasetId
-                ? localization
-                : {
-                    ...EMPTY_LOCALIZATION,
-                    detail:
-                      localization.detail || "Loading selected evaluation…",
+      {(!isPublicDemo || hasLocalization) && (
+        <section
+          id="panel-localization"
+          role="tabpanel"
+          aria-labelledby="view-localization"
+          hidden={activeView !== "localization"}
+        >
+          {localizationCapability !== "ready" ? (
+            <AnalysisUnavailable
+              dataset={selectedDataset}
+              view="localization"
+              onSwitchView={handleTabSelect}
+              offlineMode={offlineLike}
+            />
+          ) : (
+            <LocalizationInvestigation
+              key={selectedDatasetId}
+              standalone
+              active={activeView === "localization"}
+              evaluation={
+                localization.dataset_id === selectedDatasetId
+                  ? localization
+                  : {
+                      ...EMPTY_LOCALIZATION,
+                      detail:
+                        localization.detail || "Loading selected evaluation…",
+                    }
+              }
+              apiUrl={API_URL}
+              overview={
+                <LocalizationOverview
+                  points={
+                    localization.dataset_id === selectedDatasetId
+                      ? localization.trajectory || []
+                      : []
                   }
-            }
-            apiUrl={API_URL}
-            overview={
-              <LocalizationOverview
-                points={
-                  localization.dataset_id === selectedDatasetId
-                    ? localization.trajectory || []
-                    : []
-                }
-              />
-            }
-          />
-        )}
-      </section>
+                />
+              }
+            />
+          )}
+        </section>
+      )}
       <section
         id="panel-recordings"
         role="tabpanel"
@@ -214,13 +240,14 @@ export default function App() {
             active={activeView === "recordings"}
             recordingStatus={recordingCapability}
             onEvidenceRebuilt={refreshEvidenceCatalog}
+            readOnly={!readinessLoaded || isPublicDemo}
           />
         ) : (
           <AnalysisUnavailable
             dataset={selectedDataset}
             view="recordings"
             onSwitchView={handleTabSelect}
-            offlineMode={isOffline}
+            offlineMode={offlineLike}
           />
         )}
       </section>

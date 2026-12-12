@@ -19,6 +19,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.datastructures import MutableHeaders
 
 from demo.api import localization_investigation, recording_investigation
 from demo.api.consumer import ProjectionConsumer
@@ -46,9 +47,28 @@ MAX_UPLOAD_BYTES = int(os.environ.get("DATASET_UPLOAD_MAX_BYTES", 256 * 1024**2)
 if MAX_UPLOAD_BYTES <= 0:
     raise ValueError("DATASET_UPLOAD_MAX_BYTES must be a positive integer")
 VALID_WORKBENCH_MODES = frozenset({"offline", "streaming"})
+TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    (
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; connect-src 'self'; font-src 'self' data:; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    ),
+)
+
+
+def public_demo_mode() -> bool:
+    return os.environ.get("WORKBENCH_PUBLIC_DEMO", "").strip().lower() in TRUTHY_ENV_VALUES
 
 
 def workbench_mode() -> str:
+    if public_demo_mode():
+        return "offline"
     mode = os.environ.get("WORKBENCH_MODE", "streaming").strip().lower() or "streaming"
     if mode not in VALID_WORKBENCH_MODES:
         raise ValueError(
@@ -231,7 +251,8 @@ CONSUMER = ProjectionConsumer(
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    if not public_demo_mode():
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     if workbench_mode() == "offline":
         yield
         return
@@ -245,6 +266,8 @@ def _cors_config() -> dict[str, Any]:
     explicit = os.environ.get("WEB_ORIGIN")
     if explicit:
         return {"allow_origins": [explicit]}
+    if public_demo_mode():
+        return {"allow_origins": []}
     if workbench_mode() == "offline":
         return {
             "allow_origins": ["http://localhost:3000", "http://127.0.0.1:3000"],
@@ -253,7 +276,27 @@ def _cors_config() -> dict[str, Any]:
     return {"allow_origins": ["http://localhost:3000", "http://127.0.0.1:3000"]}
 
 
+class SecurityHeadersMiddleware:
+    def __init__(self, asgi_app: Any) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in SECURITY_HEADERS:
+                    headers.setdefault(name, value)
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 app = FastAPI(title="ROS Workbench API", lifespan=lifespan)
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
     **_cors_config(),
@@ -266,8 +309,10 @@ app.include_router(
     recording_investigation.router(
         ROOT,
         _investigations_dir(),
-        upload_dir=lambda: UPLOAD_DIR,
-        local_roots=local_bag_roots,
+        upload_dir=lambda: None if public_demo_mode() else UPLOAD_DIR,
+        local_roots=lambda: () if public_demo_mode() else local_bag_roots(),
+        read_only=public_demo_mode,
+        allow_frozen_bundle=public_demo_mode,
     )
 )
 
@@ -306,12 +351,15 @@ async def _replayer_post(path: str, query: dict[str, str | int] | None = None) -
 @app.get("/api/health")
 async def health() -> JSONResponse:
     mode = workbench_mode()
+    public_demo = public_demo_mode()
     if mode == "offline":
         return JSONResponse(
             status_code=200,
             content={
                 "status": "ready",
                 "mode": "offline",
+                "read_only": public_demo,
+                "public_demo": public_demo,
                 "services": {"projection_api": "ready"},
                 "source": "offline_recordings",
             },
@@ -350,6 +398,8 @@ async def health() -> JSONResponse:
         content={
             "status": "ready" if ready else "starting",
             "mode": "streaming",
+            "read_only": public_demo,
+            "public_demo": public_demo,
             "services": services,
             "source": "recorded_replay",
         },
@@ -392,6 +442,7 @@ def _prepared_catalog(
     *,
     upload_dir: Path | None = None,
     local_roots: Sequence[Path] = (),
+    allow_frozen_bundle: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     specs = _resolve_investigation_specs(root, upload_dir=upload_dir, local_roots=local_roots)
     records: list[dict[str, Any]] = []
@@ -407,12 +458,17 @@ def _prepared_catalog(
             "_bundle_loaded": True,
         }
         try:
+            load_kwargs: dict[str, Any] = {
+                "upload_dir": upload_dir,
+                "local_roots": tuple(local_roots),
+            }
+            if allow_frozen_bundle:
+                load_kwargs["allow_frozen_bundle"] = True
             _, metadata = recording_investigation.evidence.load_bundle(
                 root,
                 output,
                 dataset_id,
-                upload_dir=upload_dir,
-                local_roots=tuple(local_roots),
+                **load_kwargs,
             )
             for key in (
                 "status",
@@ -470,6 +526,23 @@ def _recordings_capability(dataset: Any, item: dict[str, Any]) -> str:
 
 
 def _select_default_dataset_id(rows: Sequence[dict[str, Any]], *, mode: str) -> str:
+    preferred = os.environ.get("WORKBENCH_DEFAULT_DATASET", "").strip()
+    if preferred:
+        preferred_match = next(
+            (
+                row["dataset_id"]
+                for row in rows
+                if row.get("dataset_id") == preferred
+                and row.get("catalog_visible") is not False
+                and (
+                    (row.get("capabilities") or {}).get("recordings") in {"ready", "limited"}
+                    or (row.get("capabilities") or {}).get("localization") == "ready"
+                )
+            ),
+            None,
+        )
+        if preferred_match is not None:
+            return str(preferred_match)
     if mode == "offline":
         visible = [row for row in rows if row.get("catalog_visible") is not False]
         for capability_status in ("ready", "limited", "not_analyzed", "stale"):
@@ -511,29 +584,41 @@ def _select_default_dataset_id(rows: Sequence[dict[str, Any]], *, mode: str) -> 
 @app.get("/api/datasets")
 async def datasets() -> dict[str, Any]:
     mode = workbench_mode()
-    roots = local_bag_roots()
+    public_demo = public_demo_mode()
+    roots = () if public_demo else local_bag_roots()
+    effective_upload_dir = None if public_demo else UPLOAD_DIR
     catalog = await asyncio.to_thread(
         dataset_catalog,
         root=ROOT,
         fixture_path=FIXTURE,
-        upload_dir=UPLOAD_DIR,
+        upload_dir=(
+            effective_upload_dir
+            if effective_upload_dir is not None
+            else ROOT / ".public-demo-uploads-disabled"
+        ),
         local_roots=roots,
     )
+    if public_demo:
+        catalog = [
+            item for item in catalog if item.source not in {"user_upload", "local_filesystem"}
+        ]
     output = _investigations_dir()
     prepared, specs = await asyncio.to_thread(
         _prepared_catalog,
         ROOT,
         output,
-        upload_dir=UPLOAD_DIR,
+        upload_dir=effective_upload_dir,
         local_roots=roots,
+        allow_frozen_bundle=public_demo,
     )
     rows = await asyncio.to_thread(
         workbench_catalog,
         catalog,
         prepared,
         specs=specs,
-        upload_dir=UPLOAD_DIR,
+        upload_dir=effective_upload_dir,
         local_roots=roots,
+        allow_frozen_bundle=public_demo,
     )
     return {
         "default_dataset_id": _select_default_dataset_id(rows, mode=mode),
@@ -548,6 +633,7 @@ def workbench_catalog(
     specs: dict[str, dict[str, Any]] | None = None,
     upload_dir: Path | None = None,
     local_roots: Sequence[Path] = (),
+    allow_frozen_bundle: bool | None = None,
 ):
     """Join inspectable sources without conflating replay admission with evidence readiness."""
     evidence = {row["dataset_id"]: row for row in prepared}
@@ -557,9 +643,13 @@ def workbench_catalog(
         else _resolve_investigation_specs(ROOT, upload_dir=upload_dir, local_roots=local_roots)
     )
     output = _investigations_dir()
+    public_demo = public_demo_mode()
+    frozen_allowed = public_demo if allow_frozen_bundle is None else allow_frozen_bundle
     offline = workbench_mode() == "offline"
     result = []
     for dataset in catalog:
+        if public_demo and dataset.source in {"user_upload", "local_filesystem"}:
+            continue
         row = dataset.public_dict()
         if offline and _is_synthetic_streaming_fixture(dataset):
             row["catalog_visible"] = False
@@ -580,6 +670,8 @@ def workbench_catalog(
                     load_kwargs["upload_dir"] = upload_dir
                 if local_roots:
                     load_kwargs["local_roots"] = tuple(local_roots)
+                if frozen_allowed:
+                    load_kwargs["allow_frozen_bundle"] = True
                 _, metadata = recording_investigation.evidence.load_bundle(
                     ROOT, output, dataset.dataset_id, **load_kwargs
                 )
@@ -611,6 +703,16 @@ def workbench_catalog(
             "recordings": _recordings_capability(dataset, item),
             "localization": "unsupported",
         }
+        if public_demo:
+            if _is_synthetic_streaming_fixture(dataset):
+                row["catalog_visible"] = False
+            elif (
+                row["capabilities"]["recordings"] in {"ready", "limited"}
+                or row["capabilities"]["localization"] == "ready"
+            ):
+                row["catalog_visible"] = True
+            else:
+                row["catalog_visible"] = False
         result.append(row)
     meta = localization_investigation.metadata(LOCALIZATION_EVAL_DIR)
     if meta.get("status") == "available":
@@ -670,6 +772,11 @@ async def upload_dataset(
     request: Request,
     filename: str = Query(min_length=1, max_length=255),
 ) -> dict[str, Any]:
+    if public_demo_mode():
+        raise HTTPException(
+            status_code=403,
+            detail="Uploads are disabled in public demo mode.",
+        )
     try:
         safe_name = safe_upload_name(filename)
     except ValueError as exc:

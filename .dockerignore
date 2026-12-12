@@ -19,7 +19,10 @@ demo/web/test-results
 streaming/flink-job/target
 data/raw
 data/bronze
-data/evaluations
+data/evaluations/*
+!data/evaluations/latest
+data/uploads
+data/investigations/.preparation*
 data/demo/*.mcap
 data/demo-output/*
 demo-state
