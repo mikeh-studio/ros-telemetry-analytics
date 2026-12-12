@@ -360,20 +360,115 @@
   max-width: 100%;
   min-width: 0;
 }
+.evidence-preparation-inline {
+  width: auto;
+  flex-shrink: 0;
+}
 .evidence-preparation p {
   font-size: 0.85rem;
   overflow-wrap: anywhere;
 }
-.recording-empty {
-  margin: 1.5rem 0;
+.recording-empty,
+.recording-stale {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+  margin: 1.25rem 0;
   padding: 20px 24px;
   border: 1px solid #3b4b50;
   border-left: 3px solid #63c4bd;
   border-radius: 6px;
   background: var(--surface, #101519);
 }
-.recording-empty h3 {
-  margin: 0 0 8px;
+.recording-stale {
+  border-color: #6b5332;
+  border-left-color: #d59644;
+  background: #1c1710;
+}
+.recording-callout-copy {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.recording-empty h3,
+.recording-stale h3 {
+  margin: 0 0 6px;
+}
+.recording-stale p,
+.recording-empty p {
+  color: #c8d3d7;
+}
+.recording-triage-split {
+  display: grid;
+  grid-template-columns: minmax(290px, 340px) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+  margin: 1.5rem 0;
+}
+.recording-triage-split--empty {
+  grid-template-columns: 1fr;
+}
+.recording-triage-split .recording-incident-list,
+.recording-triage-split .recording-incident-explanation {
+  margin: 0;
+}
+.recording-triage-split .recording-incident-list {
+  position: sticky;
+  top: 16px;
+  padding: 18px;
+}
+.recording-triage-split .recording-incident-options {
+  grid-template-columns: 1fr;
+  max-height: 540px;
+  gap: 10px;
+}
+.recording-triage-split .recording-incident-options button {
+  padding: 14px 16px;
+  gap: 8px;
+}
+.recording-triage-split .recording-incident-list > p {
+  margin: 10px 0 14px;
+  font-size: 13px;
+  color: #a3b6bc;
+}
+.recording-incident-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  font-size: 12px;
+  color: #c4d3d8;
+}
+.recording-incident-warnings {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid #495d64;
+  background: #172329;
+  font-size: 11px;
+  font-family: "IBM Plex Mono", monospace;
+  white-space: nowrap;
+}
+.recording-incident-topics {
+  font-size: 12px;
+  color: #a3b6bc;
+  font-family: "IBM Plex Mono", monospace;
+}
+.recording-triage-detail {
+  min-width: 0;
+  display: grid;
+  gap: 14px;
+}
+.recording-triage-placeholder {
+  margin: 0;
+  padding: 24px;
+  border: 1px dashed #3b4b50;
+  border-radius: 6px;
+  color: #a3b6bc;
+  background: #0d1317;
 }
 .recording-incident-actions {
   display: flex;
@@ -382,10 +477,194 @@
   gap: 16px;
   margin-top: 12px;
 }
-.recording-incident-actions a.text-action {
+.recording-incident-actions a.text-action,
+.recording-incident-actions button.text-action {
   display: inline-flex;
   align-items: center;
   font-size: 13px;
-  text-decoration: underline;
-  text-underline-offset: 5px;
+  padding: 6px 12px;
+}
+.recording-clip-error {
+  margin: 10px 0 0;
+  padding: 10px 14px;
+  border-left: 3px solid #d59644;
+  background: #2b1d15;
+  color: #f3c4a4;
+  font-size: 13px;
+  border-radius: 4px;
+}
+.recording-signals-section {
+  margin-top: 2rem;
+  scroll-margin-top: 16px;
+}
+.recording-signals-header {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+.recording-signals-header .recording-select {
+  margin: 0;
+  min-width: min(100%, 320px);
+}
+.recording-reset-zoom {
+  border-color: #63c4bd;
+  color: #77d6d0;
+}
+.recording-scrubber-bar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  padding: 10px 14px 12px;
+  margin: 12px 0 16px;
+  border: 1px solid #31454a;
+  border-radius: 6px;
+  background: rgba(11, 16, 20, 0.96);
+  backdrop-filter: blur(8px);
+}
+.recording-scrubber-bar .recording-cursor {
+  padding: 0;
+  gap: 8px;
+}
+.recording-cursor-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.recording-plot-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: #a3b6bc;
+}
+.recording-plot-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+}
+.legend-signal {
+  background: #63c4bd;
+}
+.legend-event {
+  height: 10px;
+  background: #d5964445;
+  border: 1px solid #d5964490;
+}
+.legend-threshold {
+  border-top: 2px dashed #d3a94c;
+  height: 0;
+}
+.legend-cursor {
+  background: #ff8c93;
+}
+.recording-plot-hover-label {
+  fill: #e8f1f5 !important;
+  font-family: "IBM Plex Mono", monospace;
+}
+.recording-signals-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+  gap: 20px;
+  align-items: start;
+  margin: 16px 0 20px;
+}
+.recording-previews-rail {
+  position: sticky;
+  top: 98px;
+  align-self: start;
+  max-height: calc(100vh - 118px);
+  overflow-y: auto;
+  padding: 16px;
+  border: 1px solid #31454a;
+  border-radius: 6px;
+  background: #0d1317;
+}
+.recording-previews-rail > h3 {
+  margin-top: 0;
+}
+.recording-previews-rail > p {
+  margin: 0 0 12px;
+}
+.recording-previews-rail .recording-previews {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.recording-preview {
+  cursor: pointer;
+  margin: 0;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.recording-preview:hover,
+.recording-preview:focus-visible {
+  border-color: #63c4bd;
+  background: #142025;
+}
+.recording-preview.is-closest {
+  border-color: #63c4bd;
+  box-shadow: 0 0 0 1px #63c4bd55;
+}
+.recording-previews-rail .recording-preview img,
+.recording-previews-rail .recording-preview svg {
+  height: 132px;
+  margin-bottom: 10px;
+}
+.recording-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.recording-preview-closest {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #1a3536;
+  color: #77d6d0;
+  font-size: 11px;
+  font-family: "IBM Plex Mono", monospace;
+}
+.recording-preview-context {
+  font-size: 12px;
+  color: #d59644;
+}
+@media (max-width: 1100px) {
+  .recording-signals-grid {
+    grid-template-columns: 1fr;
+  }
+  .recording-previews-rail {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+  .recording-previews-rail .recording-previews {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 1024px) {
+  .recording-triage-split {
+    grid-template-columns: 1fr;
+  }
+  .recording-triage-split .recording-incident-list {
+    position: static;
+  }
+  .recording-triage-split .recording-incident-options {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+    max-height: 360px;
+  }
+}
+@media (max-width: 700px) {
+  .recording-previews-rail .recording-previews {
+    grid-template-columns: 1fr;
+  }
 }

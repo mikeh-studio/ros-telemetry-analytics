@@ -79,6 +79,7 @@ test("offline triage mode opens on Recording, analyzes an unanalyzed upload, and
   const errors = [];
   const apiRequests = [];
   const preparationPosts = [];
+  const clipRequests = [];
   let analyzed = false;
   let prepPollsAfterStart = 0;
 
@@ -165,8 +166,52 @@ test("offline triage mode opens on Recording, analyzes an unanalyzed upload, and
                 localization: "not_prepared",
               },
             },
+            {
+              dataset_id: "localization:eval_1",
+              name: "TUHH · Saved localization evaluation",
+              source: "evaluation",
+              selectable: false,
+              capabilities: {
+                recordings: "unsupported",
+                health: "unsupported",
+                localization: "ready",
+              },
+            },
           ],
         },
+      });
+    }
+
+    if (url.pathname.endsWith("/localization/evaluation")) {
+      return route.fulfill({
+        status: 200,
+        json: {
+          dataset_id: "localization:eval_1",
+          status: "available",
+          evaluation_id: "eval_1",
+          trajectory: [],
+          metrics: {},
+          events: [],
+        },
+      });
+    }
+
+    if (
+      decodedPath.endsWith(
+        `/investigations/${uploadDatasetId}/incidents/${incidentId}/clip`,
+      )
+    ) {
+      clipRequests.push({
+        pathname: url.pathname,
+        search: url.search,
+      });
+      return route.fulfill({
+        status: 200,
+        contentType: "application/octet-stream",
+        headers: {
+          "content-disposition": 'attachment; filename="field_run_incident.mcap"',
+        },
+        body: Buffer.from("MCAP0"),
       });
     }
 
@@ -286,6 +331,7 @@ test("offline triage mode opens on Recording, analyzes an unanalyzed upload, and
           topic_health: [],
           integrity: "local_digest_only",
           source_sha256: "f".repeat(64),
+          clip_export_available: true,
         },
       });
     }
@@ -293,7 +339,7 @@ test("offline triage mode opens on Recording, analyzes an unanalyzed upload, and
     return route.fulfill({ status: 200, json: {} });
   });
 
-  // 1 & 2. Offline health -> opens directly on Recording, shows Offline mode badge, no SSE/Flink traffic.
+  // 1 & 2. Offline health -> opens directly on Recording, hides Telemetry, survives hard reload.
   await page.goto("/");
 
   await expect(page.locator(".offline-badge")).toHaveText("Offline mode");
@@ -302,11 +348,36 @@ test("offline triage mode opens on Recording, analyzes an unanalyzed upload, and
   ).toHaveAttribute("aria-selected", "true");
   await expect(
     page.getByRole("tab", { name: "Telemetry", exact: true }),
-  ).toHaveAttribute("aria-selected", "false");
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("tab", { name: "Localization", exact: true }),
+  ).toBeVisible();
 
-  // 3. Select the unanalyzed uploaded recording -> neutral CTA, no error alert, POST preparation, poll to completion.
+  await page.reload();
+  await expect(
+    page.getByRole("tab", { name: "Recording", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+
+  // 3. Picker shows capability badges and auto-switches to Localization when picking localization eval.
+  await page.getByRole("combobox", { name: "Dataset", exact: true }).click();
+  await expect(
+    page.getByRole("option").filter({ hasText: "field_run" }),
+  ).toContainText("Not analyzed");
+  const locOption = page
+    .getByRole("option")
+    .filter({ hasText: "TUHH · Saved localization evaluation" });
+  await expect(locOption).toContainText("Localization");
+  await locOption.click();
+  await expect(
+    page.getByRole("tab", { name: "Localization", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+
+  // 4. Select the unanalyzed uploaded recording -> auto-switches back to Recording, inline CTA, POST prep.
   await page.getByRole("combobox", { name: "Dataset", exact: true }).click();
   await page.getByRole("option").filter({ hasText: "field_run" }).click();
+  await expect(
+    page.getByRole("tab", { name: "Recording", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
 
   await expect(
     page.getByRole("heading", { name: "Recording not analyzed yet" }),
@@ -321,7 +392,7 @@ test("offline triage mode opens on Recording, analyzes an unanalyzed upload, and
   await expect(analyzeButton).toBeEnabled();
   await analyzeButton.click();
 
-  // Wait for preparation POST, polling, and prepared incident list to appear.
+  // Wait for preparation POST, polling, and auto-selected incident explanation to appear.
   const incidentButton = page.getByRole("button", {
     name: /Image content warning/,
   });
@@ -330,9 +401,7 @@ test("offline triage mode opens on Recording, analyzes an unanalyzed upload, and
   expect(preparationPosts[0].header).toBe("ROS-Workbench");
   expect(prepPollsAfterStart).toBeGreaterThanOrEqual(2);
 
-  // 4. Select incident -> verify exact Download clip (.mcap) link href and Copy time range button.
-  await incidentButton.click();
-
+  // 5. First incident auto-selects -> verify fail-safe Download clip (.mcap) button and Copy time range.
   const explanation = page.getByRole("article", {
     name: "Incident explanation",
   });
@@ -341,20 +410,17 @@ test("offline triage mode opens on Recording, analyzes an unanalyzed upload, and
     "Camera hardware failure is not established.",
   );
 
-  const clipLink = explanation.getByRole("link", {
+  const clipButton = explanation.getByRole("button", {
     name: "Download clip (.mcap)",
     exact: true,
   });
-  await expect(clipLink).toBeVisible();
-  await expect(clipLink).toHaveAttribute("download", "");
-
-  const clipHref = await clipLink.getAttribute("href");
-  expect(clipHref).toBeTruthy();
-  const parsedClipUrl = new URL(clipHref, page.url());
-  expect(parsedClipUrl.pathname).toBe(
+  await expect(clipButton).toBeVisible();
+  await clipButton.click();
+  await expect.poll(() => clipRequests.length).toBe(1);
+  expect(clipRequests[0].pathname).toBe(
     `/api/investigations/${encodeURIComponent(uploadDatasetId)}/incidents/${incidentId}/clip`,
   );
-  expect(parsedClipUrl.search).toBe(`?analysis_id=${analysisId}&pad_s=2`);
+  expect(clipRequests[0].search).toBe(`?analysis_id=${analysisId}&pad_s=2`);
 
   const copyButton = explanation.getByRole("button", {
     name: "Copy time range",

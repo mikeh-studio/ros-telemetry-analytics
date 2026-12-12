@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { explanationStatusLabel } from "./recordingCopy";
 
 function formatTimeRange(incident, originNs) {
@@ -14,26 +14,97 @@ function formatTimeRange(incident, originNs) {
   }
 }
 
+function extractFilename(contentDisposition, fallback) {
+  if (!contentDisposition) return fallback;
+  const quoted = contentDisposition.match(/filename="([^"]+)"/i);
+  if (quoted?.[1]) return quoted[1];
+  const plain = contentDisposition.match(/filename=([^;\s]+)/i);
+  if (plain?.[1]) return plain[1].replace(/^["']|["']$/g, "");
+  return fallback;
+}
+
 export default function RecordingIncidentExplanation({
   incident,
   apiUrl = "",
   datasetId,
   analysisId,
   originNs,
+  clipExportAvailable = true,
   onInspect,
   onMembers,
 }) {
   const [copied, setCopied] = useState(false);
+  const [downloadingClip, setDownloadingClip] = useState(false);
+  const [clipError, setClipError] = useState("");
+  const activeIncidentIdRef = useRef(incident?.incident_id);
+  activeIncidentIdRef.current = incident?.incident_id;
 
   useEffect(() => {
     setCopied(false);
   }, [incident?.incident_id, incident?.start_s, incident?.end_s]);
+
+  useEffect(() => {
+    setClipError("");
+    setDownloadingClip(false);
+  }, [incident?.incident_id]);
 
   if (!incident) return null;
   const clipUrl =
     datasetId && analysisId && incident.incident_id
       ? `${apiUrl}/api/investigations/${encodeURIComponent(datasetId)}/incidents/${encodeURIComponent(incident.incident_id)}/clip?analysis_id=${encodeURIComponent(analysisId)}&pad_s=2`
       : null;
+
+  async function downloadClip() {
+    if (!clipUrl) return;
+    const targetIncidentId = incident.incident_id;
+    setClipError("");
+    setDownloadingClip(true);
+    try {
+      const response = await fetch(clipUrl);
+      if (activeIncidentIdRef.current !== targetIncidentId) return;
+      if (!response.ok) {
+        let detail = "";
+        try {
+          const body = await response.json();
+          detail = body?.detail || "";
+        } catch {
+          detail = "";
+        }
+        if (activeIncidentIdRef.current === targetIncidentId) {
+          setClipError(
+            detail || `Clip download failed (HTTP ${response.status})`,
+          );
+        }
+        return;
+      }
+      const blob = await response.blob();
+      if (activeIncidentIdRef.current !== targetIncidentId) return;
+      const filename = extractFilename(
+        response.headers?.get?.("content-disposition"),
+        `${datasetId}_${incident.incident_id}.mcap`,
+      );
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      try {
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+      } finally {
+        anchor.remove();
+        URL.revokeObjectURL?.(objectUrl);
+      }
+    } catch (reason) {
+      if (activeIncidentIdRef.current === targetIncidentId) {
+        setClipError(reason?.message || "Clip download failed");
+      }
+    } finally {
+      if (activeIncidentIdRef.current === targetIncidentId) {
+        setDownloadingClip(false);
+      }
+    }
+  }
+
   async function copyRange() {
     const text = formatTimeRange(incident, originNs);
     try {
@@ -72,21 +143,41 @@ export default function RecordingIncidentExplanation({
         {explanationStatusLabel(incident.explanation_status)}
       </p>
       {datasetId && analysisId && (
-        <div className="recording-incident-actions">
-          {clipUrl && (
-            <a className="text-action" href={clipUrl} download>
-              Download clip (.mcap)
-            </a>
+        <>
+          <div className="recording-incident-actions">
+            {clipExportAvailable === false ? (
+              <span className="recording-muted">
+                Source bag unavailable for clip export
+              </span>
+            ) : (
+              clipUrl && (
+                <button
+                  type="button"
+                  className="text-action"
+                  disabled={downloadingClip}
+                  onClick={downloadClip}
+                >
+                  {downloadingClip
+                    ? "Preparing clip…"
+                    : "Download clip (.mcap)"}
+                </button>
+              )
+            )}
+            <button type="button" className="text-action" onClick={copyRange}>
+              Copy time range
+            </button>
+            {copied && (
+              <span className="recording-muted" role="status">
+                Copied time range
+              </span>
+            )}
+          </div>
+          {clipError && (
+            <p role="alert" className="recording-clip-error">
+              {clipError}
+            </p>
           )}
-          <button type="button" className="text-action" onClick={copyRange}>
-            Copy time range
-          </button>
-          {copied && (
-            <span className="recording-muted" role="status">
-              Copied time range
-            </span>
-          )}
-        </div>
+        </>
       )}
       {incident.member_count > incident.member_events.length && (
         <p className="recording-muted">

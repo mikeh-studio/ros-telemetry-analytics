@@ -20,6 +20,8 @@ const number = (value) =>
     : Number(value).toLocaleString(undefined, { maximumFractionDigits: 3 });
 
 function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
+  const [hoverTime, setHoverTime] = useState(null);
+  const draggingRef = useRef(false);
   const points = series.points.filter((p) => p.count);
   const kinds = {
     mean_intensity: ["dark_frames", "bright_frames"],
@@ -47,8 +49,18 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
     high += 0.5;
     low -= 0.5;
   }
-  const x = (t) => 45 + ((t - start) / (end - start)) * 625;
+  const span = end - start || 1;
+  const x = (t) => 45 + ((t - start) / span) * 625;
   const y = (v) => 105 - ((v - low) / (high - low)) * 90;
+  const timeFromClientX = (svgEl, clientX) => {
+    const bounds = svgEl.getBoundingClientRect();
+    if (!bounds.width) return start;
+    const ratio = Math.max(
+      0,
+      Math.min(1, (((clientX - bounds.left) / bounds.width) * 700 - 45) / 625),
+    );
+    return start + ratio * (end - start);
+  };
   return (
     <figure className="recording-plot">
       <figcaption>
@@ -61,20 +73,34 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
         viewBox="0 0 700 135"
         role="img"
         aria-label={`${series.field} for ${series.topic}`}
+        onPointerDown={(event) => {
+          draggingRef.current = true;
+          event.currentTarget.setPointerCapture?.(event.pointerId);
+          const nextTime = timeFromClientX(event.currentTarget, event.clientX);
+          setHoverTime(nextTime);
+          onCursor(nextTime);
+        }}
+        onPointerMove={(event) => {
+          const nextTime = timeFromClientX(event.currentTarget, event.clientX);
+          setHoverTime(nextTime);
+          if (draggingRef.current) onCursor(nextTime);
+        }}
+        onPointerUp={(event) => {
+          draggingRef.current = false;
+          if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+            event.currentTarget.releasePointerCapture?.(event.pointerId);
+          }
+        }}
+        onPointerCancel={() => {
+          draggingRef.current = false;
+          setHoverTime(null);
+        }}
+        onPointerLeave={() => {
+          draggingRef.current = false;
+          setHoverTime(null);
+        }}
         onClick={(event) => {
-          const bounds = event.currentTarget.getBoundingClientRect();
-          onCursor(
-            start +
-              Math.max(
-                0,
-                Math.min(
-                  1,
-                  (((event.clientX - bounds.left) / bounds.width) * 700 - 45) /
-                    625,
-                ),
-              ) *
-                (end - start),
-          );
+          onCursor(timeFromClientX(event.currentTarget, event.clientX));
         }}
       >
         {events
@@ -133,6 +159,26 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
             </circle>
           </g>
         ))}
+        {hoverTime != null && (
+          <g className="recording-plot-hover" pointerEvents="none">
+            <line
+              x1={x(hoverTime)}
+              x2={x(hoverTime)}
+              y1="10"
+              y2="110"
+              stroke="#9eafb3"
+              strokeDasharray="2 2"
+              strokeOpacity="0.85"
+            />
+            <text
+              x={Math.min(620, Math.max(48, x(hoverTime) + 4))}
+              y="20"
+              className="recording-plot-hover-label"
+            >
+              {number(hoverTime)}s
+            </text>
+          </g>
+        )}
         <line x1={x(cursor)} x2={x(cursor)} y1="10" y2="110" stroke="#ff8c93" />
         <text x="45" y="130">
           {number(start)}s
@@ -145,13 +191,34 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
   );
 }
 
-function Preview({ item, incident }) {
+function Preview({ item, incident, isClosest = false, onSelectTime }) {
   const extent = Math.max(
     1,
     ...(item.points || []).flatMap((p) => p.map(Math.abs)),
   );
+  const scaleLabel =
+    item.preview_scale ||
+    (item.sample_stride != null
+      ? `Every ${item.sample_stride} beam(s); invalid returns omitted`
+      : "");
+  const frameLabel = item.frame_id ? `frame: ${item.frame_id}` : "";
+  const compactMeta = [scaleLabel, frameLabel].filter(Boolean).join(" · ");
   return (
-    <figure className="recording-preview">
+    <figure
+      className={`recording-preview${isClosest ? " is-closest" : ""}`}
+      role="button"
+      tabIndex={0}
+      aria-label={`Jump to sample ${item.topic} at ${number(item.t)} seconds`}
+      title={item.timestamp_ns != null ? `${item.timestamp_ns} ns` : undefined}
+      data-timestamp-ns={item.timestamp_ns ?? undefined}
+      onClick={() => onSelectTime?.(item.t)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onSelectTime?.(item.t);
+        }
+      }}
+    >
       {item.image ? (
         <img
           src={item.image}
@@ -183,19 +250,19 @@ function Preview({ item, incident }) {
         <p>{item.detail || "No supported visual preview"}</p>
       )}
       <figcaption>
-        <strong>
-          {number(item.t)} s · {item.verified ? "source checked" : "unverified"}
-        </strong>
-        <span>
-          {item.topic} · header.frame_id: {item.frame_id || "none"}
-        </span>
-        <span>
-          {item.preview_scale ||
-            `Every ${item.sample_stride} beam(s); invalid returns omitted`}
-        </span>
-        <code>{item.timestamp_ns} ns</code>
+        <div className="recording-preview-header">
+          <strong>
+            {number(item.t)} s ·{" "}
+            {item.verified ? "source checked" : "unverified"}
+          </strong>
+          {isClosest && (
+            <span className="recording-preview-closest">Closest</span>
+          )}
+        </div>
+        <span>{item.topic}</span>
+        {compactMeta && <span className="recording-muted">{compactMeta}</span>}
         {incident && (
-          <span>
+          <span className="recording-preview-context">
             {item.t >= incident.start_s && item.t <= incident.end_s
               ? "Inside incident interval"
               : "Context outside incident interval"}
@@ -237,8 +304,11 @@ export default function RecordingInvestigation({
   const [incidentPlotHints, setIncidentPlotHints] = useState([]);
   const loadedAnalysis = useRef(null);
   const focusedIncident = useRef(null);
+  const userDismissedIncident = useRef(false);
+  const signalsSectionRef = useRef(null);
 
-  function clearIncident() {
+  function clearIncident(dismissed = false) {
+    userDismissedIncident.current = dismissed;
     focusedIncident.current = null;
     setIncidentPlotHints([]);
     setIncidentId("");
@@ -247,6 +317,13 @@ export default function RecordingInvestigation({
     setEvidenceTarget(null);
   }
   function selectIncident(id) {
+    userDismissedIncident.current = false;
+    if (id === incidentId) {
+      setError("");
+      setEvidenceTarget(null);
+      if (memberOffset !== 0) setMemberOffset(0);
+      return;
+    }
     focusedIncident.current = null;
     setIncidentPlotHints([]);
     setError("");
@@ -255,6 +332,10 @@ export default function RecordingInvestigation({
     setIncidentId(id);
     setMemberOffset(0);
     setEvidenceTarget(null);
+  }
+  function handleFirstIncident(id) {
+    if (!id || userDismissedIncident.current || incidentId || caseId) return;
+    selectIncident(id);
   }
 
   function resetEvidence() {
@@ -268,7 +349,7 @@ export default function RecordingInvestigation({
     setError("");
     setNotAnalyzed(false);
     setCaseId("");
-    clearIncident();
+    clearIncident(false);
   }
 
   useEffect(() => {
@@ -279,6 +360,9 @@ export default function RecordingInvestigation({
     if (!active || !selected) return;
     if (recordingStatus === "not_analyzed" && refresh === 0) {
       setNotAnalyzed(true);
+      return;
+    }
+    if (recordingStatus === "stale" && refresh === 0) {
       return;
     }
     const controller = new AbortController();
@@ -457,8 +541,35 @@ export default function RecordingInvestigation({
         .slice(0, 6)
         .sort((a, b) => a.t - b.t)
     : [];
+  const closestPreviewId = nearest.length
+    ? nearest.reduce(
+        (best, item) =>
+          Math.abs(item.t - cursor) < Math.abs(best.t - cursor) ? item : best,
+        nearest[0],
+      ).id
+    : null;
   const needsInitialAnalysis =
-    notAnalyzed || (recordingStatus === "not_analyzed" && !detail);
+    !detail && (notAnalyzed || (recordingStatus === "not_analyzed" && refresh === 0));
+  const isStale =
+    !detail &&
+    ((recordingStatus === "stale" && refresh === 0) || /stale/i.test(error));
+  const showInlinePrep = Boolean(active && selected && (needsInitialAnalysis || isStale));
+  const showHeaderPrep = Boolean(active && selected && !showInlinePrep);
+  const isZoomed = Boolean(
+    detail &&
+      window &&
+      (window[0] > 0.001 || window[1] < detail.duration_s - 0.001),
+  );
+  function resetFullRecording() {
+    if (!detail) return;
+    setError("");
+    setCaseId("");
+    clearIncident(true);
+    const bounds = [0, detail.duration_s];
+    setWindow(bounds);
+    setDraft(bounds);
+    setCursor(0);
+  }
   return (
     <div className="recording-investigation">
       <div className="recording-heading">
@@ -469,7 +580,7 @@ export default function RecordingInvestigation({
             source samples.
           </p>
         </div>
-        {active && selected && (
+        {showHeaderPrep && (
           <EvidencePreparation
             key={`${apiUrl}:${selected}`}
             apiUrl={apiUrl}
@@ -479,23 +590,59 @@ export default function RecordingInvestigation({
           />
         )}
       </div>
-      {error && (
+      {error && !isStale && (
         <p role="alert" className="recording-error">
           {error}.
           {/evidence|analysis changed|source|not prepared/i.test(error) &&
             " Use Rebuild evidence to analyze this recording again."}
         </p>
       )}
-      {selected && notAnalyzed && !detail && !error && (
-        <section className="recording-empty" role="status">
-          <h3>Recording not analyzed yet</h3>
-          <p>
-            Run offline analysis to extract topic signals, detect sensor and
-            timing incidents, and inspect recorded samples.
-          </p>
+      {selected && isStale && (
+        <section className="recording-stale" role="alert">
+          <div className="recording-callout-copy">
+            <h3>Evidence needs refreshing</h3>
+            <p>
+              {error && /stale/i.test(error)
+                ? `${error}.`
+                : "Evidence is stale because the analysis recipe or source recording changed."}{" "}
+              Refresh the analysis to inspect current incidents, signals, and
+              source samples.
+            </p>
+          </div>
+          {showInlinePrep && (
+            <EvidencePreparation
+              key={`${apiUrl}:${selected}:inline`}
+              apiUrl={apiUrl}
+              datasetId={selected}
+              variant="inline"
+              label="Refresh analysis"
+              onComplete={evidenceRebuilt}
+            />
+          )}
         </section>
       )}
-      {selected && !detail && !error && !notAnalyzed && (
+      {selected && needsInitialAnalysis && !isStale && !error && (
+        <section className="recording-empty" role="status">
+          <div className="recording-callout-copy">
+            <h3>Recording not analyzed yet</h3>
+            <p>
+              Run offline analysis to extract topic signals, detect sensor and
+              timing incidents, and inspect recorded samples.
+            </p>
+          </div>
+          {showInlinePrep && (
+            <EvidencePreparation
+              key={`${apiUrl}:${selected}:inline`}
+              apiUrl={apiUrl}
+              datasetId={selected}
+              needsInitialAnalysis
+              variant="inline"
+              onComplete={evidenceRebuilt}
+            />
+          )}
+        </section>
+      )}
+      {selected && !detail && !error && !needsInitialAnalysis && !isStale && (
         <p role="status">Loading recording evidence…</p>
       )}
       {!selected && !error && (
@@ -516,7 +663,9 @@ export default function RecordingInvestigation({
             <span>{detail.extraction_errors} extraction errors</span>
           </div>
           {typeof detail.incident_count === "number" && (
-            <>
+            <div
+              className={`recording-triage-split${detail.incident_count === 0 ? " recording-triage-split--empty" : ""}`}
+            >
               <RecordingIncidentList
                 key={`${selected}:${detail.analysis_id}`}
                 apiUrl={apiUrl}
@@ -524,288 +673,357 @@ export default function RecordingInvestigation({
                 analysisId={detail.analysis_id}
                 selectedId={incidentId}
                 onSelect={selectIncident}
+                onFirstIncident={handleFirstIncident}
               />
-              {incidentId && !incident && !error && (
-                <p role="status">Loading incident explanation…</p>
-              )}
-              <RecordingIncidentExplanation
-                incident={incident}
-                apiUrl={apiUrl}
-                datasetId={selected}
-                analysisId={detail.analysis_id}
-                originNs={detail.origin_ns}
-                onMembers={setMemberOffset}
-                onInspect={(ref) => {
-                  setEvidenceTarget(ref);
-                  const time =
-                    Number(
-                      BigInt(ref.start_timestamp_ns) - BigInt(detail.origin_ns),
-                    ) / 1e9;
-                  setCursor(Math.max(window[0], Math.min(window[1], time)));
-                }}
-              />
-              {evidenceTarget && (
-                <div className="recording-evidence-focus" role="status">
-                  Inspecting {evidenceTarget.topic} ·{" "}
-                  {evidenceTarget.field || "original event"}
-                  <button onClick={() => setEvidenceTarget(null)}>
-                    Show incident signals
-                  </button>
-                  {!evidenceTarget.field && (
-                    <pre>
-                      {JSON.stringify(evidenceTarget.parameters, null, 2)}
-                    </pre>
+              {detail.incident_count > 0 && (
+                <div className="recording-triage-detail">
+                  {incidentId && !incident && !error && (
+                    <p role="status" className="recording-triage-placeholder">
+                      Loading incident explanation…
+                    </p>
+                  )}
+                  {!incidentId && !error && (
+                    <p className="recording-triage-placeholder">
+                      Select an incident on the left to review its measurements,
+                      possible explanations, and next checks.
+                    </p>
+                  )}
+                  <RecordingIncidentExplanation
+                    incident={incident}
+                    apiUrl={apiUrl}
+                    datasetId={selected}
+                    analysisId={detail.analysis_id}
+                    originNs={detail.origin_ns}
+                    clipExportAvailable={detail.clip_export_available !== false}
+                    onMembers={setMemberOffset}
+                    onInspect={(ref) => {
+                      setEvidenceTarget(ref);
+                      const time =
+                        Number(
+                          BigInt(ref.start_timestamp_ns) -
+                            BigInt(detail.origin_ns),
+                        ) / 1e9;
+                      setCursor(Math.max(window[0], Math.min(window[1], time)));
+                      signalsSectionRef.current?.scrollIntoView?.({
+                        behavior: "smooth",
+                        block: "start",
+                      });
+                    }}
+                  />
+                  {evidenceTarget && (
+                    <div className="recording-evidence-focus" role="status">
+                      Inspecting {evidenceTarget.topic} ·{" "}
+                      {evidenceTarget.field || "original event"}
+                      <button onClick={() => setEvidenceTarget(null)}>
+                        Show incident signals
+                      </button>
+                      {!evidenceTarget.field && (
+                        <pre>
+                          {JSON.stringify(evidenceTarget.parameters, null, 2)}
+                        </pre>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
-            </>
+            </div>
           )}
-          <h3>Signals and samples</h3>
-          <p className="recording-muted">
-            {incidentId
-              ? "The time range includes the selected incident and surrounding context."
-              : "Choose a time range to compare signals and inspect saved samples."}
-          </p>
-          {detail.cases.length > 0 && (
-            <label className="recording-select">
-              Reviewed examples
-              <select
-                value={caseId}
-                onChange={(e) => chooseCase(e.target.value)}
-              >
-                <option value="">Choose a reviewed example (optional)</option>
-                {detail.cases.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.question}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {study && (
-            <article className="recording-case">
-              <h3>{study.question}</h3>
-              <p>
-                <strong>Observation:</strong> {study.observation}
-              </p>
-              <p>
-                <strong>Conclusion:</strong> {study.conclusion}
-              </p>
-              <p>
-                <strong>Next check:</strong> {study.next_check}
-              </p>
-              <p className="recording-muted">{study.limits}</p>
-            </article>
-          )}
-          <form
-            className="recording-window"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (
-                draft[0] >= 0 &&
-                draft[0] < draft[1] &&
-                draft[1] <= detail.duration_s
-              ) {
-                setError("");
-                setCaseId("");
-                clearIncident();
-                setWindow([...draft]);
-                setCursor(draft[0]);
-              } else setError("Choose an interval inside the recording");
-            }}
+          <section
+            ref={signalsSectionRef}
+            className="recording-signals-section"
           >
-            <label>
-              From (s)
-              <input
-                aria-label="Interval start seconds"
-                type="number"
-                step="any"
-                min="0"
-                max={detail.duration_s}
-                value={draft[0]}
-                onChange={(e) => setDraft([Number(e.target.value), draft[1]])}
-              />
-            </label>
-            <label>
-              To (s)
-              <input
-                aria-label="Interval end seconds"
-                type="number"
-                step="any"
-                min="0"
-                max={detail.duration_s}
-                value={draft[1]}
-                onChange={(e) => setDraft([draft[0], Number(e.target.value)])}
-              />
-            </label>
-            <button type="submit">Inspect interval</button>
-          </form>
-          {data && window ? (
-            <>
-              <label className="recording-cursor">
-                Selected time · {number(cursor)} s
+            <div className="recording-signals-header">
+              <div>
+                <h3>Signals and samples</h3>
+                <p className="recording-muted">
+                  {incidentId
+                    ? "The time range includes the selected incident and surrounding context."
+                    : "Choose a time range to compare signals and inspect saved samples."}
+                </p>
+              </div>
+              {detail.cases.length > 0 && (
+                <label className="recording-select">
+                  Reviewed examples
+                  <select
+                    value={caseId}
+                    onChange={(e) => chooseCase(e.target.value)}
+                  >
+                    <option value="">
+                      Choose a reviewed example (optional)
+                    </option>
+                    {detail.cases.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.question}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+            {study && (
+              <article className="recording-case">
+                <h3>{study.question}</h3>
+                <p>
+                  <strong>Observation:</strong> {study.observation}
+                </p>
+                <p>
+                  <strong>Conclusion:</strong> {study.conclusion}
+                </p>
+                <p>
+                  <strong>Next check:</strong> {study.next_check}
+                </p>
+                <p className="recording-muted">{study.limits}</p>
+              </article>
+            )}
+            <form
+              className="recording-window"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (
+                  draft[0] >= 0 &&
+                  draft[0] < draft[1] &&
+                  draft[1] <= detail.duration_s
+                ) {
+                  setError("");
+                  setCaseId("");
+                  clearIncident(true);
+                  setWindow([...draft]);
+                  setCursor(draft[0]);
+                } else setError("Choose an interval inside the recording");
+              }}
+            >
+              <label>
+                From (s)
                 <input
-                  aria-label="Recorded time cursor"
-                  type="range"
-                  min={window[0]}
-                  max={window[1]}
-                  step="0.001"
-                  value={cursor}
-                  onChange={(e) => setCursor(Number(e.target.value))}
+                  aria-label="Interval start seconds"
+                  type="number"
+                  step="any"
+                  min="0"
+                  max={detail.duration_s}
+                  value={draft[0]}
+                  onChange={(e) => setDraft([Number(e.target.value), draft[1]])}
                 />
               </label>
-              <details className="recording-availability">
-                <summary>Topic availability</summary>
-                {data.series
-                  .filter((s) => s.domain === "timing")
-                  .map((s) => (
-                    <div key={s.topic}>
-                      <span>
-                        {s.topic}
-                        {detail.reference_topics.includes(s.topic)
-                          ? " · reference"
-                          : ""}
+              <label>
+                To (s)
+                <input
+                  aria-label="Interval end seconds"
+                  type="number"
+                  step="any"
+                  min="0"
+                  max={detail.duration_s}
+                  value={draft[1]}
+                  onChange={(e) => setDraft([draft[0], Number(e.target.value)])}
+                />
+              </label>
+              <button type="submit">Inspect interval</button>
+              {isZoomed && (
+                <button
+                  type="button"
+                  className="recording-reset-zoom"
+                  onClick={resetFullRecording}
+                >
+                  Reset to full recording
+                </button>
+              )}
+            </form>
+            {data && window ? (
+              <>
+                <div className="recording-scrubber-bar">
+                  <label className="recording-cursor">
+                    <span className="recording-cursor-meta">
+                      <span>Selected time · {number(cursor)} s</span>
+                      <span className="recording-muted">
+                        Window {number(window[0])}–{number(window[1])} s · Click
+                        or drag a plot to scrub
                       </span>
-                      <svg
-                        viewBox="0 0 720 10"
-                        role="img"
-                        aria-label={`${s.topic} recorded interval availability`}
-                      >
-                        {s.points.map((p, i) => (
-                          <rect
-                            key={i}
-                            x={i * 3}
-                            y="0"
-                            width="3"
-                            height="10"
-                            fill={p.count ? "#63c4bd" : "#222c31"}
-                          />
-                        ))}
-                      </svg>
-                    </div>
-                  ))}
-                <p>
-                  Colored buckets contain inter-message interval samples. Gray
-                  buckets contain none; this is not a packet-loss measurement.
-                </p>
-              </details>
-              <p className="recording-muted">
-                Click a plot or move the time slider to inspect that point in
-                the recording.
-              </p>
-              <details>
-                <summary>How to read the plots</summary>
-                <p className="recording-muted">
-                  Min–max bars and mean dots in 240 time buckets; empty buckets
-                  stay blank. Amber bands mark recorded events; dashed lines
-                  show matching configured thresholds.
-                </p>
-              </details>
-              {evidenceTarget?.field && !data.series.length && (
-                <p>
-                  No finite samples for this signal in the selected interval.
-                </p>
-              )}
-              <div className="recording-plots">
-                {plots.map(
-                  (index, slot) =>
-                    data.series[index] && (
-                      <div key={slot}>
-                        <label>
-                          Signal {slot + 1}
-                          <select
-                            aria-label={`Signal ${slot + 1}`}
-                            value={index}
-                            onChange={(e) =>
-                              setPlots(
-                                plots.map((v, i) =>
-                                  i === slot ? Number(e.target.value) : v,
-                                ),
-                              )
-                            }
-                          >
-                            {data.series.map((s, i) => (
-                              <option key={i} value={i}>
-                                {s.topic} · {s.field}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <Plot
-                          series={data.series[index]}
-                          start={window[0]}
-                          end={window[1]}
-                          cursor={cursor}
-                          events={data.events}
-                          topicHealth={detail.topic_health}
-                          onCursor={setCursor}
-                        />
-                      </div>
-                    ),
-                )}
-              </div>
-              <h3>Samples near the selected time</h3>
-              <p className="recording-muted">
-                Up to six saved samples closest to the selected time are shown
-                at their recorded timestamps. These are selected previews, not
-                every frame.
-              </p>
-              <div className="recording-previews">
-                {nearest.map((item) => (
-                  <Preview key={item.id} item={item} incident={incident} />
-                ))}
-              </div>
-              {!nearest.length && (
-                <p>
-                  No saved image or scan samples match this view. Choose another
-                  signal or a wider time range.
-                </p>
-              )}
-              <details>
-                <summary>
-                  Events · {data.event_count} in interval
-                  {data.events_truncated ? " (first 200 shown)" : ""}
-                </summary>
-                <div className="recording-table">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Time (s)</th>
-                        <th>Topic</th>
-                        <th>Observation</th>
-                        <th>Value / threshold</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {data.events
-                        .filter(
-                          (e) => e.end_s >= window[0] && e.start_s <= window[1],
-                        )
-                        .map((e, i) => (
-                          <tr key={i}>
-                            <td>
-                              {number(e.start_s)}–{number(e.end_s)}
-                            </td>
-                            <td>{e.topic}</td>
-                            <td>
-                              {e.event_type}
-                              <br />
-                              {e.detail}
-                            </td>
-                            <td>
-                              {number(e.observed_value)} / {number(e.threshold)}{" "}
-                              {e.unit}
-                            </td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
+                    </span>
+                    <input
+                      aria-label="Recorded time cursor"
+                      type="range"
+                      min={window[0]}
+                      max={window[1]}
+                      step="0.001"
+                      value={cursor}
+                      onChange={(e) => setCursor(Number(e.target.value))}
+                    />
+                  </label>
+                  <div
+                    className="recording-plot-legend"
+                    aria-label="Plot legend"
+                  >
+                    <span>
+                      <i className="legend-swatch legend-signal" />
+                      Min–max &amp; mean (240 buckets)
+                    </span>
+                    <span>
+                      <i className="legend-swatch legend-event" />
+                      Event interval
+                    </span>
+                    <span>
+                      <i className="legend-swatch legend-threshold" />
+                      Threshold
+                    </span>
+                    <span>
+                      <i className="legend-swatch legend-cursor" />
+                      Selected time
+                    </span>
+                  </div>
                 </div>
-              </details>
-            </>
-          ) : (
-            !error && <p role="status">Loading recorded signals…</p>
-          )}
+                <details className="recording-availability">
+                  <summary>Topic availability</summary>
+                  {data.series
+                    .filter((s) => s.domain === "timing")
+                    .map((s) => (
+                      <div key={s.topic}>
+                        <span>
+                          {s.topic}
+                          {detail.reference_topics.includes(s.topic)
+                            ? " · reference"
+                            : ""}
+                        </span>
+                        <svg
+                          viewBox="0 0 720 10"
+                          role="img"
+                          aria-label={`${s.topic} recorded interval availability`}
+                        >
+                          {s.points.map((p, i) => (
+                            <rect
+                              key={i}
+                              x={i * 3}
+                              y="0"
+                              width="3"
+                              height="10"
+                              fill={p.count ? "#63c4bd" : "#222c31"}
+                            />
+                          ))}
+                        </svg>
+                      </div>
+                    ))}
+                  <p>
+                    Colored buckets contain inter-message interval samples. Gray
+                    buckets contain none; this is not a packet-loss measurement.
+                  </p>
+                </details>
+                {evidenceTarget?.field && !data.series.length && (
+                  <p>
+                    No finite samples for this signal in the selected interval.
+                  </p>
+                )}
+                <div className="recording-signals-grid">
+                  <div className="recording-plots">
+                    {plots.map(
+                      (index, slot) =>
+                        data.series[index] && (
+                          <div key={slot}>
+                            <label>
+                              Signal {slot + 1}
+                              <select
+                                aria-label={`Signal ${slot + 1}`}
+                                value={index}
+                                onChange={(e) =>
+                                  setPlots(
+                                    plots.map((v, i) =>
+                                      i === slot ? Number(e.target.value) : v,
+                                    ),
+                                  )
+                                }
+                              >
+                                {data.series.map((s, i) => (
+                                  <option key={i} value={i}>
+                                    {s.topic} · {s.field}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <Plot
+                              series={data.series[index]}
+                              start={window[0]}
+                              end={window[1]}
+                              cursor={cursor}
+                              events={data.events}
+                              topicHealth={detail.topic_health}
+                              onCursor={setCursor}
+                            />
+                          </div>
+                        ),
+                    )}
+                  </div>
+                  <aside
+                    className="recording-previews-rail"
+                    aria-label="Samples near the selected time"
+                  >
+                    <h3>Samples near the selected time</h3>
+                    <p className="recording-muted">
+                      Up to six saved samples closest to {number(cursor)} s.
+                      Click any sample to snap the cursor.
+                    </p>
+                    <div className="recording-previews">
+                      {nearest.map((item) => (
+                        <Preview
+                          key={item.id}
+                          item={item}
+                          incident={incident}
+                          isClosest={item.id === closestPreviewId}
+                          onSelectTime={setCursor}
+                        />
+                      ))}
+                    </div>
+                    {!nearest.length && (
+                      <p className="recording-muted">
+                        No saved image or scan samples match this view. Choose
+                        another signal or a wider time range.
+                      </p>
+                    )}
+                  </aside>
+                </div>
+                <details>
+                  <summary>
+                    Events · {data.event_count} in interval
+                    {data.events_truncated ? " (first 200 shown)" : ""}
+                  </summary>
+                  <div className="recording-table">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Time (s)</th>
+                          <th>Topic</th>
+                          <th>Observation</th>
+                          <th>Value / threshold</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {data.events
+                          .filter(
+                            (e) =>
+                              e.end_s >= window[0] && e.start_s <= window[1],
+                          )
+                          .map((e, i) => (
+                            <tr key={i}>
+                              <td>
+                                {number(e.start_s)}–{number(e.end_s)}
+                              </td>
+                              <td>{e.topic}</td>
+                              <td>
+                                {e.event_type}
+                                <br />
+                                {e.detail}
+                              </td>
+                              <td>
+                                {number(e.observed_value)} /{" "}
+                                {number(e.threshold)} {e.unit}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
+              </>
+            ) : (
+              !error && <p role="status">Loading recorded signals…</p>
+            )}
+          </section>
           <details>
             <summary>Analysis coverage and source details</summary>
             <p>{detail.interpretation}</p>

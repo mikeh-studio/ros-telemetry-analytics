@@ -5,6 +5,8 @@ export default function EvidencePreparation({
   datasetId,
   onComplete,
   needsInitialAnalysis = false,
+  variant = "header",
+  label = "",
 }) {
   const [attempt, setAttempt] = useState(0);
   const [job, setJob] = useState({ status: "checking" });
@@ -48,8 +50,12 @@ export default function EvidencePreparation({
   }, [apiUrl, datasetId, attempt]);
 
   const busy = job.status === "running" || job.status === "checking";
+  const idleLabel =
+    label || (needsInitialAnalysis ? "Analyze recording" : "Rebuild evidence");
   return (
-    <div className="evidence-preparation">
+    <div
+      className={`evidence-preparation${variant === "inline" ? " evidence-preparation-inline" : ""}`}
+    >
       <button
         disabled={busy}
         onClick={() => {
@@ -68,9 +74,7 @@ export default function EvidencePreparation({
             : needsInitialAnalysis
               ? "Analyzing recording…"
               : "Rebuilding evidence…"
-          : needsInitialAnalysis
-            ? "Analyze recording"
-            : "Rebuild evidence"}
+          : idleLabel}
       </button>
       {job.status === "running" && (
         <p role="status">

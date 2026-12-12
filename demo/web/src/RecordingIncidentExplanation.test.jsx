@@ -8,9 +8,15 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import RecordingIncidentExplanation from "./RecordingIncidentExplanation";
 
+const originalCreateObjectURL = URL.createObjectURL;
+const originalRevokeObjectURL = URL.revokeObjectURL;
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  URL.createObjectURL = originalCreateObjectURL;
+  URL.revokeObjectURL = originalRevokeObjectURL;
 });
 const incident = {
   incident_id: "inc-001",
@@ -82,11 +88,32 @@ it("keeps hypotheses untested and makes real evidence navigable", () => {
   ).not.toBeInTheDocument();
 });
 
-it("renders incident clip download URL and copies formatted time range with status feedback", async () => {
+it("downloads incident clip as a blob and copies formatted time range with status feedback", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: { writeText },
+  });
+
+  const clipBlob = new Blob(["mcap-bytes"], { type: "application/octet-stream" });
+  const fetchMock = vi.fn().mockResolvedValue({
+    ok: true,
+    status: 200,
+    headers: new Headers({
+      "Content-Disposition": 'attachment; filename="run1_inc-001.mcap"',
+    }),
+    blob: async () => clipBlob,
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  const createObjectURL = vi.fn().mockReturnValue("blob:clip-object-url");
+  const revokeObjectURL = vi.fn();
+  URL.createObjectURL = createObjectURL;
+  URL.revokeObjectURL = revokeObjectURL;
+
+  const clickedAnchors = [];
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function () {
+    clickedAnchors.push({ href: this.href, download: this.download });
   });
 
   render(
@@ -101,12 +128,18 @@ it("renders incident clip download URL and copies formatted time range with stat
     />,
   );
 
-  const link = screen.getByRole("link", { name: "Download clip (.mcap)" });
-  expect(link).toHaveAttribute(
-    "href",
+  fireEvent.click(
+    screen.getByRole("button", { name: "Download clip (.mcap)" }),
+  );
+  await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledTimes(1));
+  expect(fetchMock).toHaveBeenCalledWith(
     "http://localhost:8000/api/investigations/local%3Arun%201.mcap/incidents/inc-001/clip?analysis_id=abc123&pad_s=2",
   );
-  expect(link).toHaveAttribute("download");
+  expect(createObjectURL).toHaveBeenCalledWith(clipBlob);
+  expect(clickedAnchors).toEqual([
+    { href: "blob:clip-object-url", download: "run1_inc-001.mcap" },
+  ]);
+  expect(revokeObjectURL).toHaveBeenCalledWith("blob:clip-object-url");
 
   fireEvent.click(screen.getByRole("button", { name: "Copy time range" }));
   await waitFor(() =>
@@ -115,6 +148,88 @@ it("renders incident clip download URL and copies formatted time range with stat
   expect(writeText).toHaveBeenCalledWith(
     "1.000s–2.000s (1000000001000000000–1000000002000000000 ns)",
   );
+});
+
+it("renders inline alert on 413/404 clip errors and clears error when incident changes", async () => {
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce({
+      ok: false,
+      status: 413,
+      json: async () => ({ detail: "Clip exceeds 100 MB limit" }),
+    })
+    .mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      json: async () => {
+        throw new Error("invalid json");
+      },
+    });
+  vi.stubGlobal("fetch", fetchMock);
+
+  const { rerender } = render(
+    <RecordingIncidentExplanation
+      incident={incident}
+      apiUrl="http://localhost:8000"
+      datasetId="local:run.mcap"
+      analysisId="abc123"
+      onInspect={() => {}}
+      onMembers={() => {}}
+    />,
+  );
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "Download clip (.mcap)" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Clip exceeds 100 MB limit",
+  );
+  expect(
+    screen.getByRole("button", { name: "Download clip (.mcap)" }),
+  ).not.toBeDisabled();
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "Download clip (.mcap)" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Clip download failed (HTTP 404)",
+  );
+
+  rerender(
+    <RecordingIncidentExplanation
+      incident={{ ...incident, incident_id: "inc-002" }}
+      apiUrl="http://localhost:8000"
+      datasetId="local:run.mcap"
+      analysisId="abc123"
+      onInspect={() => {}}
+      onMembers={() => {}}
+    />,
+  );
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("hides clip download button and shows unavailable note when clipExportAvailable is false", () => {
+  render(
+    <RecordingIncidentExplanation
+      incident={incident}
+      apiUrl="http://localhost:8000"
+      datasetId="local:run.mcap"
+      analysisId="abc123"
+      clipExportAvailable={false}
+      onInspect={() => {}}
+      onMembers={() => {}}
+    />,
+  );
+
+  expect(
+    screen.queryByRole("button", { name: "Download clip (.mcap)" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByText("Source bag unavailable for clip export"),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Copy time range" }),
+  ).toBeInTheDocument();
 });
 
 it("copies relative time range when originNs is omitted", async () => {

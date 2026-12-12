@@ -267,7 +267,16 @@ it("recovers stale evidence through a rebuild and loads the new analysis automat
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Evidence is stale",
   );
-  fireEvent.click(screen.getByRole("button", { name: "Rebuild evidence" }));
+  const refreshButton = await screen.findByRole("button", {
+    name: "Refresh analysis",
+  });
+  expect(
+    screen.getAllByRole("button", { name: "Refresh analysis" }),
+  ).toHaveLength(1);
+  expect(
+    screen.queryByRole("button", { name: "Rebuild evidence" }),
+  ).not.toBeInTheDocument();
+  fireEvent.click(refreshButton);
   expect(
     await screen.findByRole("slider", { name: "Recorded time cursor" }),
   ).toBeVisible();
@@ -421,6 +430,7 @@ it("resets retained context when the analysis changes while away", async () => {
   fireEvent.change(screen.getByRole("slider"), { target: { value: "3" } });
   rerender(<RecordingInvestigation apiUrl="" active={false} datasetId="a" />);
   m.analysis_id = "new-analysis";
+  m.incident_count = 0;
   rerender(<RecordingInvestigation apiUrl="" active datasetId="a" />);
   await waitFor(() =>
     expect(screen.getByRole("slider")).toHaveAttribute("max", "10"),
@@ -529,7 +539,118 @@ it("treats a 404 investigation response as not analyzed instead of an error aler
 
   expect(await screen.findByText("Recording not analyzed yet")).toBeVisible();
   expect(
-    screen.getByRole("button", { name: "Analyze recording" }),
+    await screen.findByRole("button", { name: "Analyze recording" }),
   ).toBeVisible();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("auto-selects the first incident, propagates clip_export_available, resets zoom, and snaps cursor on preview click", async () => {
+  const m = {
+    ...metadata("a"),
+    origin_ns: "1000000000000000000",
+    incident_count: 1,
+    clip_export_available: false,
+  };
+  const entry = {
+    incident_id: "first-inc",
+    title: "Dark camera frames",
+    topics: ["/cam"],
+    start_s: 2,
+    end_s: 4,
+    member_count: 3,
+    explanation_status: "supported",
+  };
+  const incDetail = {
+    ...entry,
+    analysis_id: m.analysis_id,
+    display_start_s: 1,
+    display_end_s: 5,
+    focus_s: 2,
+    plot_hints: [{ topic: "/a", field: "mean_intensity" }],
+    observations: [
+      { rule_id: "dark_frames", text: "Auto-selected observation", evidence_refs: [] },
+    ],
+    evidence: [],
+    possibilities: [],
+    limits: ["Hardware status not established"],
+    next_checks: [],
+    member_events: [],
+    member_offset: 0,
+  };
+  const intervalWithPreviews = {
+    ...interval("a"),
+    previews: [
+      {
+        id: "p1",
+        t: 2.0,
+        topic: "/cam",
+        frame_id: "camera_optical",
+        timestamp_ns: "1000000002000000000",
+        verified: true,
+        preview_scale: "640x480",
+        image: "data:image/png;base64,iVBORw0KGgo=",
+      },
+      {
+        id: "p2",
+        t: 3.5,
+        topic: "/cam",
+        frame_id: "camera_optical",
+        timestamp_ns: "1000000003500000000",
+        verified: true,
+        preview_scale: "640x480",
+        image: "data:image/png;base64,iVBORw0KGgo=",
+      },
+    ],
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url) => {
+      if (url.endsWith("/preparation")) return response({ status: "idle" });
+      if (url.includes("/incidents/first-inc?")) return response(incDetail);
+      if (url.includes("/incidents?"))
+        return response({
+          analysis_id: m.analysis_id,
+          total_count: 1,
+          incidents: [entry],
+        });
+      if (url.includes("/interval?")) return response(intervalWithPreviews);
+      return response(m);
+    }),
+  );
+
+  render(<RecordingInvestigation apiUrl="" active datasetId="a" />);
+
+  // Auto-selects the first incident without requiring a click.
+  expect(
+    await screen.findByText("Auto-selected observation"),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByText("Source bag unavailable for clip export"),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Download clip (.mcap)" }),
+  ).not.toBeInTheDocument();
+
+  // Clicking a preview card snaps the cursor to its timestamp.
+  const secondPreview = await screen.findByRole("button", {
+    name: /Jump to sample \/cam at 3\.5 seconds/,
+  });
+  fireEvent.click(secondPreview);
+  expect(
+    screen.getByRole("slider", { name: "Recorded time cursor" }),
+  ).toHaveValue("3.5");
+
+  // Zoomed to incident window [1, 5], so Reset to full recording restores [0, 10].
+  const resetButton = screen.getByRole("button", {
+    name: "Reset to full recording",
+  });
+  fireEvent.click(resetButton);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "10"),
+  );
+  expect(
+    screen.getByRole("slider", { name: "Recorded time cursor" }),
+  ).toHaveValue("0");
 });

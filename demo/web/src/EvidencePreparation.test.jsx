@@ -170,3 +170,50 @@ it("labels initial analysis as Analyze recording and Analyzing recording…", as
   });
   expect(onComplete).toHaveBeenCalledTimes(1);
 });
+
+it("supports inline variant class and custom label while preserving polling and completion", async () => {
+  vi.useFakeTimers();
+  const onComplete = vi.fn();
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(response({ status: "idle" }))
+    .mockResolvedValueOnce(
+      response({ status: "running", stage: "Analyzing recording" }),
+    )
+    .mockResolvedValueOnce(
+      response({ status: "completed", analysis_id: "refreshed" }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  let container;
+  await act(async () => {
+    ({ container } = render(
+      <EvidencePreparation
+        apiUrl=""
+        datasetId="a"
+        variant="inline"
+        label="Refresh analysis"
+        onComplete={onComplete}
+      />,
+    ));
+  });
+  expect(
+    container.querySelector(".evidence-preparation.evidence-preparation-inline"),
+  ).toBeInTheDocument();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Refresh analysis" }));
+  });
+  expect(
+    screen.getByRole("button", { name: "Rebuilding evidence…" }),
+  ).toBeDisabled();
+  expect(fetch.mock.calls[1][1].method).toBe("POST");
+  expect(fetch.mock.calls[1][1].headers).toEqual({
+    "X-Requested-With": "ROS-Workbench",
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(onComplete).toHaveBeenCalledTimes(1);
+  expect(
+    screen.getByRole("button", { name: "Refresh analysis" }),
+  ).not.toBeDisabled();
+});
