@@ -3530,6 +3530,20 @@ footer {
 .workbench-theme .recording-scrubber-bar {
   background: rgba(11, 11, 11, 0.96);
 }
+.workbench-theme .recording-incident-actions button.text-action {
+  min-height: 0;
+  padding: 4px 0;
+}
+.workbench-theme .recording-triage-split .recording-incident-pagination button {
+  min-height: 36px;
+  padding: 6px 10px;
+}
+.workbench-theme .recording-window :is(input[type="number"], button) {
+  height: 40px;
+  min-height: 40px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
 .workbench-theme :is(.nav-badge, .nav-selected, .recording-summary span) {
   background: var(--chip);
   border-color: #55555b;

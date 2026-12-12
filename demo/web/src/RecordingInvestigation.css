@@ -65,14 +65,29 @@
 }
 .recording-window {
   display: flex;
-  gap: 16px;
-  align-items: end;
-  margin: 24px 0;
+  gap: 12px 16px;
+  align-items: flex-end;
+  margin: 16px 0;
   flex-wrap: wrap;
 }
 .recording-window label {
   display: grid;
-  gap: 8px;
+  gap: 6px;
+}
+.recording-window input[type="number"] {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 12px;
+  line-height: 38px;
+}
+.recording-window button {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
 }
 .recording-cursor {
   display: grid;
@@ -86,7 +101,7 @@
 }
 .recording-plots {
   display: grid;
-  gap: 18px;
+  gap: 16px;
 }
 .recording-plots > div {
   padding: 16px;
@@ -152,7 +167,7 @@
   font-size: 9px;
 }
 .recording-investigation details {
-  margin: 18px 0;
+  margin: 16px 0;
   padding: 16px;
   border: 1px solid var(--border, #3d3d40);
   border-radius: var(--panel-radius, 4px);
@@ -261,14 +276,13 @@
 .recording-incident-options {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
-  gap: 16px;
+  gap: 12px;
   max-height: 480px;
   overflow-y: auto;
-  padding: 6px;
-  margin: -6px;
+  padding: 2px;
 }
 .recording-incident-options button:focus-visible {
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 .recording-incident-options button {
   text-align: left;
@@ -305,10 +319,10 @@
   gap: 1.5rem;
 }
 .recording-incident-explanation h4 {
-  margin: 28px 0 12px;
+  margin: 20px 0 10px;
 }
 .recording-incident-explanation > h3 {
-  margin: 8px 0 12px;
+  margin: 6px 0 10px;
 }
 .recording-incident-explanation p + p {
   margin-top: 12px;
@@ -416,10 +430,10 @@
 }
 .recording-triage-split {
   display: grid;
-  grid-template-columns: minmax(290px, 340px) minmax(0, 1fr);
-  gap: 20px;
+  grid-template-columns: minmax(300px, 348px) minmax(0, 1fr);
+  gap: 16px;
   align-items: start;
-  margin: 1.5rem 0;
+  margin: 16px 0 24px;
 }
 .recording-triage-split--empty {
   grid-template-columns: 1fr;
@@ -431,11 +445,11 @@
 .recording-triage-split .recording-incident-list {
   position: sticky;
   top: 16px;
-  padding: 18px;
+  padding: 20px;
 }
 .recording-triage-split .recording-incident-options {
   grid-template-columns: 1fr;
-  max-height: 540px;
+  max-height: 520px;
   gap: 10px;
 }
 .recording-triage-split .recording-incident-options button {
@@ -542,13 +556,14 @@
 }
 .recording-scrubber-bar {
   position: sticky;
-  top: 0;
+  top: 8px;
   z-index: 6;
   padding: 12px 16px;
   margin: 12px 0 16px;
   border: 1px solid var(--border, #3d3d40);
   border-radius: var(--panel-radius, 4px);
   background: rgba(11, 11, 11, 0.96);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.72);
   backdrop-filter: blur(8px);
 }
 .recording-scrubber-bar .recording-cursor {
@@ -603,35 +618,41 @@
 .recording-signals-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
-  gap: 20px;
+  gap: 16px;
   align-items: start;
-  margin: 16px 0 20px;
+  margin: 16px 0;
 }
 .recording-triage-split .recording-incident-pagination {
-  margin-top: 16px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  justify-content: space-between;
-  flex-wrap: nowrap;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border, #3d3d40);
+}
+.recording-triage-split .recording-incident-pagination span {
+  grid-column: 1 / -1;
+  order: -1;
+  color: var(--muted, #b5b5bd);
+  text-align: center;
+  font-family: "IBM Plex Mono", monospace;
   font-size: 12px;
 }
 .recording-triage-split .recording-incident-pagination button {
+  width: 100%;
   padding: 6px 10px;
-  min-height: 34px;
+  min-height: 36px;
   font-size: 12px;
   white-space: nowrap;
-}
-.recording-triage-split .recording-incident-pagination span {
-  color: var(--muted, #b5b5bd);
-  white-space: nowrap;
-  font-family: "IBM Plex Mono", monospace;
-  font-size: 11px;
+  text-align: center;
 }
 .recording-previews-rail {
   position: sticky;
-  top: 112px;
+  top: 120px;
   align-self: start;
-  max-height: calc(100vh - 132px);
+  max-height: calc(100vh - 136px);
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 16px;
   border: 1px solid var(--border, #3d3d40);
   border-radius: var(--panel-radius, 4px);
@@ -646,8 +667,12 @@
 .recording-previews-rail .recording-previews {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  align-items: stretch;
 }
 .recording-preview {
+  position: relative;
+  display: flex;
+  flex-direction: column;
   cursor: pointer;
   margin: 0;
   transition: border-color 0.15s ease, background-color 0.15s ease;
@@ -666,6 +691,15 @@
   height: 132px;
   margin-bottom: 10px;
 }
+.recording-previews-rail .recording-preview figcaption {
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.recording-previews-rail .recording-preview figcaption .recording-muted {
+  font-size: 11px;
+  line-height: 1.4;
+}
 .recording-preview-header {
   display: flex;
   align-items: center;
@@ -674,12 +708,16 @@
   flex-wrap: wrap;
 }
 .recording-preview-closest {
+  position: absolute;
+  top: 8px;
+  right: 8px;
   padding: 2px 6px;
   border-radius: var(--panel-radius, 4px);
   border: 1px solid var(--border, #3d3d40);
-  background: var(--control, #0b0b0b);
+  background: rgba(11, 11, 11, 0.9);
   color: var(--white, #f0f0f5);
   font-size: 11px;
+  line-height: 1.2;
   font-family: "IBM Plex Mono", monospace;
 }
 .recording-preview-context {
