@@ -224,9 +224,17 @@ def resolve_specs(
                 "reference_topics": [],
             }
     if local_roots:
-        existing_roots = [Path(item) for item in local_roots if Path(item).exists()]
-        if existing_roots:
-            for source in discover_bags(existing_roots, on_error=lambda _path, _exc: None):
+        for item in local_roots:
+            root_path = Path(item).expanduser()
+            if not root_path.exists():
+                continue
+            if root_path.is_file() and root_path.suffix.lower() not in BAG_SUFFIXES:
+                continue
+            try:
+                sources = discover_bags([root_path], on_error=lambda _path, _exc: None)
+            except (ValueError, OSError):
+                continue
+            for source in sources:
                 dataset_id = f"local:{source.bag_id}"
                 try:
                     storage_key(dataset_id)
@@ -656,8 +664,10 @@ def load_bundle(
     upload_dir: Path | None = None,
     local_roots: Sequence[Path] = (),
     allow_frozen_bundle: bool = False,
+    spec: dict[str, Any] | None = None,
 ) -> tuple[Path, dict]:
-    spec = resolve_specs(root, upload_dir=upload_dir, local_roots=local_roots).get(dataset_id)
+    if spec is None:
+        spec = resolve_specs(root, upload_dir=upload_dir, local_roots=local_roots).get(dataset_id)
     if spec is None:
         raise KeyError("Unknown investigation dataset")
     dataset_dir = _bundle_dir(output, dataset_id)
@@ -685,8 +695,18 @@ def load_bundle(
             raise ValueError("Evidence is stale; prepare this recording again")
         if _checked_source_digest(sources[0].path) != metadata["source_sha256"]:
             raise ValueError("Source bytes changed; prepare this recording again")
-    elif metadata.get("recipe_signature") != recipe_signature(root, spec):
-        raise ValueError("Evidence is stale; prepare this recording again")
+    else:
+        if metadata.get("recipe_signature") != recipe_signature(root, spec):
+            raise ValueError("Evidence is stale; prepare this recording again")
+        spec_input = spec.get("input")
+        if spec_input and metadata.get("source_input") != spec_input:
+            raise ValueError("Evidence source registration changed; prepare this recording again")
+        expected_sha = spec.get("recorded_sha256")
+        if expected_sha and metadata.get("source_sha256") != expected_sha:
+            raise ValueError("Evidence source checksum changed; prepare this recording again")
+        expected_bytes = spec.get("bytes")
+        if expected_bytes is not None and metadata.get("source_bytes") != expected_bytes:
+            raise ValueError("Evidence source size changed; prepare this recording again")
     if set(metadata.get("incident_artifacts", {})) != set(explanations.ARTIFACTS):
         raise ValueError("Incident evidence is not prepared; prepare this recording again")
     for name, expected in metadata["incident_artifacts"].items():
@@ -726,6 +746,7 @@ def collection(
                 upload_dir=upload_dir,
                 local_roots=local_roots,
                 allow_frozen_bundle=allow_frozen_bundle,
+                spec=spec,
             )
             row.update(
                 {

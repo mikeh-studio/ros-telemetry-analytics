@@ -43,8 +43,16 @@ def test_read_only_api_identity_and_interval_errors(tmp_path: Path, monkeypatch)
             async def call():
                 messages = []
 
+                received = False
+                disconnected = asyncio.Event()
+
                 async def receive():
-                    return {"type": "http.request", "body": b"", "more_body": False}
+                    nonlocal received
+                    if not received:
+                        received = True
+                        return {"type": "http.request", "body": b"", "more_body": False}
+                    await disconnected.wait()
+                    return {"type": "http.disconnect"}
 
                 async def send(message):
                     messages.append(message)
@@ -213,8 +221,16 @@ def test_router_forwards_upload_dir_and_dynamic_local_roots(tmp_path: Path, monk
         async def call():
             messages = []
 
+            received = False
+            disconnected = asyncio.Event()
+
             async def receive():
-                return {"type": "http.request", "body": b"", "more_body": False}
+                nonlocal received
+                if not received:
+                    received = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
 
             async def send(message):
                 messages.append(message)
@@ -371,8 +387,16 @@ def test_incident_clip_endpoint_exports_mcap_and_maps_errors(
         async def call():
             messages = []
 
+            received = False
+            disconnected = asyncio.Event()
+
             async def receive():
-                return {"type": "http.request", "body": b"", "more_body": False}
+                nonlocal received
+                if not received:
+                    received = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
 
             async def send(message):
                 messages.append(message)
@@ -538,8 +562,16 @@ def test_investigation_detail_reports_clip_export_availability(tmp_path: Path, m
         async def call():
             messages = []
 
+            received = False
+            disconnected = asyncio.Event()
+
             async def receive():
-                return {"type": "http.request", "body": b"", "more_body": False}
+                nonlocal received
+                if not received:
+                    received = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
 
             async def send(message):
                 messages.append(message)
@@ -658,8 +690,16 @@ def test_read_only_and_frozen_bundle_router_behavior(
         async def call():
             messages = []
 
+            received = False
+            disconnected = asyncio.Event()
+
             async def receive():
-                return {"type": "http.request", "body": b"", "more_body": False}
+                nonlocal received
+                if not received:
+                    received = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
 
             async def send(message):
                 messages.append(message)

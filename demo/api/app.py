@@ -60,6 +60,14 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
         "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
     ),
 )
+DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
+DOCS_CSP = (
+    "default-src 'self'; img-src 'self' data: https://fastapi.tiangolo.com; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "connect-src 'self'; font-src 'self' data: https://cdn.jsdelivr.net; "
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+)
 
 
 def public_demo_mode() -> bool:
@@ -285,11 +293,17 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        path = scope.get("path")
+        csp_override = DOCS_CSP if path in DOCS_PATHS else None
+
         async def send_with_headers(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 for name, value in SECURITY_HEADERS:
-                    headers.setdefault(name, value)
+                    if name == "Content-Security-Policy" and csp_override is not None:
+                        headers.setdefault(name, csp_override)
+                    else:
+                        headers.setdefault(name, value)
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
@@ -414,14 +428,14 @@ async def health() -> JSONResponse:
 
 @app.get("/api/runs/current/snapshot")
 async def snapshot(run_id: str | None = Query(default=None)) -> dict[str, Any]:
-    if workbench_mode() == "offline" and not STORE.database_path.exists():
+    if public_demo_mode() or (workbench_mode() == "offline" and not STORE.database_path.exists()):
         return STORE.empty_snapshot()
     return await asyncio.to_thread(STORE.snapshot, run_id)
 
 
 @app.get("/api/runs/current")
 async def current_run() -> dict[str, Any]:
-    if workbench_mode() == "offline" and not STORE.database_path.exists():
+    if public_demo_mode() or (workbench_mode() == "offline" and not STORE.database_path.exists()):
         current = STORE.empty_snapshot()
     else:
         current = await asyncio.to_thread(STORE.snapshot)
@@ -472,6 +486,7 @@ def _prepared_catalog(
             load_kwargs: dict[str, Any] = {
                 "upload_dir": upload_dir,
                 "local_roots": tuple(local_roots),
+                "spec": spec,
             }
             if allow_frozen_bundle:
                 load_kwargs["allow_frozen_bundle"] = True
@@ -683,6 +698,8 @@ def workbench_catalog(
                     load_kwargs["local_roots"] = tuple(local_roots)
                 if frozen_allowed:
                     load_kwargs["allow_frozen_bundle"] = True
+                if dataset.dataset_id in resolved_specs:
+                    load_kwargs["spec"] = resolved_specs[dataset.dataset_id]
                 _, metadata = recording_investigation.evidence.load_bundle(
                     ROOT, output, dataset.dataset_id, **load_kwargs
                 )

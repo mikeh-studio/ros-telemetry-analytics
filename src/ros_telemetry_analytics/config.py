@@ -112,14 +112,24 @@ def analytics_fingerprint(config: AnalyticsConfig) -> str:
 
 
 def _positive_number(value: Any, name: str) -> float:
-    number = float(value)
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be finite and greater than zero")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite and greater than zero") from exc
     if not math.isfinite(number) or number <= 0:
         raise ValueError(f"{name} must be finite and greater than zero")
     return number
 
 
 def _nonnegative_number(value: Any, name: str) -> float:
-    number = float(value)
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be finite and greater than or equal to zero")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite and greater than or equal to zero") from exc
     if not math.isfinite(number) or number < 0:
         raise ValueError(f"{name} must be finite and greater than or equal to zero")
     return number
@@ -141,8 +151,14 @@ def load_pipeline_config(
     with config_path.open("r", encoding="utf-8") as config_file:
         raw = yaml.safe_load(config_file) or {}
 
+    if not isinstance(raw, dict):
+        raise ValueError("pipeline configuration root must be a mapping")
     pipeline_raw = raw.get("pipeline", {})
+    if not isinstance(pipeline_raw, dict):
+        raise ValueError("pipeline configuration section must be a mapping")
     analytics_raw = raw.get("analytics", {})
+    if not isinstance(analytics_raw, dict):
+        raise ValueError("analytics configuration section must be a mapping")
     configured_project_root = pipeline_raw.get("project_root")
     base_dir = (
         _resolve_path(configured_project_root, config_path.parent)
@@ -159,25 +175,44 @@ def load_pipeline_config(
         base_dir,
     )
 
-    rate_rules = tuple(
-        RateRule(
-            pattern=str(item["pattern"]),
-            expected_rate_hz=_positive_number(item["expected_rate_hz"], "expected_rate_hz"),
+    expected_rates_raw = analytics_raw.get("expected_rates", [])
+    if not isinstance(expected_rates_raw, list):
+        raise ValueError("expected_rates must be a list of mappings")
+    rate_rules_list: list[RateRule] = []
+    for item in expected_rates_raw:
+        if not isinstance(item, dict):
+            raise ValueError("each expected_rates entry must be a mapping")
+        if "pattern" not in item or "expected_rate_hz" not in item:
+            raise ValueError("each expected_rates entry requires pattern and expected_rate_hz")
+        pattern = item["pattern"]
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError("expected_rates pattern must be a non-empty string")
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"invalid expected_rates pattern {pattern!r}: {exc}") from exc
+        rate_rules_list.append(
+            RateRule(
+                pattern=pattern,
+                expected_rate_hz=_positive_number(item["expected_rate_hz"], "expected_rate_hz"),
+            )
         )
-        for item in analytics_raw.get("expected_rates", [])
-    )
-    for rule in rate_rules:
-        re.compile(rule.pattern)
+    rate_rules = tuple(rate_rules_list)
 
-    continuity_patterns = tuple(
-        str(value)
-        for value in analytics_raw.get(
-            "continuity_topic_patterns",
-            AnalyticsConfig(rate_rules=()).continuity_topic_patterns,
-        )
+    continuity_raw = analytics_raw.get(
+        "continuity_topic_patterns",
+        AnalyticsConfig(rate_rules=()).continuity_topic_patterns,
     )
+    if isinstance(continuity_raw, str) or not isinstance(continuity_raw, (list, tuple)):
+        raise ValueError("continuity_topic_patterns must be a list of regular expressions")
+    if any(not isinstance(value, str) or not value for value in continuity_raw):
+        raise ValueError("continuity_topic_patterns entries must be non-empty strings")
+    continuity_patterns = tuple(continuity_raw)
     for pattern in continuity_patterns:
-        re.compile(pattern)
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"invalid continuity topic pattern {pattern!r}: {exc}") from exc
 
     relationship_rows = analytics_raw.get("topic_relationships", [])
     if not isinstance(relationship_rows, list):
@@ -367,7 +402,13 @@ def load_pipeline_config(
         ),
     )
 
-    batch_size = int(pipeline_raw.get("parquet_batch_size", 50_000))
+    raw_batch_size = pipeline_raw.get("parquet_batch_size", 50_000)
+    if isinstance(raw_batch_size, bool):
+        raise ValueError("parquet_batch_size must be at least one")
+    try:
+        batch_size = int(raw_batch_size)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("parquet_batch_size must be an integer at least one") from exc
     if batch_size < 1:
         raise ValueError("parquet_batch_size must be at least one")
 

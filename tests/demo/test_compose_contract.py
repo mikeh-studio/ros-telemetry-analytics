@@ -188,3 +188,37 @@ def test_ci_scripts_docs_and_hosted_dockerfile_match_compose_and_health_contract
     hosted_dockerfile = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
     assert "/api/health" in hosted_dockerfile
     assert "/healthz" not in hosted_dockerfile
+
+
+def test_hosted_build_ignores_and_dockerfile_allowlist_only_curated_investigations() -> None:
+    manifest = yaml.safe_load((ROOT / "configs/investigations.yaml").read_text(encoding="utf-8"))
+    curated_keys = sorted((manifest.get("datasets") or {}).keys())
+    assert curated_keys
+
+    for ignore_name in (".dockerignore", ".gcloudignore"):
+        lines = [
+            line.strip()
+            for line in (ROOT / ignore_name).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert "data/investigations/*" in lines
+        assert "data/investigations/.preparation*" not in lines
+        negations = [
+            line.removeprefix("!data/investigations/")
+            for line in lines
+            if line.startswith("!data/investigations/")
+        ]
+        assert sorted(negations) == curated_keys
+        # Wildcard ignore excludes private upload__/local__ bundles and preparation metadata.
+        for private_entry in ("upload__secret__abc123", "local__run__def456", ".preparation.json"):
+            assert f"!data/investigations/{private_entry}" not in lines
+
+    hosted_dockerfile = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
+    assert "configs/investigations.yaml" in hosted_dockerfile
+    assert "/app/data/investigations" in hosted_dockerfile
+    assert "Unexpected non-curated investigation entries" in hosted_dockerfile
+
+    gitignore_lines = [
+        line.strip() for line in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    ]
+    assert "data/uploads/" in gitignore_lines

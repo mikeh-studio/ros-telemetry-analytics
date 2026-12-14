@@ -12,15 +12,10 @@ export function remember(key, value) {
     /* Storage may be disabled. */
   }
 }
-export function resolveApiUrl(
-  env = import.meta.env,
-  location = typeof window !== "undefined" ? window.location : undefined,
-) {
+export function resolveApiUrl(env = import.meta.env) {
   if (env?.VITE_API_URL) return env.VITE_API_URL;
   if (env?.MODE === "test") return "http://localhost:8000";
-  if (location && (location.port === "3000" || location.port === "5173")) {
-    return "http://localhost:8000";
-  }
+  if (env?.DEV || env?.MODE === "development") return "http://localhost:8000";
   return "";
 }
 export const API_URL = resolveApiUrl();

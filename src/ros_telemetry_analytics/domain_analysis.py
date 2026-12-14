@@ -1355,12 +1355,30 @@ def _analyze_header_skew(
                 continue
             abs_skews_ms: list[float] = []
             skew_samples: list[tuple[int, float]] = []
-            for row in rows:
-                skew_ms = (row["timestamp_ns"] - row["source_timestamp_ns"]) / 1_000_000.0
-                abs_skew_ms = abs(skew_ms)
-                abs_skews_ms.append(abs_skew_ms)
-                if abs_skew_ms > config.header_skew_warn_ms:
-                    skew_samples.append((row["timestamp_ns"], abs_skew_ms))
+            if table_name == "transforms":
+                per_message: dict[tuple[Any, int], float] = {}
+                for row in rows:
+                    abs_skew_ms = abs(
+                        (row["timestamp_ns"] - row["source_timestamp_ns"]) / 1_000_000.0
+                    )
+                    msg_key = (row.get("sequence"), int(row["timestamp_ns"]))
+                    existing = per_message.get(msg_key)
+                    if existing is None or abs_skew_ms > existing:
+                        per_message[msg_key] = abs_skew_ms
+                for (_sequence, timestamp_ns), abs_skew_ms in sorted(
+                    per_message.items(),
+                    key=lambda item: (item[0][1], item[0][0] if item[0][0] is not None else -1),
+                ):
+                    abs_skews_ms.append(abs_skew_ms)
+                    if abs_skew_ms > config.header_skew_warn_ms:
+                        skew_samples.append((timestamp_ns, abs_skew_ms))
+            else:
+                for row in rows:
+                    skew_ms = (row["timestamp_ns"] - row["source_timestamp_ns"]) / 1_000_000.0
+                    abs_skew_ms = abs(skew_ms)
+                    abs_skews_ms.append(abs_skew_ms)
+                    if abs_skew_ms > config.header_skew_warn_ms:
+                        skew_samples.append((row["timestamp_ns"], abs_skew_ms))
             p95_abs_skew_ms = _quantile(abs_skews_ms, 0.95) or 0.0
             max_abs_skew_ms = max(abs_skews_ms)
             _metric(
@@ -1388,6 +1406,7 @@ def _analyze_header_skew(
             for start, end, maximum, count in _group_samples(
                 skew_samples, config.event_merge_gap_ns
             ):
+                noun = "message" if count == 1 else "messages"
                 _event(
                     events,
                     bag_id,
@@ -1400,7 +1419,7 @@ def _analyze_header_skew(
                     maximum,
                     config.header_skew_warn_ms,
                     "ms",
-                    f"{count} messages had header-to-receive timestamp skew exceeding "
+                    f"{count} {noun} had header-to-receive timestamp skew exceeding "
                     f"{config.header_skew_warn_ms:g} ms.",
                 )
 

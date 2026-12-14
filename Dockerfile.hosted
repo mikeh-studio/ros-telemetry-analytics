@@ -31,6 +31,7 @@ COPY scripts ./scripts
 COPY --from=web-builder /web/dist /app/demo/web/dist
 
 COPY --chown=workbench:workbench data/investigations ./data/investigations
+RUN python -c "from pathlib import Path; import yaml; allowed = set((yaml.safe_load(Path('/app/configs/investigations.yaml').read_text(encoding='utf-8')) or {}).get('datasets', {})); unexpected = sorted(p.name for p in Path('/app/data/investigations').iterdir() if p.name not in allowed); assert not unexpected, f'Unexpected non-curated investigation entries in hosted image: {unexpected}'"
 COPY --chown=workbench:workbench data/evaluations/latest ./data/evaluations/latest
 RUN mkdir -p /app/data/uploads /app/demo-state \
     && chown -R workbench:workbench /app/data /app/demo-state

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import heapq
 import io
 import math
 import re
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
+from mcap.reader import make_reader as make_mcap_reader
 from mcap.writer import Writer as McapWriter
 
 from ros_telemetry_analytics.discovery import discover_bags
@@ -126,6 +130,142 @@ def _safe_filename(stem: str, clip_start_ns: int, clip_end_ns: int) -> str:
     return f"{safe_stem}_clip_{clip_start_ns}_{clip_end_ns}.mcap"
 
 
+def _mcap_source_files(source_path: Path) -> list[Path]:
+    if source_path.is_file():
+        return [source_path]
+    resolved_dir = source_path.resolve()
+    metadata_path = source_path / "metadata.yaml"
+    if metadata_path.is_file():
+        try:
+            payload = yaml.safe_load(metadata_path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError):
+            payload = {}
+        if isinstance(payload, dict):
+            info = payload.get("rosbag2_bagfile_information")
+            rel_paths = info.get("relative_file_paths") if isinstance(info, dict) else None
+            if isinstance(rel_paths, list):
+                referenced: list[Path] = []
+                for rel in rel_paths:
+                    if not isinstance(rel, str) or not rel:
+                        continue
+                    candidate = (resolved_dir / rel).resolve()
+                    if (
+                        candidate.is_relative_to(resolved_dir)
+                        and candidate.is_file()
+                        and candidate.suffix.lower() == ".mcap"
+                    ):
+                        referenced.append(candidate)
+                if referenced:
+                    return referenced
+    return sorted(
+        (path for path in resolved_dir.rglob("*.mcap") if path.is_file()),
+        key=lambda path: str(path),
+    )
+
+
+def _export_mcap_direct(
+    source_path: Path,
+    writer: McapWriter,
+    *,
+    clip_start_ns: int,
+    clip_end_ns: int,
+    topics: set[str] | None,
+) -> tuple[int, set[str]]:
+    mcap_files = _mcap_source_files(source_path)
+    if not mcap_files:
+        writer.start(profile="ros2", library="ros-telemetry-analytics")
+        return 0, set()
+
+    schema_ids: dict[tuple[str, str, bytes], int] = {}
+    channel_ids: dict[tuple[int, str, int, str, tuple[tuple[str, str], ...]], int] = {}
+    exported_topics: set[str] = set()
+    message_count = 0
+
+    with ExitStack() as stack:
+        readers = []
+        profile = ""
+        for path in mcap_files:
+            stream = stack.enter_context(path.open("rb"))
+            reader = make_mcap_reader(stream)
+            if not profile:
+                header = reader.get_header()
+                profile = header.profile or ""
+            readers.append(reader)
+
+        writer.start(profile=profile or "ros2", library="ros-telemetry-analytics")
+
+        if topics is not None and len(topics) == 0:
+            return 0, set()
+
+        def _file_stream(file_idx: int, reader: Any):
+            for msg_idx, (schema, channel, message) in enumerate(
+                reader.iter_messages(
+                    topics=topics,
+                    start_time=clip_start_ns,
+                    end_time=clip_end_ns + 1,
+                    log_time_order=True,
+                )
+            ):
+                yield (int(message.log_time), file_idx, msg_idx, schema, channel, message)
+
+        if len(readers) == 1:
+            merged = _file_stream(0, readers[0])
+        else:
+            merged = heapq.merge(
+                *(_file_stream(idx, reader) for idx, reader in enumerate(readers)),
+                key=lambda item: (item[0], item[1], item[2]),
+            )
+
+        for log_time, _file_idx, _msg_idx, schema, channel, message in merged:
+            if log_time < clip_start_ns or log_time > clip_end_ns:
+                continue
+            if topics is not None and channel.topic not in topics:
+                continue
+            if schema is not None:
+                schema_data = bytes(schema.data)
+                schema_key = (schema.name, schema.encoding, schema_data)
+                schema_id = schema_ids.get(schema_key)
+                if schema_id is None:
+                    schema_id = writer.register_schema(
+                        name=schema.name,
+                        encoding=schema.encoding,
+                        data=schema_data,
+                    )
+                    schema_ids[schema_key] = schema_id
+            else:
+                schema_id = 0
+
+            metadata = {str(k): str(v) for k, v in (channel.metadata or {}).items()}
+            channel_key = (
+                int(channel.id),
+                channel.topic,
+                schema_id,
+                channel.message_encoding,
+                tuple(sorted(metadata.items())),
+            )
+            channel_id = channel_ids.get(channel_key)
+            if channel_id is None:
+                channel_id = writer.register_channel(
+                    topic=channel.topic,
+                    message_encoding=channel.message_encoding,
+                    schema_id=schema_id,
+                    metadata=metadata,
+                )
+                channel_ids[channel_key] = channel_id
+
+            writer.add_message(
+                channel_id=channel_id,
+                log_time=log_time,
+                data=bytes(message.data),
+                publish_time=int(message.publish_time),
+                sequence=int(message.sequence),
+            )
+            exported_topics.add(channel.topic)
+            message_count += 1
+
+    return message_count, exported_topics
+
+
 def export_incident_clip(
     source_path: Path,
     start_ns: int,
@@ -178,81 +318,90 @@ def export_incident_clip(
         raise ValueError(f"Expected exactly 1 ROS recording at {source_path}, found {len(sources)}")
     source = sources[0]
 
-    is_ros1 = source.format == "rosbag1"
-    profile = "ros1" if is_ros1 else "ros2"
-
     chunk_size = min(1024 * 1024, max(4096, max_bytes // 4))
     buffer = _BoundedBytesIO(max_bytes)
     writer = McapWriter(buffer, chunk_size=chunk_size)
-    writer.start(profile=profile, library="ros-telemetry-analytics")
 
-    schema_ids: dict[tuple[str, str, bytes], int] = {}
-    channel_ids: dict[tuple[Any, str, str, str, tuple[tuple[str, str], ...]], int] = {}
-    channel_sequences: dict[int, int] = {}
-    exported_topics: set[str] = set()
-    message_count = 0
+    if source.format == "rosbag2_mcap":
+        message_count, exported_topics = _export_mcap_direct(
+            source.path,
+            writer,
+            clip_start_ns=clip_start_ns,
+            clip_end_ns=clip_end_ns,
+            topics=topics,
+        )
+    else:
+        is_ros1 = source.format == "rosbag1"
+        profile = "ros1" if is_ros1 else "ros2"
+        writer.start(profile=profile, library="ros-telemetry-analytics")
 
-    with open_bag(source) as reader:
-        if topics is not None:
-            selected_connections = [conn for conn in reader.connections if conn.topic in topics]
-        else:
-            selected_connections = list(reader.connections)
+        schema_ids: dict[tuple[str, str, bytes], int] = {}
+        channel_ids: dict[tuple[Any, str, str, str, tuple[tuple[str, str], ...]], int] = {}
+        channel_sequences: dict[int, int] = {}
+        exported_topics = set()
+        message_count = 0
 
-        if selected_connections:
-            stream = reader.messages(
-                connections=selected_connections,
-                start=clip_start_ns,
-                stop=clip_end_ns + 1,
-            )
-            for connection, timestamp, rawdata in stream:
-                if timestamp < clip_start_ns or timestamp > clip_end_ns:
-                    continue
-                message_encoding = _message_encoding(connection, source.format)
-                metadata = _channel_metadata(connection, source.format)
-                channel_key = (
-                    getattr(connection, "id", None),
-                    connection.topic,
-                    connection.msgtype,
-                    message_encoding,
-                    tuple(sorted(metadata.items())),
+        with open_bag(source) as reader:
+            if topics is not None:
+                selected_connections = [conn for conn in reader.connections if conn.topic in topics]
+            else:
+                selected_connections = list(reader.connections)
+
+            if selected_connections:
+                stream = reader.messages(
+                    connections=selected_connections,
+                    start=clip_start_ns,
+                    stop=clip_end_ns + 1,
                 )
-                channel_id = channel_ids.get(channel_key)
-                if channel_id is None:
-                    schema_name, schema_encoding, schema_data = _resolve_schema(
-                        connection, reader, is_ros1=is_ros1
+                for connection, timestamp, rawdata in stream:
+                    if timestamp < clip_start_ns or timestamp > clip_end_ns:
+                        continue
+                    message_encoding = _message_encoding(connection, source.format)
+                    metadata = _channel_metadata(connection, source.format)
+                    channel_key = (
+                        getattr(connection, "id", None),
+                        connection.topic,
+                        connection.msgtype,
+                        message_encoding,
+                        tuple(sorted(metadata.items())),
                     )
-                    if schema_data:
-                        schema_key = (schema_name, schema_encoding, schema_data)
-                        schema_id = schema_ids.get(schema_key)
-                        if schema_id is None:
-                            schema_id = writer.register_schema(
-                                name=schema_name,
-                                encoding=schema_encoding,
-                                data=schema_data,
-                            )
-                            schema_ids[schema_key] = schema_id
-                    else:
-                        schema_id = 0
-                    channel_id = writer.register_channel(
-                        topic=connection.topic,
-                        message_encoding=message_encoding,
-                        schema_id=schema_id,
-                        metadata=metadata,
-                    )
-                    channel_ids[channel_key] = channel_id
-                    channel_sequences[channel_id] = 0
+                    channel_id = channel_ids.get(channel_key)
+                    if channel_id is None:
+                        schema_name, schema_encoding, schema_data = _resolve_schema(
+                            connection, reader, is_ros1=is_ros1
+                        )
+                        if schema_data:
+                            schema_key = (schema_name, schema_encoding, schema_data)
+                            schema_id = schema_ids.get(schema_key)
+                            if schema_id is None:
+                                schema_id = writer.register_schema(
+                                    name=schema_name,
+                                    encoding=schema_encoding,
+                                    data=schema_data,
+                                )
+                                schema_ids[schema_key] = schema_id
+                        else:
+                            schema_id = 0
+                        channel_id = writer.register_channel(
+                            topic=connection.topic,
+                            message_encoding=message_encoding,
+                            schema_id=schema_id,
+                            metadata=metadata,
+                        )
+                        channel_ids[channel_key] = channel_id
+                        channel_sequences[channel_id] = 0
 
-                payload = bytes(rawdata)
-                writer.add_message(
-                    channel_id=channel_id,
-                    log_time=int(timestamp),
-                    data=payload,
-                    publish_time=int(timestamp),
-                    sequence=channel_sequences[channel_id],
-                )
-                channel_sequences[channel_id] += 1
-                exported_topics.add(connection.topic)
-                message_count += 1
+                    payload = bytes(rawdata)
+                    writer.add_message(
+                        channel_id=channel_id,
+                        log_time=int(timestamp),
+                        data=payload,
+                        publish_time=int(timestamp),
+                        sequence=channel_sequences[channel_id],
+                    )
+                    channel_sequences[channel_id] += 1
+                    exported_topics.add(connection.topic)
+                    message_count += 1
 
     writer.finish()
     data = buffer.getvalue()

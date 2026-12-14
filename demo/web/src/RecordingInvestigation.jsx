@@ -402,10 +402,12 @@ export default function RecordingInvestigation({
   useEffect(() => {
     if (!active || !selected) return;
     if (recordingStatus === "not_analyzed" && refresh === 0) {
+      resetEvidence();
       setNotAnalyzed(true);
       return;
     }
     if (recordingStatus === "stale" && refresh === 0) {
+      resetEvidence();
       return;
     }
     const controller = new AbortController();

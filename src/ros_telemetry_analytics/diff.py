@@ -104,6 +104,13 @@ def _load_analyzed_directory(directory: Path, role: str, input_kind: str) -> _Re
         raise ValueError(f"{role} summary.json is unreadable or invalid JSON: {exc}") from exc
     if not isinstance(summary, dict):
         raise ValueError(f"{role} summary.json must be a JSON object")
+    pipeline_status = summary.get("pipeline_status")
+    if pipeline_status is not None and (
+        not isinstance(pipeline_status, str) or pipeline_status.lower() != "success"
+    ):
+        raise ValueError(
+            f"{role} summary.json reports non-success pipeline_status: {pipeline_status!r}"
+        )
 
     topic_health = _read_parquet_rows(
         directory / "topic_health.parquet",
@@ -138,6 +145,67 @@ def _load_analyzed_directory(directory: Path, role: str, input_kind: str) -> _Re
         {"topic", "event_type", "severity"},
         f"{role} anomaly_events.parquet",
     )
+
+    bag_ids: set[str] = set()
+    summary_bag_id = summary.get("bag_id")
+    if summary_bag_id is not None:
+        bag_ids.add(str(summary_bag_id))
+    for table_rows in (topic_health, domain_metrics, anomaly_events):
+        for row in table_rows:
+            row_bag_id = row.get("bag_id")
+            if row_bag_id is not None:
+                bag_ids.add(str(row_bag_id))
+    if len(bag_ids) > 1:
+        raise ValueError(
+            f"{role} analyzed directory has inconsistent bag_id values: {sorted(bag_ids)}"
+        )
+
+    total_topic_messages = 0
+    for row in topic_health:
+        raw_count = row.get("message_count")
+        if raw_count is None:
+            count = 0
+        elif isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
+            raise ValueError(
+                f"{role} topic_health.parquet has invalid message_count for topic "
+                f"{row.get('topic')!r}: {raw_count!r}"
+            )
+        else:
+            count = raw_count
+        total_topic_messages += count
+
+    if "message_count" in summary:
+        summary_message_count = summary["message_count"]
+        if (
+            isinstance(summary_message_count, bool)
+            or not isinstance(summary_message_count, int)
+            or summary_message_count < 0
+        ):
+            raise ValueError(
+                f"{role} summary.json has invalid message_count: {summary_message_count!r}"
+            )
+        if summary_message_count != total_topic_messages:
+            raise ValueError(
+                f"{role} summary.json message_count ({summary_message_count}) does not match "
+                f"topic_health.parquet total ({total_topic_messages})"
+            )
+
+    if "topic_count" in summary:
+        summary_topic_count = summary["topic_count"]
+        if (
+            isinstance(summary_topic_count, bool)
+            or not isinstance(summary_topic_count, int)
+            or summary_topic_count < 0
+        ):
+            raise ValueError(
+                f"{role} summary.json has invalid topic_count: {summary_topic_count!r}"
+            )
+        if summary_topic_count != len(topic_health):
+            raise ValueError(
+                f"{role} summary.json topic_count ({summary_topic_count}) does not match "
+                f"topic_health.parquet row count ({len(topic_health)})"
+            )
+
     return _RecordingArtifacts(
         path=directory.resolve(),
         input_kind=input_kind,
@@ -295,12 +363,19 @@ def compare_recordings(
         if _status_degraded(b_status, c_status):
             topic_reasons.append(f"status degraded ({b_status} -> {c_status})")
 
-        if b_rate is not None and b_rate > 0.0 and c_rate is not None:
-            drop_ratio = (b_rate - c_rate) / b_rate
-            if drop_ratio > rate_drop_ratio_warn:
+        if b_rate is not None and b_rate > 0.0:
+            if c_rate is None:
+                candidate_count = int(c_row.get("message_count") or 0)
                 topic_reasons.append(
-                    f"rate dropped {drop_ratio * 100:.1f}% ({b_rate:.2f} -> {c_rate:.2f} Hz)"
+                    f"rate became unmeasurable ({b_rate:.2f} Hz -> unavailable; "
+                    f"candidate message_count={candidate_count})"
                 )
+            else:
+                drop_ratio = (b_rate - c_rate) / b_rate
+                if drop_ratio > rate_drop_ratio_warn:
+                    topic_reasons.append(
+                        f"rate dropped {drop_ratio * 100:.1f}% ({b_rate:.2f} -> {c_rate:.2f} Hz)"
+                    )
 
         if (
             b_gap_ms is not None

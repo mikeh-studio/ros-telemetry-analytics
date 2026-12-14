@@ -401,3 +401,92 @@ def test_cli_diff_exit_codes_and_flag_forwarding(tmp_path: Path, monkeypatch, ca
     yaml_payload = json.loads(capsys.readouterr().out)
     assert yaml_payload["status"] == "INVALID"
     assert "malformed config yaml" in yaml_payload["reasons"][0]
+
+
+def test_cli_diff_returns_invalid_for_malformed_config_files(
+    tmp_path: Path, write_serialized_bag, capsys
+) -> None:
+    from rosbags.rosbag2 import StoragePlugin
+    from rosbags.typesys import Stores, get_typestore
+
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    StringMsg = typestore.types["std_msgs/msg/String"]
+    bag_a = write_serialized_bag(
+        tmp_path / "bag_a",
+        [("/chatter", StringMsg(data="hi"), 1_000_000_000)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    bag_b = write_serialized_bag(
+        tmp_path / "bag_b",
+        [("/chatter", StringMsg(data="hi"), 1_000_000_000)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+
+    missing_rate_cfg = tmp_path / "missing_rate.yaml"
+    missing_rate_cfg.write_text(
+        "analytics:\n  expected_rates:\n    - pattern: ^/chatter$\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "diff",
+                "--baseline",
+                str(bag_a),
+                "--candidate",
+                str(bag_b),
+                "--config",
+                str(missing_rate_cfg),
+            ]
+        )
+        == 2
+    )
+    payload_missing = json.loads(capsys.readouterr().out)
+    assert payload_missing["status"] == "INVALID"
+    assert "expected_rate_hz" in payload_missing["reasons"][0]
+
+    bad_regex_cfg = tmp_path / "bad_regex.yaml"
+    bad_regex_cfg.write_text(
+        "analytics:\n  expected_rates:\n    - pattern: '[unclosed'\n      expected_rate_hz: 10\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "diff",
+                "--baseline",
+                str(bag_a),
+                "--candidate",
+                str(bag_b),
+                "--config",
+                str(bad_regex_cfg),
+            ]
+        )
+        == 2
+    )
+    payload_regex = json.loads(capsys.readouterr().out)
+    assert payload_regex["status"] == "INVALID"
+    assert "expected_rates pattern" in payload_regex["reasons"][0]
+
+    null_threshold_cfg = tmp_path / "null_threshold.yaml"
+    null_threshold_cfg.write_text(
+        "analytics:\n  gap_threshold_multiplier: null\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "diff",
+                "--baseline",
+                str(bag_a),
+                "--candidate",
+                str(bag_b),
+                "--config",
+                str(null_threshold_cfg),
+            ]
+        )
+        == 2
+    )
+    payload_null = json.loads(capsys.readouterr().out)
+    assert payload_null["status"] == "INVALID"
+    assert "gap_threshold_multiplier" in payload_null["reasons"][0]

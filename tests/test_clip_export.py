@@ -353,3 +353,111 @@ def test_export_incident_clip_synthesizes_missing_schema_handles_idl_and_preserv
     assert len(summary.channels) == 2
     caller_ids = {ch.metadata.get("callerid") for ch in summary.channels.values()}
     assert caller_ids == {"/pub_a", "/pub_b"}
+
+
+def test_export_incident_clip_preserves_mcap_publish_time_and_sequence(tmp_path: Path) -> None:
+    import yaml
+    from mcap.writer import Writer as McapWriter
+
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    StringMsg = typestore.types["std_msgs/msg/String"]
+    payload_a = bytes(typestore.serialize_cdr(StringMsg(data="msg-100"), "std_msgs/msg/String"))
+    payload_b = bytes(typestore.serialize_cdr(StringMsg(data="msg-200"), "std_msgs/msg/String"))
+    base_ns = 50_000_000_000
+
+    # 1. Standalone .mcap file with distinct publish_time and non-zero sequence number
+    single_mcap = tmp_path / "custom_seq.mcap"
+    with single_mcap.open("wb") as stream:
+        writer = McapWriter(stream)
+        writer.start(profile="ros2", library="test-writer")
+        schema_id = writer.register_schema(
+            name="std_msgs/msg/String",
+            encoding="ros2msg",
+            data=b"string data\n",
+        )
+        channel_id = writer.register_channel(
+            topic="/chatter",
+            message_encoding="cdr",
+            schema_id=schema_id,
+            metadata={"offered_qos_profiles": "reliable"},
+        )
+        writer.add_message(
+            channel_id=channel_id,
+            log_time=base_ns,
+            data=payload_a,
+            publish_time=base_ns - 3000,
+            sequence=100,
+        )
+        writer.add_message(
+            channel_id=channel_id,
+            log_time=base_ns + 5_000_000_000,
+            data=payload_b,
+            publish_time=base_ns + 5_000_000_000 - 4000,
+            sequence=200,
+        )
+        writer.finish()
+
+    clip = export_incident_clip(single_mcap, start_ns=base_ns, end_ns=base_ns, pad_s=0.0)
+    assert clip.message_count == 1
+    assert clip.topic_count == 1
+    records = list(make_reader(io.BytesIO(clip.data)).iter_messages())
+    assert len(records) == 1
+    schema, channel, message = records[0]
+    assert schema is not None and schema.name == "std_msgs/msg/String"
+    assert channel.metadata == {"offered_qos_profiles": "reliable"}
+    assert message.log_time == base_ns
+    assert message.publish_time == base_ns - 3000
+    assert message.sequence == 100
+
+    # 2. ROS 2 MCAP directory with multiple split files merged in monotonic log_time order
+    bag_dir = tmp_path / "split_mcap_bag"
+    bag_dir.mkdir()
+    part_a = bag_dir / "split_mcap_bag_0.mcap"
+    part_b = bag_dir / "split_mcap_bag_1.mcap"
+    for part, log_t, pub_t, seq, data in (
+        (part_a, base_ns + 2_000, base_ns - 1_000, 102, payload_b),
+        (part_b, base_ns, base_ns - 3_000, 100, payload_a),
+    ):
+        with part.open("wb") as stream:
+            writer = McapWriter(stream)
+            writer.start(profile="ros2", library="test-writer")
+            sid = writer.register_schema(
+                name="std_msgs/msg/String",
+                encoding="ros2msg",
+                data=b"string data\n",
+            )
+            cid = writer.register_channel(
+                topic="/chatter",
+                message_encoding="cdr",
+                schema_id=sid,
+                metadata={"offered_qos_profiles": "reliable"},
+            )
+            writer.add_message(
+                channel_id=cid,
+                log_time=log_t,
+                data=data,
+                publish_time=pub_t,
+                sequence=seq,
+            )
+            writer.finish()
+
+    (bag_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "relative_file_paths": [part_a.name, part_b.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dir_clip = export_incident_clip(bag_dir, start_ns=base_ns, end_ns=base_ns + 10_000, pad_s=0.0)
+    assert dir_clip.message_count == 2
+    dir_records = list(make_reader(io.BytesIO(dir_clip.data)).iter_messages())
+    assert [(m.log_time, m.publish_time, m.sequence) for _, _, m in dir_records] == [
+        (base_ns, base_ns - 3_000, 100),
+        (base_ns + 2_000, base_ns - 1_000, 102),
+    ]

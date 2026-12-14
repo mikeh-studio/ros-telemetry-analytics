@@ -500,3 +500,109 @@ def test_render_diff_markdown_keeps_code_spans_clean_and_escapes_table_pipes() -
     assert r"\_" not in md.split("## Summary")[0]
     assert "`/sensor/scan_2d\\|pipe break`" in md
     assert "``/imu/data_raw`tick``" in md
+
+
+def test_compare_rejects_inconsistent_analyzed_artifacts(tmp_path: Path) -> None:
+    topics = [
+        {
+            "topic": "/odom",
+            "message_count": 50,
+            "mean_rate_hz": 50.0,
+            "max_inter_message_gap_s": 0.02,
+            "status": "ok",
+        }
+    ]
+    valid = _write_analyzed_dir(tmp_path / "valid", bag_id="bag_ok", topics=topics)
+
+    # 1. Failed pipeline_status
+    failed_dir = _write_analyzed_dir(tmp_path / "failed", bag_id="bag_bad", topics=topics)
+    summary = json.loads((failed_dir / "summary.json").read_text(encoding="utf-8"))
+    summary["pipeline_status"] = "failed"
+    (failed_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    with pytest.raises(ValueError, match="pipeline_status"):
+        compare_recordings(valid, failed_dir)
+
+    # 2. Mismatched bag_id between summary.json and Parquet rows
+    mismatch_bag_dir = _write_analyzed_dir(tmp_path / "mismatch_bag", bag_id="bag_a", topics=topics)
+    summary = json.loads((mismatch_bag_dir / "summary.json").read_text(encoding="utf-8"))
+    summary["bag_id"] = "bag_b"
+    (mismatch_bag_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    with pytest.raises(ValueError, match="bag_id"):
+        compare_recordings(valid, mismatch_bag_dir)
+
+    # 3. Mismatched message_count
+    mismatch_msg_dir = _write_analyzed_dir(
+        tmp_path / "mismatch_msg", bag_id="bag_msg", topics=topics
+    )
+    summary = json.loads((mismatch_msg_dir / "summary.json").read_text(encoding="utf-8"))
+    summary["message_count"] = 999
+    (mismatch_msg_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    with pytest.raises(ValueError, match="message_count"):
+        compare_recordings(valid, mismatch_msg_dir)
+
+    # 4. Mismatched topic_count
+    mismatch_topic_dir = _write_analyzed_dir(
+        tmp_path / "mismatch_topic", bag_id="bag_topic", topics=topics
+    )
+    summary = json.loads((mismatch_topic_dir / "summary.json").read_text(encoding="utf-8"))
+    summary["topic_count"] = 3
+    (mismatch_topic_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    with pytest.raises(ValueError, match="topic_count"):
+        compare_recordings(valid, mismatch_topic_dir)
+
+    # 5. Negative message_count in topic_health.parquet
+    neg_dir = _write_analyzed_dir(
+        tmp_path / "neg_msg",
+        bag_id="bag_neg",
+        topics=[
+            {
+                "topic": "/odom",
+                "message_count": -1,
+                "mean_rate_hz": None,
+                "max_inter_message_gap_s": None,
+                "status": "error",
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="invalid message_count"):
+        compare_recordings(valid, neg_dir)
+
+
+def test_compare_detects_loss_of_previously_measurable_topic_rate(tmp_path: Path) -> None:
+    base = _write_analyzed_dir(
+        tmp_path / "base_warn",
+        bag_id="base",
+        topics=[
+            {
+                "topic": "/odom",
+                "message_count": 50,
+                "mean_rate_hz": 10.0,
+                "max_inter_message_gap_s": 0.12,
+                "status": "warn",
+            }
+        ],
+    )
+    cand = _write_analyzed_dir(
+        tmp_path / "cand_single",
+        bag_id="cand",
+        topics=[
+            {
+                "topic": "/odom",
+                "message_count": 1,
+                "mean_rate_hz": None,
+                "max_inter_message_gap_s": None,
+                "status": "warn",
+            }
+        ],
+    )
+
+    result = compare_recordings(base, cand)
+    assert result["status"] == "REGRESSION"
+    assert result["counts"]["regressed_topics"] == 1
+    matched = result["topics"]["matched"][0]
+    assert matched["topic"] == "/odom"
+    assert matched["regressed"] is True
+    assert matched["candidate_rate_hz"] is None
+    assert any("rate became unmeasurable" in reason for reason in matched["reasons"])
+    assert any("candidate message_count=1" in reason for reason in matched["reasons"])
+    _validator().validate(result)

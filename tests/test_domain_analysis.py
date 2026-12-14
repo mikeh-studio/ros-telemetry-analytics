@@ -539,3 +539,48 @@ def test_header_receive_skew_excludes_tf_static_latched_transforms(tmp_path: Pat
     skew_events = events.filter(pl.col("event_type") == "header_stamp_skew")
     assert skew_events.height == 1
     assert skew_events.item(0, "topic") == "/tf"
+
+
+def test_header_receive_skew_counts_tf_messages_not_individual_transforms(tmp_path: Path) -> None:
+    import pytest
+
+    bag_id = "tf-multi-transform-bag"
+    run_dir = tmp_path / "run_tf_multi"
+    records = {
+        "transforms": [
+            {
+                "bag_id": bag_id,
+                "sequence": 1,
+                "topic": "/tf",
+                "timestamp_ns": 5_000_000_000,
+                "source_timestamp_ns": 4_000_000_000 - idx * 50_000_000,
+                "frame_id": "odom",
+                "child_frame_id": f"link_{idx}",
+                "translation_x": float(idx),
+                "translation_y": 0.0,
+                "translation_z": 0.0,
+            }
+            for idx in range(4)
+        ]
+    }
+    _write_records(run_dir, records)
+
+    metrics, events, _summary = run_domain_analysis(
+        run_dir, DomainAnalyticsConfig(header_skew_warn_ms=500.0)
+    )
+
+    skew_events = events.filter(pl.col("event_type") == "header_stamp_skew")
+    assert skew_events.height == 1
+    row = skew_events.row(0, named=True)
+    assert row["topic"] == "/tf"
+    assert row["observed_value"] == pytest.approx(1150.0)
+    assert row["detail"].startswith("1 message had header-to-receive timestamp skew exceeding")
+
+    max_metric = metrics.filter(
+        (pl.col("topic") == "/tf") & (pl.col("metric") == "header_receive_skew_max_abs_ms")
+    ).row(0, named=True)
+    assert max_metric["value"] == pytest.approx(1150.0)
+    p95_metric = metrics.filter(
+        (pl.col("topic") == "/tf") & (pl.col("metric") == "header_receive_skew_p95_ms")
+    ).row(0, named=True)
+    assert p95_metric["value"] == pytest.approx(1150.0)

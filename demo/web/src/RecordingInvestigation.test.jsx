@@ -323,8 +323,8 @@ function mockPagedRecording() {
     if (url.includes("/incidents?"))
       return response({
         analysis_id: m.analysis_id,
-        total_count: 1,
-        incidents: [pagedIncident(m.analysis_id)],
+        total_count: m.incident_count,
+        incidents: m.incident_count ? [pagedIncident(m.analysis_id)] : [],
       });
     if (url.includes("/interval?"))
       return response({
@@ -459,6 +459,92 @@ it("removes retained evidence if revalidation reports it stale", async () => {
     "Evidence is stale",
   );
   expect(screen.queryByRole("slider")).not.toBeInTheDocument();
+});
+
+it("clears displayed evidence and shows the stale callout when recordingStatus becomes stale", async () => {
+  mockPagedRecording();
+  const { rerender } = render(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      recordingStatus="ready"
+    />,
+  );
+  expect(
+    await screen.findByRole("slider", { name: "Recorded time cursor" }),
+  ).toBeVisible();
+  expect(
+    await screen.findByRole("article", { name: "Incident explanation" }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: /Paged image warning/ }),
+  ).toBeVisible();
+
+  rerender(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      recordingStatus="stale"
+    />,
+  );
+
+  expect(
+    await screen.findByRole("button", { name: "Refresh analysis" }),
+  ).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Evidence needs refreshing",
+  );
+  expect(screen.queryByRole("slider")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /Paged image warning/ }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("article", { name: "Incident explanation" }),
+  ).not.toBeInTheDocument();
+});
+
+it("clears displayed evidence and shows Analyze recording CTA when recordingStatus becomes not_analyzed", async () => {
+  mockPagedRecording();
+  const { rerender } = render(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      recordingStatus="ready"
+    />,
+  );
+  expect(
+    await screen.findByRole("slider", { name: "Recorded time cursor" }),
+  ).toBeVisible();
+  expect(
+    await screen.findByRole("article", { name: "Incident explanation" }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: /Paged image warning/ }),
+  ).toBeVisible();
+
+  rerender(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      recordingStatus="not_analyzed"
+    />,
+  );
+
+  expect(
+    await screen.findByRole("button", { name: "Analyze recording" }),
+  ).toBeVisible();
+  expect(screen.getByText("Recording not analyzed yet")).toBeVisible();
+  expect(screen.queryByRole("slider")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /Paged image warning/ }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("article", { name: "Incident explanation" }),
+  ).not.toBeInTheDocument();
 });
 
 it("shows a clean Analyze recording CTA for a not_analyzed dataset and loads evidence on completion", async () => {

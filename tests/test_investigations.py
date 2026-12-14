@@ -579,3 +579,80 @@ def test_build_bundle_rejects_empty_bag_and_double_dot_local_slug_is_valid(
     (discovered,) = discover_bags([dotted])
     assert ".." not in discovered.bag_id
     assert evidence.storage_key(f"local:{discovered.bag_id}").startswith("local__")
+
+
+def test_frozen_bundle_rejects_mutated_source_registration_checksum_and_size(prepared) -> None:
+    root, output, metadata, source = prepared
+    manifest_path = root / "configs/investigations.yaml"
+    original_manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    source.unlink()
+
+    # Baseline frozen load succeeds with matching spec.
+    _, loaded = evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    assert loaded["analysis_id"] == metadata["analysis_id"]
+
+    # 1. Mutating spec["input"] rejects the frozen bundle.
+    mutated_input = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    mutated_input["datasets"]["test"]["input"] = "recording/different.mcap"
+    manifest_path.write_text(yaml.safe_dump(mutated_input), encoding="utf-8")
+    with pytest.raises(ValueError, match="source registration changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+
+    # 2. Mutating spec["recorded_sha256"] rejects the frozen bundle.
+    mutated_sha = yaml.safe_load(yaml.safe_dump(original_manifest))
+    mutated_sha["datasets"]["test"]["recorded_sha256"] = "0" * 64
+    manifest_path.write_text(yaml.safe_dump(mutated_sha), encoding="utf-8")
+    with pytest.raises(ValueError, match="source checksum changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+
+    # 3. Mutating spec["bytes"] rejects the frozen bundle.
+    mutated_bytes = yaml.safe_load(yaml.safe_dump(original_manifest))
+    mutated_bytes["datasets"]["test"]["bytes"] = int(metadata["source_bytes"]) + 1
+    manifest_path.write_text(yaml.safe_dump(mutated_bytes), encoding="utf-8")
+    with pytest.raises(ValueError, match="source size changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+
+    # Restoring matching checksum and size passes again.
+    restored = yaml.safe_load(yaml.safe_dump(original_manifest))
+    restored["datasets"]["test"]["recorded_sha256"] = metadata["source_sha256"]
+    restored["datasets"]["test"]["bytes"] = metadata["source_bytes"]
+    manifest_path.write_text(yaml.safe_dump(restored), encoding="utf-8")
+    _, reloaded = evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    assert reloaded["analysis_id"] == metadata["analysis_id"]
+
+
+def test_collection_resolves_specs_once_and_skips_unsupported_local_files(
+    tmp_path: Path, monkeypatch, write_serialized_bag
+) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    local_dir = tmp_path / "local_bags"
+    local_dir.mkdir()
+    for name in ("run_a", "run_b", "run_c"):
+        write_serialized_bag(
+            local_dir / name,
+            [("/camera", image(i), i * 1_000_000_000) for i in range(2)],
+            storage_plugin=StoragePlugin.MCAP,
+        )
+    notes_file = tmp_path / "README.txt"
+    notes_file.write_text("not a ros bag", encoding="utf-8")
+    missing_path = tmp_path / "does_not_exist.mcap"
+
+    # Passing unsupported .txt and missing paths alongside valid bag root returns only valid bags.
+    specs = evidence.resolve_specs(root, local_roots=(notes_file, missing_path, local_dir))
+    local_ids = sorted(key for key in specs if key.startswith("local:"))
+    assert len(local_ids) == 3
+
+    # collection() should call resolve_specs() exactly once (not once per dataset).
+    resolve_calls = 0
+    original_resolve_specs = evidence.resolve_specs
+
+    def counting_resolve_specs(*args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return original_resolve_specs(*args, **kwargs)
+
+    monkeypatch.setattr(evidence, "resolve_specs", counting_resolve_specs)
+    result = evidence.collection(root, tmp_path / "evidence", local_roots=(notes_file, local_dir))
+    assert len(result["datasets"]) == 3
+    assert resolve_calls == 1

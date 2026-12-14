@@ -732,7 +732,7 @@ def test_datasets_endpoint_loads_each_bundle_at_most_once_and_exposes_dynamic_st
     load_counts: dict[str, int] = {}
 
     def fake_load_bundle(
-        root, output, dataset_id, analysis_id=None, *, upload_dir=None, local_roots=()
+        root, output, dataset_id, analysis_id=None, *, upload_dir=None, local_roots=(), spec=None
     ):
         load_counts[dataset_id] = load_counts.get(dataset_id, 0) + 1
         if dataset_id not in built:
@@ -801,8 +801,16 @@ def test_static_ui_mount_serves_spa_without_shadowing_api(tmp_path) -> None:
         async def call():
             messages = []
 
+            received = False
+            disconnected = asyncio.Event()
+
             async def receive():
-                return {"type": "http.request", "body": b"", "more_body": False}
+                nonlocal received
+                if not received:
+                    received = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
 
             async def send(message):
                 messages.append(message)
@@ -1063,8 +1071,16 @@ def test_public_demo_mode_enforces_read_only_catalog_defaults_and_security_heade
     async def get_health() -> tuple[int, dict[str, str], dict]:
         messages = []
 
+        received = False
+        disconnected = asyncio.Event()
+
         async def receive():
-            return {"type": "http.request", "body": b"", "more_body": False}
+            nonlocal received
+            if not received:
+                received = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
 
         async def send(message):
             messages.append(message)
@@ -1324,3 +1340,134 @@ def test_offline_sse_returns_409_projection_store_is_lazy_and_cors_exposes_clip_
         "X-Clip-End-Ns",
         "X-Clip-Message-Count",
     } <= exposed
+
+
+def test_public_demo_isolates_replay_reads_from_persisted_sqlite_store(
+    tmp_path, monkeypatch
+) -> None:
+    from demo.api.store import ProjectionStore
+
+    db_path = tmp_path / "projection.db"
+    populated_store = ProjectionStore(db_path, tmp_path / "demo_out")
+    populated_store.project(
+        stream_kind="metric",
+        payload={
+            "metric_id": "run-status-1",
+            "revision": 1,
+            "run_id": "private-run-1",
+            "metric_type": "run_status",
+            "stream_timestamp_ms": 1_000,
+            "payload": {"status": "running", "dataset_id": "upload:private.mcap"},
+        },
+        kafka_topic="telemetry.metrics.v1",
+        kafka_partition=0,
+        kafka_offset=0,
+    )
+    assert db_path.exists()
+    assert populated_store.snapshot()["run_id"] == "private-run-1"
+
+    monkeypatch.setattr(api_module, "STORE", populated_store)
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "1")
+    monkeypatch.setenv("WORKBENCH_MODE", "streaming")
+
+    snap = asyncio.run(api_module.snapshot(run_id=None))
+    assert snap == populated_store.empty_snapshot()
+    assert snap["run_id"] is None
+
+    current = asyncio.run(api_module.current_run())
+    assert current["run_id"] is None
+    assert current["run"] is None
+
+    # Non-public offline mode continues to read an existing persisted DB.
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "0")
+    monkeypatch.setenv("WORKBENCH_MODE", "offline")
+    assert asyncio.run(api_module.snapshot(run_id=None))["run_id"] == "private-run-1"
+    assert asyncio.run(api_module.current_run())["run_id"] == "private-run-1"
+
+
+def test_security_headers_allow_docs_csp_on_docs_routes_and_keep_strict_csp_elsewhere() -> None:
+    async def get_headers(path: str) -> tuple[int, dict[str, str]]:
+        messages = []
+        received = False
+        disconnected = asyncio.Event()
+
+        async def receive():
+            nonlocal received
+            if not received:
+                received = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            messages.append(message)
+
+        await app(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": [],
+                "client": ("test", 123),
+                "server": ("test", 80),
+                "root_path": "",
+            },
+            receive,
+            send,
+        )
+        headers = {
+            key.decode("latin1").lower(): value.decode("latin1")
+            for key, value in messages[0].get("headers", [])
+        }
+        return messages[0]["status"], headers
+
+    docs_status, docs_headers = asyncio.run(get_headers("/docs"))
+    assert docs_status == 200
+    assert "https://cdn.jsdelivr.net" in docs_headers["content-security-policy"]
+    assert (
+        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net"
+        in docs_headers["content-security-policy"]
+    )
+    assert "https://fastapi.tiangolo.com" in docs_headers["content-security-policy"]
+
+    health_status, health_headers = asyncio.run(get_headers("/api/health"))
+    assert health_status in {200, 503}
+    assert "script-src 'self';" in health_headers["content-security-policy"]
+    assert "https://cdn.jsdelivr.net" not in health_headers["content-security-policy"]
+
+    root_status, root_headers = asyncio.run(get_headers("/"))
+    assert root_status in {200, 404}
+    assert "script-src 'self';" in root_headers["content-security-policy"]
+    assert "https://cdn.jsdelivr.net" not in root_headers["content-security-policy"]
+
+
+def test_prepared_catalog_resolves_specs_once_across_multiple_local_bags(
+    tmp_path, monkeypatch
+) -> None:
+    local_dir = tmp_path / "local_bags"
+    local_dir.mkdir()
+    for name in ("a.mcap", "b.mcap", "c.mcap"):
+        (local_dir / name).write_bytes(b"placeholder")
+
+    resolve_calls = 0
+    original_resolve_specs = api_module.recording_investigation.evidence.resolve_specs
+
+    def counting_resolve_specs(*args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return original_resolve_specs(*args, **kwargs)
+
+    monkeypatch.setattr(
+        api_module.recording_investigation.evidence, "resolve_specs", counting_resolve_specs
+    )
+
+    records, specs = api_module._prepared_catalog(
+        tmp_path, tmp_path / "investigations", local_roots=(local_dir,)
+    )
+    assert len(records) == 3
+    assert len(specs) == 3
+    assert resolve_calls == 1

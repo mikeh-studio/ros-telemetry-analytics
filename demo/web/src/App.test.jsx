@@ -1916,12 +1916,17 @@ describe("ROS Workbench", () => {
     expect(resolveApiUrl({ MODE: "test" }, { port: "8000" })).toBe(
       "http://localhost:8000",
     );
+    expect(resolveApiUrl({ DEV: true }, { port: "8000" })).toBe(
+      "http://localhost:8000",
+    );
     expect(resolveApiUrl({ MODE: "development" }, { port: "3000" })).toBe(
       "http://localhost:8000",
     );
     expect(resolveApiUrl({ MODE: "development" }, { port: "5173" })).toBe(
       "http://localhost:8000",
     );
+    expect(resolveApiUrl({ MODE: "production" }, { port: "3000" })).toBe("");
+    expect(resolveApiUrl({ MODE: "production" }, { port: "5173" })).toBe("");
     expect(resolveApiUrl({ MODE: "production" }, { port: "8000" })).toBe("");
     expect(resolveApiUrl({ MODE: "production" }, { port: "9090" })).toBe("");
     expect(resolveApiUrl({ MODE: "production" }, { port: "" })).toBe("");
