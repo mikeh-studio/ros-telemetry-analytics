@@ -53,6 +53,12 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
   const x = (t) => 45 + ((t - start) / span) * 625;
   const y = (v) => 105 - ((v - low) / (high - low)) * 90;
   const timeFromClientX = (svgEl, clientX) => {
+    if (
+      !Number.isFinite(clientX) ||
+      !Number.isFinite(start) ||
+      !Number.isFinite(end)
+    )
+      return start;
     const bounds = svgEl.getBoundingClientRect();
     if (!bounds.width) return start;
     const ratio = Math.max(
@@ -74,22 +80,53 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
         role="img"
         aria-label={`${series.field} for ${series.topic}`}
         onPointerDown={(event) => {
+          if (event.pointerType === "mouse" && event.button !== 0) return;
           draggingRef.current = true;
-          event.currentTarget.setPointerCapture?.(event.pointerId);
+          try {
+            event.currentTarget.setPointerCapture?.(event.pointerId);
+          } catch {
+            // Ignore synthetic or unsupported pointer capture errors.
+          }
           const nextTime = timeFromClientX(event.currentTarget, event.clientX);
           setHoverTime(nextTime);
           onCursor(nextTime);
         }}
         onPointerMove={(event) => {
+          if (
+            draggingRef.current &&
+            event.pointerType === "mouse" &&
+            !(event.buttons & 1)
+          ) {
+            draggingRef.current = false;
+          }
           const nextTime = timeFromClientX(event.currentTarget, event.clientX);
           setHoverTime(nextTime);
           if (draggingRef.current) onCursor(nextTime);
         }}
         onPointerUp={(event) => {
           draggingRef.current = false;
-          if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-            event.currentTarget.releasePointerCapture?.(event.pointerId);
+          try {
+            if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+              event.currentTarget.releasePointerCapture?.(event.pointerId);
+            }
+          } catch {
+            // Ignore release errors when capture was already lost.
           }
+          const bounds = event.currentTarget.getBoundingClientRect();
+          if (
+            !bounds.width ||
+            !bounds.height ||
+            event.clientX < bounds.left ||
+            event.clientX > bounds.right ||
+            event.clientY < bounds.top ||
+            event.clientY > bounds.bottom
+          ) {
+            setHoverTime(null);
+          }
+        }}
+        onLostPointerCapture={() => {
+          draggingRef.current = false;
+          setHoverTime(null);
         }}
         onPointerCancel={() => {
           draggingRef.current = false;
@@ -282,6 +319,7 @@ export default function RecordingInvestigation({
   readOnly = false,
 }) {
   const selected = datasetId;
+  const [hasActivated, setHasActivated] = useState(active);
   const [detail, setDetail] = useState(null);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -352,6 +390,10 @@ export default function RecordingInvestigation({
     setCaseId("");
     clearIncident(false);
   }
+
+  useEffect(() => {
+    if (active) setHasActivated(true);
+  }, [active]);
 
   useEffect(() => {
     resetEvidence();
@@ -437,23 +479,30 @@ export default function RecordingInvestigation({
     return () => controller.abort();
   }, [incidentId, memberOffset, detail, selected, apiUrl]);
 
+  const targetSignalKey = evidenceTarget?.field
+    ? `${evidenceTarget.topic}\0${evidenceTarget.field}`
+    : "";
+
   useEffect(() => {
     setData(null);
     if (!detail || detail.dataset_id !== selected || !window) return;
     const controller = new AbortController();
+    const [targetTopic, targetField] = targetSignalKey
+      ? targetSignalKey.split("\0")
+      : ["", ""];
     const query = new URLSearchParams({
       analysis_id: detail.analysis_id,
       start_s: window[0],
-      end_s: window[1],
+      end_s: Math.max(window[1], window[0] + 1e-3),
     });
-    if (evidenceTarget?.field) {
-      query.set("topic", evidenceTarget.topic);
-      query.set("field", evidenceTarget.field);
+    if (targetField) {
+      query.set("topic", targetTopic);
+      query.set("field", targetField);
     }
     const intervalUrl = `${apiUrl}/api/investigations/${encodeURIComponent(selected)}/interval`;
     const loadInterval = async () => {
       const requests = [get(`${intervalUrl}?${query}`, controller.signal)];
-      if (!evidenceTarget?.field) {
+      if (!targetField) {
         for (const hint of incidentPlotHints.slice(0, 3)) {
           const specific = new URLSearchParams(query);
           specific.set("topic", hint.topic);
@@ -486,7 +535,7 @@ export default function RecordingInvestigation({
           (selected.startsWith("liloc")
             ? ["valid_range_fraction", "linear_x", "inter_message_gap_ms"]
             : ["mean_intensity", "sharpness_score", "inter_message_gap_ms"]);
-        if (evidenceTarget?.field) {
+        if (targetField) {
           setPlots(body.series.length ? [0] : []);
           return;
         }
@@ -522,7 +571,7 @@ export default function RecordingInvestigation({
     apiUrl,
     caseId,
     incidentPlotHints,
-    evidenceTarget,
+    targetSignalKey,
   ]);
 
   const study = detail?.cases.find((c) => c.id === caseId);
@@ -554,12 +603,9 @@ export default function RecordingInvestigation({
   const isStale =
     !detail &&
     ((recordingStatus === "stale" && refresh === 0) || /stale/i.test(error));
-  const showInlinePrep = Boolean(
-    !readOnly && active && selected && (needsInitialAnalysis || isStale),
-  );
-  const showHeaderPrep = Boolean(
-    !readOnly && active && selected && !showInlinePrep,
-  );
+  const mountPrep = Boolean((active || hasActivated) && selected && !readOnly);
+  const showInlinePrep = Boolean(mountPrep && (needsInitialAnalysis || isStale));
+  const showHeaderPrep = Boolean(mountPrep && !showInlinePrep);
   const isZoomed = Boolean(
     detail &&
       window &&
@@ -623,6 +669,7 @@ export default function RecordingInvestigation({
               key={`${apiUrl}:${selected}:inline`}
               apiUrl={apiUrl}
               datasetId={selected}
+              allowCompletedRecovery={refresh === 0}
               variant="inline"
               label="Refresh analysis"
               onComplete={evidenceRebuilt}
@@ -646,6 +693,7 @@ export default function RecordingInvestigation({
               apiUrl={apiUrl}
               datasetId={selected}
               needsInitialAnalysis
+              allowCompletedRecovery={refresh === 0}
               variant="inline"
               onComplete={evidenceRebuilt}
             />
@@ -708,12 +756,26 @@ export default function RecordingInvestigation({
                     onMembers={setMemberOffset}
                     onInspect={(ref) => {
                       setEvidenceTarget(ref);
-                      const time =
-                        Number(
-                          BigInt(ref.start_timestamp_ns) -
-                            BigInt(detail.origin_ns),
-                        ) / 1e9;
-                      setCursor(Math.max(window[0], Math.min(window[1], time)));
+                      if (
+                        ref?.start_timestamp_ns != null &&
+                        detail?.origin_ns != null &&
+                        window
+                      ) {
+                        try {
+                          const time =
+                            Number(
+                              BigInt(ref.start_timestamp_ns) -
+                                BigInt(detail.origin_ns),
+                            ) / 1e9;
+                          if (Number.isFinite(time)) {
+                            setCursor(
+                              Math.max(window[0], Math.min(window[1], time)),
+                            );
+                          }
+                        } catch {
+                          // Leave cursor unchanged if timestamps cannot be parsed.
+                        }
+                      }
                       signalsSectionRef.current?.scrollIntoView?.({
                         behavior: "smooth",
                         block: "start",

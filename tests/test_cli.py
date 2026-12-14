@@ -217,14 +217,52 @@ def test_cli_serve_auto_detects_static_dir_and_custom_host_port(
     else:
         assert "WORKBENCH_STATIC_DIR" not in os.environ
 
-    # When demo/web/dist is absent, any stale WORKBENCH_STATIC_DIR is cleared.
+    # When demo/web/dist is absent in both repo_root and cwd, stale WORKBENCH_STATIC_DIR is cleared.
     os.environ["WORKBENCH_STATIC_DIR"] = "/stale/dist"
     fake_cli_path = tmp_path / "src" / "ros_telemetry_analytics" / "cli.py"
     fake_cli_path.parent.mkdir(parents=True)
     fake_cli_path.write_text("", encoding="utf-8")
     monkeypatch.setattr(cli, "__file__", str(fake_cli_path))
+    monkeypatch.chdir(tmp_path)
     assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 0
     assert "WORKBENCH_STATIC_DIR" not in os.environ
+
+
+def test_cli_serve_cwd_fallback_and_unimportable_demo_error(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import importlib.util
+
+    fake_cli_path = tmp_path / "site_packages" / "ros_telemetry_analytics" / "cli.py"
+    fake_cli_path.parent.mkdir(parents=True)
+    fake_cli_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "__file__", str(fake_cli_path))
+
+    # Build a fake cwd containing demo/ and demo/web/dist/index.html.
+    cwd_repo = tmp_path / "checkout"
+    dist = cwd_repo / "demo" / "web" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    uvicorn_calls: list[tuple[str, str, int]] = []
+    fake_uvicorn = SimpleNamespace(
+        run=lambda app_target, host, port: uvicorn_calls.append((app_target, host, port))
+    )
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "fastapi", SimpleNamespace())
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.chdir(cwd_repo)
+
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 0
+    assert os.environ["WORKBENCH_STATIC_DIR"] == str(dist.resolve())
+    assert str(cwd_repo.resolve()) in sys.path
+    assert uvicorn_calls == [("demo.api.app:app", "127.0.0.1", 8000)]
+
+    # When demo.api.app cannot be imported, emit a clear error and return 2.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 2
+    assert "demo.api.app" in capsys.readouterr().err
 
 
 def test_cli_serve_public_demo_sets_env_var(tmp_path: Path, monkeypatch) -> None:
@@ -270,6 +308,8 @@ def test_cli_serve_reports_missing_demo_dependencies(tmp_path: Path, monkeypatch
 
 
 def test_cli_diff_exit_codes_and_flag_forwarding(tmp_path: Path, monkeypatch, capsys) -> None:
+    import yaml
+
     captured: dict = {}
 
     def fake_compare(
@@ -280,6 +320,7 @@ def test_cli_diff_exit_codes_and_flag_forwarding(tmp_path: Path, monkeypatch, ca
         output_dir: Path | None = None,
         rate_drop_ratio_warn: float = 0.2,
         gap_increase_ratio_warn: float = 1.5,
+        min_gap_increase_ms: float = 25.0,
     ) -> dict:
         captured.update(
             {
@@ -289,6 +330,7 @@ def test_cli_diff_exit_codes_and_flag_forwarding(tmp_path: Path, monkeypatch, ca
                 "output_dir": output_dir,
                 "rate_drop_ratio_warn": rate_drop_ratio_warn,
                 "gap_increase_ratio_warn": gap_increase_ratio_warn,
+                "min_gap_increase_ms": min_gap_increase_ms,
             }
         )
         return {
@@ -313,6 +355,8 @@ def test_cli_diff_exit_codes_and_flag_forwarding(tmp_path: Path, monkeypatch, ca
             "0.15",
             "--gap-increase-ratio",
             "2.0",
+            "--min-gap-increase-ms",
+            "12.5",
         ]
     )
     assert code == 0
@@ -323,6 +367,7 @@ def test_cli_diff_exit_codes_and_flag_forwarding(tmp_path: Path, monkeypatch, ca
         "output_dir": tmp_path / "out",
         "rate_drop_ratio_warn": 0.15,
         "gap_increase_ratio_warn": 2.0,
+        "min_gap_increase_ms": 12.5,
     }
     payload = json.loads(capsys.readouterr().out)
     assert payload == {"status": "PASS", "reasons": [], "counts": {"regressed_topics": 0}}
@@ -347,3 +392,12 @@ def test_cli_diff_exit_codes_and_flag_forwarding(tmp_path: Path, monkeypatch, ca
     invalid_payload = json.loads(capsys.readouterr().out)
     assert invalid_payload["status"] == "INVALID"
     assert "does not exist" in invalid_payload["reasons"][0]
+
+    def fail_yaml(*_args, **_kwargs):
+        raise yaml.YAMLError("malformed config yaml")
+
+    monkeypatch.setattr(cli, "compare_recordings", fail_yaml)
+    assert cli.main(["diff", "--baseline", "a", "--candidate", "b"]) == 2
+    yaml_payload = json.loads(capsys.readouterr().out)
+    assert yaml_payload["status"] == "INVALID"
+    assert "malformed config yaml" in yaml_payload["reasons"][0]

@@ -137,6 +137,7 @@
   width: 100%;
   display: block;
   cursor: crosshair;
+  touch-action: pan-y;
 }
 .recording-plot text {
   font-size: 10px;

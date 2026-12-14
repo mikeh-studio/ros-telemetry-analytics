@@ -695,6 +695,15 @@ def test_read_only_and_frozen_bundle_router_behavior(
     assert "public demo mode" in prep_body["detail"].lower()
     assert start_calls == []
 
+    # GET preparation returns idle + read_only immediately without touching disk.
+    def fail_prep(*_args, **_kwargs):
+        raise AssertionError("GET /preparation must not instantiate EvidencePreparation")
+
+    monkeypatch.setattr(recording_investigation, "EvidencePreparation", fail_prep)
+    get_prep_status, get_prep_body = request("GET", "/api/investigations/frozen_demo/preparation")
+    assert get_prep_status == 200
+    assert get_prep_body == {"status": "idle", "read_only": True}
+
     # Frozen bundle loads cleanly via collection and detail without raw bag on disk.
     col_status, col_body = request("GET", "/api/investigations")
     assert col_status == 200

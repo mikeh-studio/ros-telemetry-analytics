@@ -762,6 +762,8 @@ def test_datasets_endpoint_loads_each_bundle_at_most_once_and_exposes_dynamic_st
     by_id_before = {row["dataset_id"]: row for row in before["datasets"]}
     assert by_id_before[upload_id]["capabilities"]["recordings"] == "not_analyzed"
     assert by_id_before[local_id]["capabilities"]["recordings"] == "not_analyzed"
+    assert by_id_before[local_id]["capabilities"]["health"] == "unsupported"
+    assert by_id_before[local_id]["selectable"] is False
     assert by_id_before["warehouse_run_17"]["capabilities"]["recordings"] == "unsupported"
     assert load_counts == {upload_id: 1, local_id: 1}
 
@@ -1265,7 +1267,9 @@ def test_public_demo_mode_enforces_read_only_catalog_defaults_and_security_heade
     assert by_id["not_analyzed_rec"]["catalog_visible"] is False
     assert by_id["not_installed_rec"]["catalog_visible"] is False
     assert by_id["frozen_ready_a"]["catalog_visible"] is True
+    assert by_id["frozen_ready_a"]["status"] == "ready"
     assert by_id["frozen_ready_b"]["catalog_visible"] is True
+    assert by_id["frozen_ready_b"]["status"] == "limited"
     assert by_id["localization:eval_demo"]["catalog_visible"] is True
     assert payload["default_dataset_id"] == "frozen_ready_b"
 
@@ -1273,3 +1277,50 @@ def test_public_demo_mode_enforces_read_only_catalog_defaults_and_security_heade
     monkeypatch.setenv("WORKBENCH_DEFAULT_DATASET", "not_analyzed_rec")
     fallback_payload = asyncio.run(api_module.datasets())
     assert fallback_payload["default_dataset_id"] == "frozen_ready_a"
+
+
+def test_offline_sse_returns_409_projection_store_is_lazy_and_cors_exposes_clip_headers(
+    tmp_path, monkeypatch
+) -> None:
+    from starlette.middleware.cors import CORSMiddleware
+
+    from demo.api.store import ProjectionStore
+
+    # 1. ProjectionStore does not create directories or SQLite files on construction.
+    db_path = tmp_path / "never_created" / "projection.db"
+    lazy_store = ProjectionStore(db_path, tmp_path / "demo_out")
+    assert not db_path.parent.exists()
+    assert not db_path.exists()
+
+    # 2. Offline snapshot / current_run return empty structures without touching SQLite.
+    monkeypatch.setenv("WORKBENCH_MODE", "offline")
+    monkeypatch.setattr(api_module, "STORE", lazy_store)
+    snap = asyncio.run(api_module.snapshot())
+    assert snap["run_id"] is None
+    assert snap["topics"] == []
+    current = asyncio.run(api_module.current_run())
+    assert current["run_id"] is None
+    assert not db_path.parent.exists()
+    assert not db_path.exists()
+
+    # 3. SSE endpoints return 409 in offline and public demo modes.
+    dummy_request = SimpleNamespace(is_disconnected=lambda: False)
+    with pytest.raises(HTTPException) as offline_sse:
+        asyncio.run(api_module.events(dummy_request))
+    assert offline_sse.value.status_code == 409
+
+    monkeypatch.setenv("WORKBENCH_MODE", "streaming")
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "1")
+    with pytest.raises(HTTPException) as public_sse:
+        asyncio.run(api_module.events(dummy_request))
+    assert public_sse.value.status_code == 409
+
+    # 4. CORSMiddleware exposes clip download headers for cross-origin browsers.
+    cors_mw = next(mw for mw in app.user_middleware if mw.cls is CORSMiddleware)
+    exposed = set(cors_mw.kwargs.get("expose_headers", ()))
+    assert {
+        "Content-Disposition",
+        "X-Clip-Start-Ns",
+        "X-Clip-End-Ns",
+        "X-Clip-Message-Count",
+    } <= exposed

@@ -25,6 +25,7 @@ export default function useWorkbenchState({ onUploaded } = {}) {
   const [flink, setFlink] = useState({ status: "unknown" });
   const [readiness, setReadiness] = useState(EMPTY_READINESS);
   const [readinessLoaded, setReadinessLoaded] = useState(false);
+  const [datasetsLoaded, setDatasetsLoaded] = useState(false);
   const [localization, setLocalization] = useState(EMPTY_LOCALIZATION);
   const [datasetCatalog, setDatasetCatalog] = useState(EMPTY_DATASETS);
   const [selectedDatasetId, setSelectedDatasetId] = useState(() =>
@@ -62,41 +63,45 @@ export default function useWorkbenchState({ onUploaded } = {}) {
   }, [applySnapshot]);
 
   const loadDatasets = useCallback(async () => {
-    const response = await fetch(`${API_URL}/api/datasets`);
-    if (!response.ok) throw new Error("Dataset catalog is unavailable");
-    const payload = await response.json();
-    const entries = payload.datasets || EMPTY_DATASETS.datasets;
-    setSelectedDatasetId((current) => {
+    try {
+      const response = await fetch(`${API_URL}/api/datasets`);
+      if (!response.ok) throw new Error("Dataset catalog is unavailable");
+      const payload = await response.json();
+      const entries = payload.datasets || EMPTY_DATASETS.datasets;
+      setSelectedDatasetId((current) => {
+        if (
+          entries.some(
+            (d) => d.dataset_id === current && d.catalog_visible !== false,
+          ) ||
+          current === currentLiveId.current
+        )
+          return current;
+        const next =
+          payload.default_dataset_id ||
+          entries.find((d) => d.catalog_visible !== false)?.dataset_id ||
+          entries[0]?.dataset_id ||
+          EMPTY_DATASETS.default_dataset_id;
+        if (datasetSelectionTouched.current)
+          setCatalogNotice(
+            "The previous dataset is no longer available. Selected the catalog default.",
+          );
+        remember("workbench.dataset", next);
+        return next;
+      });
+      setDatasetCatalog({
+        default_dataset_id:
+          payload.default_dataset_id || EMPTY_DATASETS.default_dataset_id,
+        datasets: payload.datasets || EMPTY_DATASETS.datasets,
+      });
       if (
-        entries.some(
-          (d) => d.dataset_id === current && d.catalog_visible !== false,
-        ) ||
-        current === currentLiveId.current
+        !datasetSelectionTouched.current &&
+        !currentRunId.current &&
+        payload.default_dataset_id
       )
-        return current;
-      const next =
-        payload.default_dataset_id ||
-        entries.find((d) => d.catalog_visible !== false)?.dataset_id ||
-        entries[0]?.dataset_id ||
-        EMPTY_DATASETS.default_dataset_id;
-      if (datasetSelectionTouched.current)
-        setCatalogNotice(
-          "The previous dataset is no longer available. Selected the catalog default.",
-        );
-      remember("workbench.dataset", next);
-      return next;
-    });
-    setDatasetCatalog({
-      default_dataset_id:
-        payload.default_dataset_id || EMPTY_DATASETS.default_dataset_id,
-      datasets: payload.datasets || EMPTY_DATASETS.datasets,
-    });
-    if (
-      !datasetSelectionTouched.current &&
-      !currentRunId.current &&
-      payload.default_dataset_id
-    )
-      setSelectedDatasetId(payload.default_dataset_id);
+        setSelectedDatasetId(payload.default_dataset_id);
+    } finally {
+      setDatasetsLoaded(true);
+    }
   }, []);
 
   useEffect(() => {
@@ -395,7 +400,6 @@ export default function useWorkbenchState({ onUploaded } = {}) {
     ) && !snapshot.completion?.verified;
 
   function tabAvailability(view) {
-    if (view === "health" && isOffline) return "Offline mode";
     const state = capability(selectedDataset, view);
     if (state === "loading") return "Loading";
     if (view === "health") {
@@ -500,6 +504,7 @@ export default function useWorkbenchState({ onUploaded } = {}) {
     flink,
     readiness,
     readinessLoaded,
+    datasetsLoaded,
     isOffline,
     isPublicDemo,
     localization,

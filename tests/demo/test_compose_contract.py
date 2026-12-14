@@ -163,3 +163,28 @@ def test_optional_compose_overlays_do_not_publish_additional_ports() -> None:
         for service in compose["services"].values():
             assert not service.get("ports")
             assert "network_mode" not in service
+
+
+def test_ci_scripts_docs_and_hosted_dockerfile_match_compose_and_health_contracts() -> None:
+    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    smoke_steps = ci["jobs"]["compose-smoke"]["steps"]
+    compose_runs = [
+        step["run"] for step in smoke_steps if "docker compose" in str(step.get("run", ""))
+    ]
+    assert compose_runs
+    for command in compose_runs:
+        assert "-f compose.yaml -f compose.streaming.yaml" in command
+
+    recovery_script = (ROOT / "scripts/demo_recovery.sh").read_text(encoding="utf-8")
+    for line in recovery_script.splitlines():
+        if "docker compose" in line:
+            assert "-f compose.yaml -f compose.streaming.yaml" in line
+
+    live_doc = (ROOT / "docs/live-ros2.md").read_text(encoding="utf-8")
+    for line in live_doc.splitlines():
+        if "docker compose" in line:
+            assert "-f compose.yaml -f compose.streaming.yaml" in line
+
+    hosted_dockerfile = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
+    assert "/api/health" in hosted_dockerfile
+    assert "/healthz" not in hosted_dockerfile

@@ -51,7 +51,8 @@ class ReplayDataset:
 
 def safe_upload_name(filename: str) -> str:
     name = Path(filename).name
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(name).stem).strip("._-") or "recording"
+    raw_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(name).stem)
+    stem = re.sub(r"\.{2,}", ".", raw_stem).strip("._-") or "recording"
     suffix = Path(name).suffix.lower()
     if suffix not in SUPPORTED_UPLOAD_SUFFIXES:
         supported = ", ".join(sorted(SUPPORTED_UPLOAD_SUFFIXES))
@@ -115,6 +116,7 @@ def _manifest_catalog(root: Path, manifest_path: Path) -> list[ReplayDataset]:
 def _uploaded_catalog(upload_dir: Path) -> list[ReplayDataset]:
     if not upload_dir.is_dir():
         return []
+    resolved_upload_dir = upload_dir.resolve()
     results: list[ReplayDataset] = []
     for path in sorted(upload_dir.iterdir(), key=lambda item: item.name.lower()):
         if (
@@ -122,6 +124,12 @@ def _uploaded_catalog(upload_dir: Path) -> list[ReplayDataset]:
             or not path.is_file()
             or path.suffix.lower() not in SUPPORTED_UPLOAD_SUFFIXES
         ):
+            continue
+        try:
+            resolved_path = path.resolve()
+        except OSError:
+            continue
+        if not resolved_path.is_relative_to(resolved_upload_dir):
             continue
         try:
             sources = discover_bags([path])

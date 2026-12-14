@@ -476,12 +476,14 @@ def _decode_png_bytes(raw: bytes) -> tuple[np.ndarray, str] | None:
         or width * height > 64_000_000
     ):
         return None
+    stride = width * channels
+    expected = height * (stride + 1)
     try:
-        decompressed = zlib.decompress(b"".join(idats))
+        decomp = zlib.decompressobj()
+        decompressed = decomp.decompress(b"".join(idats), expected + 1)
     except zlib.error:
         return None
-    stride = width * channels
-    if len(decompressed) != height * (stride + 1):
+    if len(decompressed) != expected or decomp.unconsumed_tail or not decomp.eof:
         return None
     reconstructed = bytearray(height * stride)
     prev = bytes(stride)
@@ -541,19 +543,24 @@ def decode_compressed_image(message: Any) -> tuple[np.ndarray, str] | None:
     except ImportError:
         PILImage = None
     if PILImage is not None:
+        bomb_error = getattr(PILImage, "DecompressionBombError", ())
         try:
             with PILImage.open(io.BytesIO(raw)) as img:
+                if img.width <= 0 or img.height <= 0 or img.width * img.height > 64_000_000:
+                    return None
                 img.load()
                 if img.mode in {"L", "1"}:
                     array = np.asarray(img.convert("L"), dtype=np.uint8)
                     return array, "mono8"
                 if img.mode in {"I", "I;16", "I;16B", "I;16L"}:
                     arr = np.asarray(img)
-                    if arr.dtype == np.uint16:
-                        scaled = (arr.astype(np.float32) / 257.0).clip(0, 255).astype(np.uint8)
+                    if arr.dtype.kind in {"i", "u"} and arr.dtype.itemsize >= 2:
+                        scaled = np.clip(arr.astype(np.float32) / 257.0, 0, 255).astype(np.uint8)
                         return scaled, "mono8"
                 array = np.asarray(img.convert("RGB"), dtype=np.uint8)
                 return array, "rgb8"
+        except bomb_error:
+            return None
         except Exception:
             return None
     return _decode_png_bytes(raw)

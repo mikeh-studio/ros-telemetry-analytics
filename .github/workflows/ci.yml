@@ -77,14 +77,14 @@ jobs:
       - name: Build every demo image
         run: |
           started_at=$(date +%s)
-          docker compose build
+          docker compose -f compose.yaml -f compose.streaming.yaml build
           elapsed=$(( $(date +%s) - started_at ))
           echo "### Compose performance" >> "$GITHUB_STEP_SUMMARY"
           echo "- Cold image build: ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
       - name: Start complete stack and measure readiness
         run: |
           started_at=$(date +%s)
-          docker compose up -d
+          docker compose -f compose.yaml -f compose.streaming.yaml up -d
           python scripts/smoke_demo.py --wait-only --timeout 90
           elapsed=$(( $(date +%s) - started_at ))
           echo "- Warm stack readiness: ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
@@ -94,10 +94,10 @@ jobs:
           --result-file /tmp/clean-smoke.json
       - name: Compare Flink summaries with the batch oracle
         run: >-
-          docker compose exec -T api
+          docker compose -f compose.yaml -f compose.streaming.yaml exec -T api
           python scripts/compare_demo_oracle.py ci-clean-smoke --root /app --timeout 60
       - name: Restart the replayer with its persisted epoch volume
-        run: docker compose restart replayer
+        run: docker compose -f compose.yaml -f compose.streaming.yaml restart replayer
       - name: Exercise camera dropout on a second run
         run: >-
           python scripts/smoke_demo.py --timeout 180 --run-id ci-camera-dropout
@@ -122,7 +122,9 @@ jobs:
           retention-days: 7
       - name: Capture service state and logs
         if: always()
-        run: docker compose ps && docker compose logs --no-color --tail=300
+        run: >-
+          docker compose -f compose.yaml -f compose.streaming.yaml ps &&
+          docker compose -f compose.yaml -f compose.streaming.yaml logs --no-color --tail=300
       - name: Tear down cleanly
         if: always()
-        run: docker compose down -v --remove-orphans
+        run: docker compose -f compose.yaml -f compose.streaming.yaml down -v --remove-orphans

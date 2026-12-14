@@ -217,3 +217,58 @@ it("supports inline variant class and custom label while preserving polling and 
     screen.getByRole("button", { name: "Refresh analysis" }),
   ).not.toBeDisabled();
 });
+
+it("notifies completion once when initial GET reports completed for unanalyzed or stale recordings", async () => {
+  const onComplete = vi.fn();
+  const fetch = vi.fn().mockResolvedValue(
+    response({ status: "completed", analysis_id: "done-1" }),
+  );
+  vi.stubGlobal("fetch", fetch);
+
+  const { rerender } = render(
+    <EvidencePreparation
+      apiUrl=""
+      datasetId="local:bag.mcap"
+      needsInitialAnalysis
+      onComplete={onComplete}
+    />,
+  );
+  await act(async () => {});
+  expect(onComplete).toHaveBeenCalledTimes(1);
+
+  // Re-rendering the same dataset must not loop onComplete.
+  rerender(
+    <EvidencePreparation
+      apiUrl=""
+      datasetId="local:bag.mcap"
+      needsInitialAnalysis
+      onComplete={onComplete}
+    />,
+  );
+  await act(async () => {});
+  expect(onComplete).toHaveBeenCalledTimes(1);
+
+  // Refresh analysis label also recovers on initial completed status for a new dataset.
+  rerender(
+    <EvidencePreparation
+      apiUrl=""
+      datasetId="local:stale.mcap"
+      label="Refresh analysis"
+      onComplete={onComplete}
+    />,
+  );
+  await act(async () => {});
+  expect(onComplete).toHaveBeenCalledTimes(2);
+
+  // Default header Rebuild evidence does not auto-reload on an old completed status.
+  const headerComplete = vi.fn();
+  render(
+    <EvidencePreparation
+      apiUrl=""
+      datasetId="local:ready.mcap"
+      onComplete={headerComplete}
+    />,
+  );
+  await act(async () => {});
+  expect(headerComplete).not.toHaveBeenCalled();
+});

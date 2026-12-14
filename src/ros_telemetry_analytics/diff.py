@@ -487,6 +487,21 @@ def _markdown_cell(value: Any) -> str:
     return re.sub(r"([\\`*_{}\[\]()!|])", r"\\\1", escaped)
 
 
+def _markdown_code(value: Any, *, in_table: bool = False) -> str:
+    text = re.sub(r"[\r\n\t]+", " ", str(value))
+    if in_table:
+        text = text.replace("|", "\\|")
+    longest_run = max((len(match.group(0)) for match in re.finditer(r"`+", text)), default=0)
+    fence = "`" * (longest_run + 1)
+    if (
+        text.startswith("`")
+        or text.endswith("`")
+        or (text.startswith(" ") and text.endswith(" ") and text.strip())
+    ):
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
+
+
 def _fmt_number(value: float | None, decimals: int = 2) -> str:
     if value is None or not math.isfinite(value):
         return "-"
@@ -505,13 +520,13 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
     domain_metrics = diff.get("domain_metrics", [])
     reasons = diff.get("reasons", [])
 
-    baseline_label = _markdown_cell(baseline.get("bag_id") or baseline.get("path") or "-")
-    candidate_label = _markdown_cell(candidate.get("bag_id") or candidate.get("path") or "-")
+    baseline_label = _markdown_code(baseline.get("bag_id") or baseline.get("path") or "-")
+    candidate_label = _markdown_code(candidate.get("bag_id") or candidate.get("path") or "-")
     lines = [
         f"# ROS Telemetry Regression Diff — {badge}",
         "",
-        f"- **Baseline:** `{baseline_label}`",
-        f"- **Candidate:** `{candidate_label}`",
+        f"- **Baseline:** {baseline_label}",
+        f"- **Candidate:** {candidate_label}",
         "",
         "## Summary",
         "",
@@ -537,7 +552,7 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
     if missing_topics:
         lines.extend(["", "## Missing Topics", ""])
         for topic in missing_topics:
-            lines.append(f"- `{_markdown_cell(topic)}`")
+            lines.append(f"- {_markdown_code(topic)}")
 
     regressed_topics = [item for item in topics.get("matched", []) if item.get("regressed")]
     if regressed_topics:
@@ -560,7 +575,7 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
                 "| "
                 + " | ".join(
                     [
-                        f"`{_markdown_cell(item['topic'])}`",
+                        _markdown_code(item["topic"], in_table=True),
                         _fmt_number(item.get("baseline_rate_hz")),
                         _fmt_number(item.get("candidate_rate_hz")),
                         _fmt_number(item.get("baseline_max_gap_ms"), 1),
@@ -588,7 +603,7 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
                 "| "
                 + " | ".join(
                     [
-                        f"`{_markdown_cell(item['topic'])}`",
+                        _markdown_code(item["topic"], in_table=True),
                         _markdown_cell(item["event_type"]),
                         _markdown_cell(item["severity"]),
                         str(item["baseline_count"]),
@@ -619,7 +634,7 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
                 + " | ".join(
                     [
                         _markdown_cell(item["domain"]),
-                        f"`{_markdown_cell(item['topic'])}`",
+                        _markdown_code(item["topic"], in_table=True),
                         _markdown_cell(item["metric_name"]),
                         _fmt_number(item.get("baseline_value"), 3),
                         _fmt_number(item.get("candidate_value"), 3),

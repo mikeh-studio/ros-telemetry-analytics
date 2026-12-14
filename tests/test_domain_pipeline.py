@@ -360,11 +360,25 @@ def test_compressed_image_decoder_handles_png_filters_pillow_path_and_corrupt(
     assert decode_compressed_image(SimpleNamespace(format="h264", data=b"\x00\x00\x01")) is None
     assert decode_compressed_image(SimpleNamespace(format="jpeg", data=b"")) is None
 
-    # Exercise Pillow decoding path when PIL.Image is available (simulated JPEG + corrupt).
+    # Exercise Pillow decoding path (JPEG, corrupt, bounds, and 16-bit "I" mode).
+    class FakeDecompressionBombError(Exception):
+        pass
+
     class FakePILImage:
-        def __init__(self, array: np.ndarray, mode: str) -> None:
+        def __init__(
+            self,
+            array: np.ndarray,
+            mode: str,
+            *,
+            width: int | None = None,
+            height: int | None = None,
+            fail_on_load: bool = False,
+        ) -> None:
             self._array = array
             self.mode = mode
+            self.height = int(array.shape[0]) if height is None else height
+            self.width = int(array.shape[1]) if width is None else width
+            self._fail_on_load = fail_on_load
 
         def __enter__(self):
             return self
@@ -373,14 +387,21 @@ def test_compressed_image_decoder_handles_png_filters_pillow_path_and_corrupt(
             return False
 
         def load(self) -> None:
+            if self._fail_on_load:
+                raise AssertionError("img.load() must not be called for oversized images")
             return None
 
         def convert(self, target: str) -> np.ndarray:
             return self._array
 
+        def __array__(self, dtype=None):
+            return np.asarray(self._array, dtype=dtype)
+
     fake_rgb = np.array([[[30, 60, 90], [120, 150, 180]]], dtype=np.uint8)
+    fake_i32 = np.array([[0, 32_768, 65_535]], dtype=np.int32)
     fake_pil = ModuleType("PIL")
     fake_pil_image = ModuleType("PIL.Image")
+    fake_pil_image.DecompressionBombError = FakeDecompressionBombError
 
     def fake_open(stream):
         payload = stream.read()
@@ -388,6 +409,12 @@ def test_compressed_image_decoder_handles_png_filters_pillow_path_and_corrupt(
             return FakePILImage(fake_rgb, "RGB")
         if payload == b"\xff\xd8gray-jpeg\xff\xd9":
             return FakePILImage(gray, "L")
+        if payload == b"\x89PNG-16bit-I":
+            return FakePILImage(fake_i32, "I")
+        if payload == b"\x89PNG-huge":
+            return FakePILImage(gray, "L", width=10_000, height=10_000, fail_on_load=True)
+        if payload == b"\x89PNG-bomb":
+            raise FakeDecompressionBombError("image exceeds pixel limit")
         raise ValueError("corrupt image")
 
     fake_pil_image.open = fake_open
@@ -406,7 +433,38 @@ def test_compressed_image_decoder_handles_png_filters_pillow_path_and_corrupt(
         )
         assert gray_decoded is not None
         assert gray_decoded[1] == "mono8"
+        i16_decoded = decode_compressed_image(
+            SimpleNamespace(format="png", data=b"\x89PNG-16bit-I")
+        )
+        assert i16_decoded is not None
+        assert i16_decoded[1] == "mono8"
+        assert i16_decoded[0].dtype == np.uint8
+        assert np.array_equal(i16_decoded[0], np.array([[0, 127, 255]], dtype=np.uint8))
+        assert decode_compressed_image(SimpleNamespace(format="png", data=b"\x89PNG-huge")) is None
+        assert decode_compressed_image(SimpleNamespace(format="png", data=b"\x89PNG-bomb")) is None
         assert decode_compressed_image(SimpleNamespace(format="jpeg", data=b"bad")) is None
+
+    # Exercise pure-Python PNG zlib bomb protection (oversized decompressed stream rejected).
+    import struct
+    import zlib
+
+    def _chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    bomb_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 0, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(b"\x00" * 1024))
+        + _chunk(b"IEND", b"")
+    )
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "PIL", None)
+        assert decode_compressed_image(SimpleNamespace(format="png", data=bomb_png)) is None
 
     # End-to-end pipeline populates stats for valid CompressedImage and stays safe on H.264.
     typestore = get_typestore(Stores.ROS2_HUMBLE)

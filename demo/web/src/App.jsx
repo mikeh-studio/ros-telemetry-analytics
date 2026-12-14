@@ -52,6 +52,7 @@ export default function App() {
     localization,
     refreshEvidenceCatalog,
     readinessLoaded,
+    datasetsLoaded,
     isOffline,
     isPublicDemo,
   } = state;
@@ -60,9 +61,11 @@ export default function App() {
   const hasLocalization = availableDatasets.some(
     (d) => capability(d, "localization") === "ready",
   );
+  const showLocalization = !datasetsLoaded || hasLocalization;
 
   // On initial catalog resolution in offline mode, land on a supported view for the selected dataset.
   useEffect(() => {
+    if (!readinessLoaded || !datasetsLoaded) return;
     if (!offlineLike || initialOfflineHandoffDone.current) return;
     if (
       recordingCapability === "loading" ||
@@ -76,6 +79,8 @@ export default function App() {
       if (nextView) setActiveView(nextView);
     }
   }, [
+    readinessLoaded,
+    datasetsLoaded,
     offlineLike,
     selectedDataset,
     recordingCapability,
@@ -85,6 +90,7 @@ export default function App() {
   ]);
 
   useEffect(() => {
+    if (!readinessLoaded || !datasetsLoaded) return;
     if (
       isPublicDemo &&
       !hasLocalization &&
@@ -93,7 +99,15 @@ export default function App() {
     ) {
       setActiveView("recordings");
     }
-  }, [isPublicDemo, hasLocalization, activeView, selectedDataset, setActiveView]);
+  }, [
+    readinessLoaded,
+    datasetsLoaded,
+    isPublicDemo,
+    hasLocalization,
+    activeView,
+    selectedDataset,
+    setActiveView,
+  ]);
 
   const handleSelectDataset = useCallback(
     (id) => {
@@ -118,7 +132,7 @@ export default function App() {
       tabAvailability={tabAvailability}
       offlineMode={isOffline}
       publicDemo={isPublicDemo}
-      hasLocalization={hasLocalization}
+      hasLocalization={showLocalization}
       dialog={
         isPublicDemo ? null : (
           <UploadRecordingDialog
@@ -182,7 +196,7 @@ export default function App() {
           setActiveView={handleTabSelect}
         />
       )}
-      {(!isPublicDemo || hasLocalization) && (
+      {(!isPublicDemo || showLocalization) && (
         <section
           id="panel-localization"
           role="tabpanel"

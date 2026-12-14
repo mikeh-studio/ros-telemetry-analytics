@@ -763,3 +763,213 @@ it("omits Rebuild evidence guidance from errors in readOnly mode", async () => {
     fetch.mock.calls.some(([url]) => String(url).includes("/preparation")),
   ).toBe(false);
 });
+
+it("keeps EvidencePreparation mounted across tab switches so analysis completion still loads evidence", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  let pollCount = 0;
+  let analyzed = false;
+  const fetch = vi.fn(async (url, options = {}) => {
+    if (url.endsWith("/preparation")) {
+      if (options.method === "POST") {
+        return response({ status: "running", stage: "Extracting topics" });
+      }
+      pollCount += 1;
+      if (pollCount >= 2) {
+        analyzed = true;
+        return response({ status: "completed", analysis_id: "a".repeat(32) });
+      }
+      return response({ status: "idle" });
+    }
+    if (!analyzed) {
+      return {
+        ok: false,
+        status: 404,
+        json: async () => ({ detail: "Not analyzed" }),
+      };
+    }
+    return response(url.includes("/interval?") ? interval("a") : metadata("a"));
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  try {
+    const onRebuilt = vi.fn();
+    const { rerender } = render(
+      <RecordingInvestigation
+        apiUrl=""
+        active
+        datasetId="a"
+        recordingStatus="not_analyzed"
+        onEvidenceRebuilt={onRebuilt}
+      />,
+    );
+
+    const analyzeBtn = await screen.findByRole("button", {
+      name: "Analyze recording",
+    });
+    fireEvent.click(analyzeBtn);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Analyzing recording…" }),
+      ).toBeDisabled(),
+    );
+
+    // Switch away to another tab while the preparation job is still running.
+    rerender(
+      <RecordingInvestigation
+        apiUrl=""
+        active={false}
+        datasetId="a"
+        recordingStatus="not_analyzed"
+        onEvidenceRebuilt={onRebuilt}
+      />,
+    );
+
+    // Advance timer so the background poll observes completion while inactive.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(onRebuilt).toHaveBeenCalledTimes(1);
+
+    // Return to Recording tab: evidence loads instead of staying stuck on "not analyzed".
+    rerender(
+      <RecordingInvestigation
+        apiUrl=""
+        active
+        datasetId="a"
+        recordingStatus="ready"
+        onEvidenceRebuilt={onRebuilt}
+      />,
+    );
+    expect(
+      await screen.findByRole("slider", { name: "Recorded time cursor" }),
+    ).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("clamps zero-duration recordings to positive end_s, avoids refetching on original event inspect, and guards Plot pointer dragging", async () => {
+  const m = {
+    ...metadata("a"),
+    duration_s: 0,
+    origin_ns: null,
+    incident_count: 1,
+  };
+  const entry = {
+    incident_id: "zero-inc",
+    title: "Single-message event",
+    topics: ["/a"],
+    start_s: 0,
+    end_s: 0,
+    member_count: 1,
+    explanation_status: "supported",
+  };
+  const incDetail = {
+    ...entry,
+    analysis_id: m.analysis_id,
+    display_start_s: 0,
+    display_end_s: 0,
+    focus_s: 0,
+    plot_hints: [{ topic: "/a", field: "mean_intensity" }],
+    observations: [
+      {
+        rule_id: "single_msg",
+        text: "Original event observation",
+        evidence_refs: ["orig-ev"],
+      },
+    ],
+    evidence: [
+      {
+        id: "orig-ev",
+        topic: "/a",
+        field: null,
+        start_timestamp_ns: null,
+        parameters: { count: 1 },
+      },
+    ],
+    possibilities: [],
+    limits: [],
+    next_checks: [],
+    member_events: [],
+    member_offset: 0,
+  };
+  const fetch = vi.fn(async (url) => {
+    if (url.endsWith("/preparation")) return response({ status: "idle" });
+    if (url.includes("/incidents/zero-inc?")) return response(incDetail);
+    if (url.includes("/incidents?"))
+      return response({
+        analysis_id: m.analysis_id,
+        total_count: 1,
+        incidents: [entry],
+      });
+    if (url.includes("/interval?")) return response(interval("a"));
+    return response(m);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  render(<RecordingInvestigation apiUrl="" active datasetId="a" />);
+
+  expect(
+    await screen.findByText("Original event observation"),
+  ).toBeInTheDocument();
+  await waitFor(() =>
+    expect(
+      fetch.mock.calls.some(([url]) => url.includes("/interval?")),
+    ).toBe(true),
+  );
+  // Every /interval request must clamp end_s > 0 even when duration_s === 0.
+  const intervalUrls = fetch.mock.calls
+    .map(([url]) => url)
+    .filter((url) => url.includes("/interval?"));
+  for (const url of intervalUrls) {
+    const params = new URL(url, "http://test").searchParams;
+    expect(Number(params.get("end_s"))).toBeGreaterThan(0);
+  }
+
+  // Clicking "Inspect /a · original event" with null timestamps must not throw or refetch /interval.
+  const intervalCountBefore = intervalUrls.length;
+  fireEvent.click(
+    screen.getByRole("button", { name: /Inspect \/a · original event/ }),
+  );
+  expect(
+    screen.getByText(/Inspecting \/a · original event/),
+  ).toBeInTheDocument();
+  const intervalCountAfter = fetch.mock.calls.filter(([url]) =>
+    url.includes("/interval?"),
+  ).length;
+  expect(intervalCountAfter).toBe(intervalCountBefore);
+
+  // Plot pointer guards: right-click does not scrub; mouse move without primary button stops dragging.
+  const plotSvg = screen.getByRole("img", { name: "mean_intensity for /a" });
+  plotSvg.getBoundingClientRect = () => ({
+    left: 0,
+    top: 0,
+    right: 700,
+    bottom: 135,
+    width: 700,
+    height: 135,
+  });
+  plotSvg.setPointerCapture = () => {
+    throw new Error("capture unsupported");
+  };
+  fireEvent.pointerDown(plotSvg, {
+    pointerType: "mouse",
+    button: 2,
+    clientX: 350,
+    pointerId: 1,
+  });
+  fireEvent.pointerDown(plotSvg, {
+    pointerType: "mouse",
+    button: 0,
+    buttons: 1,
+    clientX: 350,
+    pointerId: 1,
+  });
+  fireEvent.pointerMove(plotSvg, {
+    pointerType: "mouse",
+    buttons: 0,
+    clientX: 500,
+    pointerId: 1,
+  });
+  fireEvent.lostPointerCapture(plotSvg, { pointerId: 1 });
+});

@@ -562,8 +562,14 @@ def build_bundle(
         raise ValueError(f"Analysis failed: {result['results']}")
     directory = Path(result["results"][0]["output_path"])
     index = pl.read_parquet(directory / "message_index.parquet")
-    origin = int(index["timestamp_ns"].min())
-    end = int(index["timestamp_ns"].max())
+    if index.height == 0:
+        raise ValueError("Recording contains no messages")
+    origin_raw = index["timestamp_ns"].min()
+    end_raw = index["timestamp_ns"].max()
+    if origin_raw is None or end_raw is None:
+        raise ValueError("Recording contains no messages")
+    origin = int(origin_raw)
+    end = int(end_raw)
     coverage = rows(directory / "analysis_coverage.parquet")
     preview = previews(source, directory, origin, tuple(spec.get("preview_focus_s", [])))
     # Ensure results correspond to a stable source snapshot.

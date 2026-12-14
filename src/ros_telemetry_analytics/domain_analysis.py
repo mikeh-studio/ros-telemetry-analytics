@@ -1351,6 +1351,8 @@ def _analyze_header_skew(
             rows = sorted(partition.iter_rows(named=True), key=lambda row: row["timestamp_ns"])
             bag_id = rows[0]["bag_id"]
             topic = rows[0]["topic"]
+            if topic in {"/tf_static", "tf_static"} or topic.endswith("/tf_static"):
+                continue
             abs_skews_ms: list[float] = []
             skew_samples: list[tuple[int, float]] = []
             for row in rows:

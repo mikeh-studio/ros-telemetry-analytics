@@ -12,7 +12,6 @@ test("rebuilds a real recording from the button and automatically loads new evid
   page.on("pageerror", (error) => errors.push(error.message));
   // Force only the initial stale presentation; rebuilding and all results use the real API.
   let firstCatalog = true;
-  let firstDetail = true;
   await page.route("**/api/datasets", async (route) => {
     const response = await route.fetch();
     const body = await response.json();
@@ -24,23 +23,16 @@ test("rebuilds a real recording from the button and automatically loads new evid
     }
     await route.fulfill({ response, json: body });
   });
-  await page.route("**/api/investigations/lilocbench_dynamics_0", (route) => {
-    if (firstDetail) {
-      firstDetail = false;
-      return route.fulfill({
-        status: 409,
-        json: { detail: "Evidence is stale" },
-      });
-    }
-    return route.continue();
-  });
   await page.addInitScript(() => {
     localStorage.setItem("workbench.dataset", "lilocbench_dynamics_0");
     localStorage.setItem("workbench.view", "recordings");
   });
   await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Evidence needs refreshing" }),
+  ).toBeVisible({ timeout: 30_000 });
   const button = page.getByRole("button", {
-    name: "Rebuild evidence",
+    name: "Refresh analysis",
     exact: true,
   });
   await expect(button).toBeEnabled({ timeout: 30_000 });

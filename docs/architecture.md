@@ -386,15 +386,19 @@ baseline collision gate, bundled-example fidelity and the 10,000-pair boundary.
 
 ## Workbench frontend boundaries
 
-`App.jsx` composes the three mounted workspaces (**Telemetry**, **Recording**,
-and **Localization**). The shared shell (`WorkbenchShell.jsx`) owns accessible
-tabs, the header, and the **Offline mode** badge; `useWorkspaceView` owns URL
-and preference persistence and defaults to **Recording** when the API reports
-`mode: "offline"` (unless an explicit `?view=` URL parameter or user tab
-selection overrides it). `useWorkbenchState` owns catalog selection, uploads,
+`App.jsx` composes the workbench workspaces (**Telemetry**, **Recording**, and
+**Localization**), hiding **Telemetry** whenever the API reports `mode: "offline"`
+or public read-only demo mode (and hiding **Localization** in public demo mode
+when no localization evaluation is available). The shared shell
+(`WorkbenchShell.jsx`) owns accessible tabs, the header, and the **Offline mode**
+/ **Read-only demo** badges; `useWorkspaceView` owns URL and preference
+persistence and coerces `health` (including an explicit `?view=health` URL
+parameter or saved preference) to **Recording** whenever `mode: "offline"` or
+public demo mode is active. `useWorkbenchState` owns catalog selection, uploads,
 replay requests, SSE recovery, and service readiness—suppressing
 `/api/runs/current/events` SSE connections, `/api/flink/summary` polling, and
-periodic `/api/health` polling whenever `mode === "offline"`. Telemetry
+periodic `/api/health` polling whenever `mode === "offline"` or read-only demo
+mode is active. Telemetry
 presentation, replay controls, and the upload dialog are separate components;
 Recording and Localization retain their feature-specific evidence fetching.
 

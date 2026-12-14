@@ -432,3 +432,71 @@ def test_compare_rejects_invalid_inputs_and_thresholds(tmp_path: Path, write_bag
         compare_recordings(valid, valid, gap_increase_ratio_warn=0.0)
     with pytest.raises(ValueError, match="min_gap_increase_ms"):
         compare_recordings(valid, valid, min_gap_increase_ms=float("nan"))
+
+
+def test_render_diff_markdown_keeps_code_spans_clean_and_escapes_table_pipes() -> None:
+    diff = {
+        "status": "REGRESSION",
+        "baseline": {"bag_id": "warehouse_run_17__12345678"},
+        "candidate": {"bag_id": "warehouse_run_18__abcdef01"},
+        "counts": {
+            "missing_topics": 1,
+            "added_topics": 0,
+            "matched_topics": 1,
+            "regressed_topics": 1,
+            "baseline_anomalies": 0,
+            "candidate_anomalies": 1,
+            "new_anomaly_groups": 1,
+            "resolved_anomaly_groups": 0,
+            "degraded_domain_metrics": 1,
+        },
+        "reasons": ["Topic /camera/image_raw: rate dropped"],
+        "topics": {
+            "missing_in_candidate": ["/camera/image_raw"],
+            "matched": [
+                {
+                    "topic": "/sensor/scan_2d|pipe\nbreak",
+                    "baseline_rate_hz": 20.0,
+                    "candidate_rate_hz": 10.0,
+                    "baseline_max_gap_ms": 50.0,
+                    "candidate_max_gap_ms": 150.0,
+                    "baseline_status": "ok",
+                    "candidate_status": "warn",
+                    "regressed": True,
+                    "reasons": ["rate dropped 50%"],
+                }
+            ],
+        },
+        "anomalies": {
+            "new_anomalies": [
+                {
+                    "topic": "/imu/data_raw`tick",
+                    "event_type": "header_stamp_skew",
+                    "severity": "warn",
+                    "baseline_count": 0,
+                    "candidate_count": 1,
+                    "delta": 1,
+                }
+            ]
+        },
+        "domain_metrics": [
+            {
+                "domain": "odometry",
+                "topic": "/odom_filtered",
+                "metric_name": "max_pose_jump",
+                "baseline_value": 0.1,
+                "candidate_value": 1.2,
+                "baseline_status": "ok",
+                "candidate_status": "warn",
+                "status_degraded": True,
+            }
+        ],
+    }
+
+    md = render_diff_markdown(diff)
+    assert "`warehouse_run_17__12345678`" in md
+    assert "`/camera/image_raw`" in md
+    assert "`/odom_filtered`" in md
+    assert r"\_" not in md.split("## Summary")[0]
+    assert "`/sensor/scan_2d\\|pipe break`" in md
+    assert "``/imu/data_raw`tick``" in md

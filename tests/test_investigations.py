@@ -536,3 +536,46 @@ def test_frozen_bundle_loads_without_raw_bag_and_still_verifies_integrity(prepar
     )
     with pytest.raises(ValueError, match="stale"):
         evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+
+
+def test_build_bundle_rejects_empty_bag_and_double_dot_local_slug_is_valid(
+    tmp_path: Path, write_serialized_bag
+) -> None:
+    from ros_telemetry_analytics.discovery import discover_bags
+
+    # Zero-message bag raises ValueError("Recording contains no messages") instead of TypeError.
+    empty_bag = write_serialized_bag(
+        tmp_path / "empty_recording",
+        [],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    source = next(empty_bag.glob("*.mcap"))
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "investigations.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "datasets": {
+                    "empty_bag": {
+                        "name": "Empty Bag",
+                        "input": str(source.relative_to(tmp_path)),
+                        "role": "real_recording",
+                        "purpose": "Empty recording guard test",
+                        "source": "https://example.test",
+                        "license": "test",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Recording contains no messages"):
+        evidence.build_bundle(tmp_path, "empty_bag", tmp_path / "evidence")
+
+    # Filenames with consecutive dots collapse cleanly so local:<bag_id> passes storage_key().
+    dotted = tmp_path / "local" / "run..2.mcap"
+    dotted.parent.mkdir()
+    dotted.write_bytes(b"placeholder")
+    (discovered,) = discover_bags([dotted])
+    assert ".." not in discovered.bag_id
+    assert evidence.storage_key(f"local:{discovered.bag_id}").startswith("local__")

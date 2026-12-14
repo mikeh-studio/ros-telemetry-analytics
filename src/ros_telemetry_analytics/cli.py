@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.util
 import json
 import logging
 import os
 import sys
 from pathlib import Path
+
+import yaml
 
 from ros_telemetry_analytics.assets import download_asset, load_asset_config
 from ros_telemetry_analytics.config import DEFAULT_CONFIG_PATH, load_pipeline_config
@@ -157,6 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
     diff_parser.add_argument("--config", type=_path, default=None)
     diff_parser.add_argument("--rate-drop-ratio", type=float, default=0.2)
     diff_parser.add_argument("--gap-increase-ratio", type=float, default=1.5)
+    diff_parser.add_argument("--min-gap-increase-ms", type=float, default=25.0)
     return parser
 
 
@@ -166,6 +171,7 @@ def _serve(args: argparse.Namespace) -> int:
         return 2
 
     repo_root = Path(__file__).resolve().parents[2]
+    app_root = repo_root if (repo_root / "demo").is_dir() else Path.cwd().resolve()
     resolved_static: Path | None = None
     if args.static_dir is not None:
         resolved_static = args.static_dir.resolve()
@@ -173,7 +179,7 @@ def _serve(args: argparse.Namespace) -> int:
             logging.error("Static UI directory does not contain index.html: %s", resolved_static)
             return 2
     else:
-        default_dist = repo_root / "demo/web/dist"
+        default_dist = app_root / "demo/web/dist"
         if (default_dist / "index.html").is_file():
             resolved_static = default_dist.resolve()
 
@@ -201,8 +207,21 @@ def _serve(args: argparse.Namespace) -> int:
     else:
         os.environ.pop("WORKBENCH_STATIC_DIR", None)
 
-    if (repo_root / "demo").is_dir() and str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
+    if (app_root / "demo").is_dir() and str(app_root) not in sys.path:
+        sys.path.insert(0, str(app_root))
+        importlib.invalidate_caches()
+
+    try:
+        app_spec = importlib.util.find_spec("demo.api.app")
+    except (ModuleNotFoundError, ValueError):
+        app_spec = None
+    if app_spec is None:
+        print(
+            "Could not import 'demo.api.app'. Run 'ros-telemetry serve' from the "
+            "repository root or ensure the 'demo' package is on PYTHONPATH.",
+            file=sys.stderr,
+        )
+        return 2
 
     uvicorn.run("demo.api.app:app", host=args.host, port=args.port)
     return 0
@@ -227,8 +246,9 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=args.output,
                 rate_drop_ratio_warn=args.rate_drop_ratio,
                 gap_increase_ratio_warn=args.gap_increase_ratio,
+                min_gap_increase_ms=args.min_gap_increase_ms,
             )
-        except (ValueError, OSError) as error:
+        except (ValueError, OSError, yaml.YAMLError) as error:
             logging.error("Recording diff failed: %s", error)
             print(
                 json.dumps(

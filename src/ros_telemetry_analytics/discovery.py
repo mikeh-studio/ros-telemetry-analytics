@@ -24,7 +24,8 @@ INVENTORY_SCHEMA = {
 
 
 def _slug(value: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", value)
+    slug = re.sub(r"\.{2,}", ".", slug).strip("._-")
     return slug or "bag"
 
 

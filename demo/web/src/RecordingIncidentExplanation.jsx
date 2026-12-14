@@ -33,20 +33,25 @@ export default function RecordingIncidentExplanation({
   onInspect,
   onMembers,
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState("");
   const [downloadingClip, setDownloadingClip] = useState(false);
   const [clipError, setClipError] = useState("");
   const activeIncidentIdRef = useRef(incident?.incident_id);
+  const clipAbortRef = useRef(null);
   activeIncidentIdRef.current = incident?.incident_id;
 
   useEffect(() => {
-    setCopied(false);
-  }, [incident?.incident_id, incident?.start_s, incident?.end_s]);
+    setCopyStatus("");
+  }, [datasetId, analysisId, incident?.incident_id, incident?.start_s, incident?.end_s]);
 
   useEffect(() => {
     setClipError("");
     setDownloadingClip(false);
-  }, [incident?.incident_id]);
+    return () => {
+      clipAbortRef.current?.abort();
+      clipAbortRef.current = null;
+    };
+  }, [datasetId, analysisId, incident?.incident_id]);
 
   if (!incident) return null;
   const clipUrl =
@@ -57,11 +62,18 @@ export default function RecordingIncidentExplanation({
   async function downloadClip() {
     if (!clipUrl) return;
     const targetIncidentId = incident.incident_id;
+    clipAbortRef.current?.abort();
+    const controller = new AbortController();
+    clipAbortRef.current = controller;
     setClipError("");
     setDownloadingClip(true);
     try {
-      const response = await fetch(clipUrl);
-      if (activeIncidentIdRef.current !== targetIncidentId) return;
+      const response = await fetch(clipUrl, { signal: controller.signal });
+      if (
+        controller.signal.aborted ||
+        activeIncidentIdRef.current !== targetIncidentId
+      )
+        return;
       if (!response.ok) {
         let detail = "";
         try {
@@ -70,7 +82,10 @@ export default function RecordingIncidentExplanation({
         } catch {
           detail = "";
         }
-        if (activeIncidentIdRef.current === targetIncidentId) {
+        if (
+          !controller.signal.aborted &&
+          activeIncidentIdRef.current === targetIncidentId
+        ) {
           setClipError(
             detail || `Clip download failed (HTTP ${response.status})`,
           );
@@ -78,7 +93,11 @@ export default function RecordingIncidentExplanation({
         return;
       }
       const blob = await response.blob();
-      if (activeIncidentIdRef.current !== targetIncidentId) return;
+      if (
+        controller.signal.aborted ||
+        activeIncidentIdRef.current !== targetIncidentId
+      )
+        return;
       const filename = extractFilename(
         response.headers?.get?.("content-disposition"),
         `${datasetId}_${incident.incident_id}.mcap`,
@@ -92,14 +111,25 @@ export default function RecordingIncidentExplanation({
         anchor.click();
       } finally {
         anchor.remove();
-        URL.revokeObjectURL?.(objectUrl);
+        window.setTimeout(() => URL.revokeObjectURL?.(objectUrl), 1000);
       }
     } catch (reason) {
-      if (activeIncidentIdRef.current === targetIncidentId) {
-        setClipError(reason?.message || "Clip download failed");
+      if (
+        reason?.name === "AbortError" ||
+        controller.signal.aborted ||
+        activeIncidentIdRef.current !== targetIncidentId
+      ) {
+        return;
       }
+      setClipError(reason?.message || "Clip download failed");
     } finally {
-      if (activeIncidentIdRef.current === targetIncidentId) {
+      if (clipAbortRef.current === controller) {
+        clipAbortRef.current = null;
+      }
+      if (
+        !controller.signal.aborted &&
+        activeIncidentIdRef.current === targetIncidentId
+      ) {
         setDownloadingClip(false);
       }
     }
@@ -107,11 +137,15 @@ export default function RecordingIncidentExplanation({
 
   async function copyRange() {
     const text = formatTimeRange(incident, originNs);
+    if (!navigator.clipboard?.writeText) {
+      setCopyStatus("Clipboard unavailable in this browser context");
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText(text);
-      setCopied(true);
+      await navigator.clipboard.writeText(text);
+      setCopyStatus("Copied time range");
     } catch {
-      setCopied(false);
+      setCopyStatus("Clipboard unavailable in this browser context");
     }
   }
   const refs = new Map(incident.evidence.map((item) => [item.id, item]));
@@ -166,9 +200,9 @@ export default function RecordingIncidentExplanation({
             <button type="button" className="text-action" onClick={copyRange}>
               Copy time range
             </button>
-            {copied && (
+            {copyStatus && (
               <span className="recording-muted" role="status">
-                Copied time range
+                {copyStatus}
               </span>
             )}
           </div>

@@ -1,16 +1,28 @@
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 export default function EvidencePreparation({
   apiUrl,
   datasetId,
   onComplete,
   needsInitialAnalysis = false,
+  allowCompletedRecovery = true,
   variant = "header",
   label = "",
 }) {
   const [attempt, setAttempt] = useState(0);
   const [job, setJob] = useState({ status: "checking" });
+  const initialCompletionNotifiedRef = useRef(null);
   const notifyComplete = useEffectEvent(() => onComplete());
+  const notifyInitialComplete = useEffectEvent(() => {
+    if (
+      allowCompletedRecovery &&
+      (needsInitialAnalysis || label === "Refresh analysis") &&
+      initialCompletionNotifiedRef.current !== datasetId
+    ) {
+      initialCompletionNotifiedRef.current = datasetId;
+      onComplete();
+    }
+  });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -34,8 +46,12 @@ export default function EvidencePreparation({
         if (body.status === "running") {
           watching = true;
           timer = setTimeout(() => check(), 1000);
-        } else if (body.status === "completed" && watching) {
-          notifyComplete();
+        } else if (body.status === "completed") {
+          if (watching) {
+            notifyComplete();
+          } else {
+            notifyInitialComplete();
+          }
         }
       } catch (reason) {
         if (!controller.signal.aborted)

@@ -3529,6 +3529,10 @@ footer {
   border-color: var(--white);
   background: var(--chip);
 }
+.workbench-theme .recording-preview:focus-visible {
+  outline: 2px solid var(--white);
+  outline-offset: 2px;
+}
 .workbench-theme .recording-scrubber-bar {
   background: rgba(11, 11, 11, 0.96);
 }
@@ -3541,6 +3545,9 @@ footer {
   background: var(--chip);
   color: var(--white);
   border-color: var(--white);
+}
+.workbench-theme .recording-incident-options button:focus-visible {
+  outline-offset: -2px;
 }
 .workbench-theme .recording-incident-actions button.text-action {
   min-height: 0;
@@ -3765,7 +3772,7 @@ footer {
   flex-wrap: wrap;
   gap: 10px;
 }
-.workbench-theme .analysis-switch-button {
+.workbench-theme button.analysis-switch-button {
   padding: 8px 16px;
   background: var(--white);
   color: #111;
@@ -3773,7 +3780,8 @@ footer {
   font-weight: 600;
   cursor: pointer;
 }
-.workbench-theme .analysis-switch-button:hover {
+.workbench-theme button.analysis-switch-button:hover:not(:disabled) {
   background: #d9d9e4;
+  color: #111;
   border-color: #d9d9e4;
 }

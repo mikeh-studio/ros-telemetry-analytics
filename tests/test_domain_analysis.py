@@ -479,3 +479,63 @@ def test_header_receive_skew_ignores_zero_or_missing_and_warns_above_threshold(
     assert row["unit"] == "ms"
     assert row["start_timestamp_ns"] == 2_000_000_000
     assert row["end_timestamp_ns"] == 2_100_000_000
+
+
+def test_header_receive_skew_excludes_tf_static_latched_transforms(tmp_path: Path) -> None:
+    bag_id = "tf-static-bag"
+    run_dir = tmp_path / "run_tf_static"
+    records = {
+        "transforms": [
+            {
+                "bag_id": bag_id,
+                "sequence": 1,
+                "topic": "/tf_static",
+                "timestamp_ns": 10_000_000_000_000,
+                "source_timestamp_ns": 1_000_000_000,  # multi-hour latched startup transform
+                "frame_id": "base_link",
+                "child_frame_id": "laser_frame",
+                "translation_x": 0.1,
+                "translation_y": 0.0,
+                "translation_z": 0.2,
+            },
+            {
+                "bag_id": bag_id,
+                "sequence": 2,
+                "topic": "/robot1/tf_static",
+                "timestamp_ns": 10_000_000_000_000,
+                "source_timestamp_ns": 1_000_000_000,
+                "frame_id": "base_link",
+                "child_frame_id": "camera_frame",
+                "translation_x": 0.2,
+                "translation_y": 0.0,
+                "translation_z": 0.3,
+            },
+            {
+                "bag_id": bag_id,
+                "sequence": 3,
+                "topic": "/tf",
+                "timestamp_ns": 5_000_000_000,
+                "source_timestamp_ns": 4_000_000_000,  # 1000 ms skew on dynamic /tf
+                "frame_id": "odom",
+                "child_frame_id": "base_link",
+                "translation_x": 0.0,
+                "translation_y": 0.0,
+                "translation_z": 0.0,
+            },
+        ]
+    }
+    _write_records(run_dir, records)
+
+    metrics, events, _summary = run_domain_analysis(
+        run_dir, DomainAnalyticsConfig(header_skew_warn_ms=500.0)
+    )
+
+    skew_metrics = metrics.filter(pl.col("metric").str.starts_with("header_receive_skew_"))
+    skew_topics = set(skew_metrics.get_column("topic"))
+    assert "/tf_static" not in skew_topics
+    assert "/robot1/tf_static" not in skew_topics
+    assert "/tf" in skew_topics
+
+    skew_events = events.filter(pl.col("event_type") == "header_stamp_skew")
+    assert skew_events.height == 1
+    assert skew_events.item(0, "topic") == "/tf"

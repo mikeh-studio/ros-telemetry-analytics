@@ -302,6 +302,12 @@ app.add_middleware(
     **_cors_config(),
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
+    expose_headers=[
+        "Content-Disposition",
+        "X-Clip-Start-Ns",
+        "X-Clip-End-Ns",
+        "X-Clip-Message-Count",
+    ],
 )
 
 
@@ -408,12 +414,17 @@ async def health() -> JSONResponse:
 
 @app.get("/api/runs/current/snapshot")
 async def snapshot(run_id: str | None = Query(default=None)) -> dict[str, Any]:
+    if workbench_mode() == "offline" and not STORE.database_path.exists():
+        return STORE.empty_snapshot()
     return await asyncio.to_thread(STORE.snapshot, run_id)
 
 
 @app.get("/api/runs/current")
 async def current_run() -> dict[str, Any]:
-    current = await asyncio.to_thread(STORE.snapshot)
+    if workbench_mode() == "offline" and not STORE.database_path.exists():
+        current = STORE.empty_snapshot()
+    else:
+        current = await asyncio.to_thread(STORE.snapshot)
     return {
         "run_id": current["run_id"],
         "run": current["run"],
@@ -698,12 +709,19 @@ def workbench_catalog(
         )
         if item.get("duration_s") is not None:
             row["mission_duration_ms"] = item["duration_s"] * 1000
+        is_local = dataset.source == "local_filesystem" or dataset.dataset_id.startswith("local:")
+        if is_local:
+            row["selectable"] = False
         row["capabilities"] = {
-            "health": "ready" if dataset.selectable else dataset.status,
+            "health": (
+                "unsupported" if is_local else ("ready" if dataset.selectable else dataset.status)
+            ),
             "recordings": _recordings_capability(dataset, item),
             "localization": "unsupported",
         }
         if public_demo:
+            if item.get("status") in {"ready", "limited"}:
+                row["status"] = item["status"]
             if _is_synthetic_streaming_fixture(dataset):
                 row["catalog_visible"] = False
             elif (
@@ -955,6 +973,8 @@ async def localization_interval(case_id: str, evaluation_id: str) -> dict[str, A
 @app.get("/api/events")
 @app.get("/api/runs/current/events")
 async def events(request: Request) -> StreamingResponse:
+    _require_streaming_mode()
+
     async def stream() -> AsyncIterator[str]:
         initial = await asyncio.to_thread(STORE.snapshot)
         yield f"event: snapshot\ndata: {json.dumps(initial, separators=(',', ':'))}\n\n"

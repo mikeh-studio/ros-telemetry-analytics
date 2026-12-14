@@ -2157,4 +2157,163 @@ describe("ROS Workbench", () => {
       screen.queryByRole("tab", { name: "Telemetry" }),
     ).not.toBeInTheDocument();
   });
+
+  it("preserves ?view=localization in public demo mode when /api/health resolves before /api/datasets", async () => {
+    window.history.replaceState(null, "", "/?view=localization");
+    let resolveDatasets;
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            read_only: true,
+            public_demo: true,
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return new Promise((resolve) => {
+          resolveDatasets = resolve;
+        });
+      }
+      if (url.includes("/api/localization/evaluation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "available",
+            dataset_id: "localization:tuhh",
+            summary: {
+              sample_metrics: { precision: 0.9, recall: 0.8, f1: 0.85 },
+              event_metrics: {
+                precision: 0.88,
+                recall: 0.75,
+                false_alarm_event_count: 1,
+              },
+            },
+            trajectory: [],
+            event_matches: [],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByText("Read-only demo")).toBeVisible(),
+    );
+    // While /api/datasets is still in flight, Localization tab must stay visible and selected.
+    expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(window.location.search).toBe("?view=localization");
+
+    await act(async () => {
+      resolveDatasets({
+        ok: true,
+        json: async () => ({
+          default_dataset_id: "localization:tuhh",
+          datasets: [
+            {
+              dataset_id: "localization:tuhh",
+              name: "TUHH Localization",
+              source: "public_dataset",
+              capabilities: {
+                health: "unsupported",
+                recordings: "unsupported",
+                localization: "ready",
+              },
+            },
+          ],
+        }),
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(window.location.search).toBe("?view=localization");
+  });
+
+  it("defers initial offline view handoff until /api/datasets resolves even when /api/health resolves first", async () => {
+    let resolveDatasets;
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return new Promise((resolve) => {
+          resolveDatasets = resolve;
+        });
+      }
+      if (url.includes("/api/localization/evaluation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "available",
+            dataset_id: "localization:tuhh",
+            summary: {
+              sample_metrics: { precision: 0.9, recall: 0.8, f1: 0.85 },
+              event_metrics: {
+                precision: 0.88,
+                recall: 0.75,
+                false_alarm_event_count: 1,
+              },
+            },
+            trajectory: [],
+            event_matches: [],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByText("Offline mode")).toBeVisible(),
+    );
+
+    await act(async () => {
+      resolveDatasets({
+        ok: true,
+        json: async () => ({
+          default_dataset_id: "localization:tuhh",
+          datasets: [
+            {
+              dataset_id: "localization:tuhh",
+              name: "TUHH · Saved localization evaluation",
+              source: "public_dataset",
+              capabilities: {
+                health: "unsupported",
+                recordings: "unsupported",
+                localization: "ready",
+              },
+            },
+          ],
+        }),
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(window.location.search).toBe("?view=localization");
+  });
 });

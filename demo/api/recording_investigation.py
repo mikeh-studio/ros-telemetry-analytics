@@ -93,6 +93,8 @@ def router(
 
     @routes.get("/{dataset_id}/preparation")
     def preparation_status(dataset_id: str):
+        if _is_read_only():
+            return {"status": "idle", "read_only": True}
         return _preparation().status(dataset_id)
 
     def load(dataset_id: str, analysis_id: str | None = None):

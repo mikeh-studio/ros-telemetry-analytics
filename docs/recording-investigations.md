@@ -200,7 +200,7 @@ Select the recording once above all three tabs. Switching tabs does not select a
 - **Recording:** prepared incidents, reviewed examples, interval plots and source samples; works without Kafka/Flink.
 - **Localization:** a separately identified saved evaluation. Mismatched or changed evaluation identities are rejected.
 
-Availability separates dataset support, prepared analysis and runtime services; “Ready” does not mean fault-free. Uploaded and local recordings appear as `not_analyzed` until you click **Analyze recording** in the **Recording** tab (they do not automatically receive saved localization evaluations). In offline mode (`WORKBENCH_MODE=offline`), the **Telemetry** tab displays `Offline mode` and suppresses SSE/Flink polling.
+Availability separates dataset support, prepared analysis and runtime services; “Ready” does not mean fault-free. Uploaded and local recordings appear as `not_analyzed` until you click **Analyze recording** in the **Recording** tab (they do not automatically receive saved localization evaluations). In offline mode (`WORKBENCH_MODE=offline`), the **Telemetry** tab is hidden, the header displays an **Offline mode** badge, SSE/Flink polling is suppressed, and any saved or `?view=health` URL coerces to **Recording**.
 
 The recording menu supports keyboard selection and dismissal. Provenance lives under About this recording; upload remains global. Equal-width tabs stay left aligned, replay controls wrap at narrow widths, and topic rows retain full paths and observed/expected measurements.
 
@@ -238,4 +238,4 @@ Keep the default single API worker. The child shares the container's CPU and mem
 
 The tab opens with **Recording analysis** and a task instruction: select an incident or choose a time range to inspect signals and source samples. **Detected incidents** are grouped rule-based warnings, not confirmed failures. **Reviewed examples** are optional saved intervals with human-reviewed notes. **Signals and samples** identifies the shared time-range controls and plots.
 
-Evidence status describes explanation support, not confidence in a cause: **Evidence available**, **Limited evidence**, or **Explanation unavailable**. Measurements, possible explanations, uncertainty, and next checks remain separate. Chart aggregation and source identifiers remain available under **How to read the plots** and **Analysis coverage and source details**.
+Evidence status describes explanation support, not confidence in a cause: **Evidence available**, **Limited evidence**, or **Explanation unavailable**. Measurements, possible explanations, uncertainty, and next checks remain separate. Chart aggregation is summarized in the inline plot legend inside the scrubber bar, and source identifiers remain available under **Analysis coverage and source details**.

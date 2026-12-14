@@ -139,6 +139,7 @@ def test_export_incident_clip_ros1_bag_uses_ros1_profile(tmp_path: Path) -> None
     assert len(records) == 2
     for schema, channel, message in records:
         assert schema is not None
+        assert schema.name == "std_msgs/String"
         assert schema.encoding == "ros1msg"
         assert b"string data" in schema.data
         assert channel.message_encoding == "ros1"
@@ -239,3 +240,116 @@ def test_export_incident_clip_validates_arguments(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="pad_s"):
         export_incident_clip(missing, 0, 1_000_000_000, pad_s=31.0)
+
+
+def test_export_incident_clip_synthesizes_missing_schema_handles_idl_and_preserves_connections(
+    tmp_path: Path, monkeypatch, write_serialized_bag
+) -> None:
+    from types import SimpleNamespace
+
+    from rosbags.interfaces import MessageDefinition, MessageDefinitionFormat
+
+    from ros_telemetry_analytics import clip_export
+
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    StringMsg = typestore.types["std_msgs/msg/String"]
+    base_ns = 10_000_000_000
+    bag_dir = write_serialized_bag(
+        tmp_path / "ros2_db3_no_msgdef",
+        [("/chatter", StringMsg(data="hello"), base_ns)],
+        StoragePlugin.SQLITE3,
+    )
+    # Strip message_definitions from metadata.yaml to simulate older ROS 2 Humble/Foxy bags.
+    metadata_path = bag_dir / "metadata.yaml"
+    import yaml
+
+    meta = yaml.safe_load(metadata_path.read_text(encoding="utf-8"))
+    info = meta["rosbag2_bagfile_information"]
+    info["version"] = 5
+    info.pop("message_definitions", None)
+    metadata_path.write_text(yaml.safe_dump(meta), encoding="utf-8")
+
+    clip = export_incident_clip(bag_dir, start_ns=base_ns, end_ns=base_ns, pad_s=0.0)
+    assert clip.message_count == 1
+    reader = make_reader(io.BytesIO(clip.data))
+    records = list(reader.iter_messages())
+    assert len(records) == 1
+    schema, _channel, _msg = records[0]
+    assert schema is not None
+    assert schema.encoding == "ros2msg"
+    assert b"string data" in schema.data
+
+    # Test IDL encoding, unknown msgtype fallback to schema_id=0, and distinct callerid channels.
+    raw_string = typestore.serialize_cdr(StringMsg(data="hi"), "std_msgs/msg/String")
+    conn_idl = SimpleNamespace(
+        id=1,
+        topic="/idl_topic",
+        msgtype="custom_msgs/msg/Sample",
+        msgdef=MessageDefinition(MessageDefinitionFormat.IDL, "module custom_msgs {};"),
+        ext=SimpleNamespace(serialization_format="cdr"),
+    )
+    conn_unknown = SimpleNamespace(
+        id=2,
+        topic="/unknown_topic",
+        msgtype="nonexistent_pkg/msg/Missing",
+        msgdef=MessageDefinition(MessageDefinitionFormat.NONE, ""),
+        ext=SimpleNamespace(serialization_format="cdr"),
+    )
+
+    class FakeReader:
+        def __init__(self, connections, msgs):
+            self.connections = connections
+            self._msgs = msgs
+            self.typestore = typestore
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def messages(self, **_kwargs):
+            return iter(self._msgs)
+
+    monkeypatch.setattr(
+        clip_export,
+        "open_bag",
+        lambda _source: FakeReader(
+            [conn_idl, conn_unknown],
+            [(conn_idl, base_ns, raw_string), (conn_unknown, base_ns, raw_string)],
+        ),
+    )
+    fake_clip = export_incident_clip(bag_dir, start_ns=base_ns, end_ns=base_ns, pad_s=0.0)
+    fake_reader = make_reader(io.BytesIO(fake_clip.data))
+    by_topic = {
+        channel.topic: (schema, channel) for schema, channel, _ in fake_reader.iter_messages()
+    }
+    assert by_topic["/idl_topic"][0] is not None
+    assert by_topic["/idl_topic"][0].encoding == "ros2idl"
+    assert by_topic["/unknown_topic"][0] is None
+    assert by_topic["/unknown_topic"][1].schema_id == 0
+
+    # Test ROS 1 distinct /tf publishers with different callerids keep separate channels.
+    monkeypatch.undo()
+    ros1_ts = get_typestore(Stores.ROS1_NOETIC)
+    Ros1String = ros1_ts.types["std_msgs/msg/String"]
+    ros1_bag = tmp_path / "two_callers.bag"
+    with Ros1Writer(ros1_bag) as writer:
+        c1 = writer.add_connection(
+            "/tf", "std_msgs/msg/String", typestore=ros1_ts, callerid="/pub_a"
+        )
+        c2 = writer.add_connection(
+            "/tf", "std_msgs/msg/String", typestore=ros1_ts, callerid="/pub_b"
+        )
+        raw1 = ros1_ts.serialize_ros1(Ros1String(data="a"), "std_msgs/msg/String")
+        raw2 = ros1_ts.serialize_ros1(Ros1String(data="b"), "std_msgs/msg/String")
+        writer.write(c1, base_ns, raw1)
+        writer.write(c2, base_ns + 1000, raw2)
+
+    tf_clip = export_incident_clip(ros1_bag, start_ns=base_ns, end_ns=base_ns + 2000, pad_s=0.0)
+    tf_reader = make_reader(io.BytesIO(tf_clip.data))
+    summary = tf_reader.get_summary()
+    assert summary is not None
+    assert len(summary.channels) == 2
+    caller_ids = {ch.metadata.get("callerid") for ch in summary.channels.values()}
+    assert caller_ids == {"/pub_a", "/pub_b"}

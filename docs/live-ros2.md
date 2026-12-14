@@ -31,7 +31,7 @@ from the gateway itself; neither alone establishes the physical root cause.
 Gateway entry point for an existing reachable ROS publisher:
 
 ```bash
-docker compose -f compose.yaml -f compose.live.yaml up --build
+docker compose -f compose.yaml -f compose.streaming.yaml -f compose.live.yaml up --build
 ```
 
 The profile uses ROS domain 42 by default. A simulator or robot publisher must
@@ -42,7 +42,7 @@ QoS explicitly. Incompatible QoS callbacks become gateway event records.
 ## Bundled navigation experiment
 
 ```bash
-docker compose -f compose.yaml -f compose.live.yaml -f compose.simulation.yaml \
+docker compose -f compose.yaml -f compose.streaming.yaml -f compose.live.yaml -f compose.simulation.yaml \
   --profile mission up --build
 ```
 
@@ -57,7 +57,7 @@ The default gateway session is two minutes. A reused closed gateway volume only
 drains its previous session. To start another session after it has fully drained:
 
 ```bash
-docker compose -f compose.yaml -f compose.live.yaml -f compose.simulation.yaml \
+docker compose -f compose.yaml -f compose.streaming.yaml -f compose.live.yaml -f compose.simulation.yaml \
   run --rm gateway python3 -m demo.gateway.ros_node \
   --config configs/gateway_nav2.yaml --new-session
 ```

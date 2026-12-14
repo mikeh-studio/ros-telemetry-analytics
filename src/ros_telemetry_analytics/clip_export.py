@@ -62,6 +62,43 @@ def _schema_bytes(connection: Any) -> bytes:
     return b""
 
 
+def _schema_name(msgtype: str, *, is_ros1: bool) -> str:
+    if is_ros1:
+        return msgtype.replace("/msg/", "/")
+    return msgtype
+
+
+def _schema_encoding(connection: Any, *, is_ros1: bool, synthesized: bool) -> str:
+    if is_ros1:
+        return "ros1msg"
+    if not synthesized:
+        msgdef_format = getattr(getattr(connection, "msgdef", None), "format", None)
+        if getattr(msgdef_format, "name", None) == "IDL":
+            return "ros2idl"
+    return "ros2msg"
+
+
+def _resolve_schema(connection: Any, reader: Any, *, is_ros1: bool) -> tuple[str, str, bytes]:
+    schema_name = _schema_name(connection.msgtype, is_ros1=is_ros1)
+    schema_data = _schema_bytes(connection)
+    synthesized = False
+    if not schema_data:
+        typestore = getattr(reader, "typestore", None)
+        if typestore is not None:
+            try:
+                generated = typestore.generate_msgdef(
+                    connection.msgtype,
+                    ros_version=1 if is_ros1 else 2,
+                )
+                if generated and generated[0]:
+                    schema_data = generated[0].encode("utf-8")
+                    synthesized = True
+            except Exception:
+                schema_data = b""
+    schema_encoding = _schema_encoding(connection, is_ros1=is_ros1, synthesized=synthesized)
+    return schema_name, schema_encoding, schema_data
+
+
 def _message_encoding(connection: Any, source_format: str) -> str:
     if source_format == "rosbag1":
         return "ros1"
@@ -143,15 +180,14 @@ def export_incident_clip(
 
     is_ros1 = source.format == "rosbag1"
     profile = "ros1" if is_ros1 else "ros2"
-    schema_encoding = "ros1msg" if is_ros1 else "ros2msg"
 
     chunk_size = min(1024 * 1024, max(4096, max_bytes // 4))
     buffer = _BoundedBytesIO(max_bytes)
     writer = McapWriter(buffer, chunk_size=chunk_size)
     writer.start(profile=profile, library="ros-telemetry-analytics")
 
-    schema_ids: dict[tuple[str, bytes], int] = {}
-    channel_ids: dict[tuple[str, str], int] = {}
+    schema_ids: dict[tuple[str, str, bytes], int] = {}
+    channel_ids: dict[tuple[Any, str, str, str, tuple[tuple[str, str], ...]], int] = {}
     channel_sequences: dict[int, int] = {}
     exported_topics: set[str] = set()
     message_count = 0
@@ -171,24 +207,37 @@ def export_incident_clip(
             for connection, timestamp, rawdata in stream:
                 if timestamp < clip_start_ns or timestamp > clip_end_ns:
                     continue
-                channel_key = (connection.topic, connection.msgtype)
+                message_encoding = _message_encoding(connection, source.format)
+                metadata = _channel_metadata(connection, source.format)
+                channel_key = (
+                    getattr(connection, "id", None),
+                    connection.topic,
+                    connection.msgtype,
+                    message_encoding,
+                    tuple(sorted(metadata.items())),
+                )
                 channel_id = channel_ids.get(channel_key)
                 if channel_id is None:
-                    schema_data = _schema_bytes(connection)
-                    schema_key = (connection.msgtype, schema_data)
-                    schema_id = schema_ids.get(schema_key)
-                    if schema_id is None:
-                        schema_id = writer.register_schema(
-                            name=connection.msgtype,
-                            encoding=schema_encoding,
-                            data=schema_data,
-                        )
-                        schema_ids[schema_key] = schema_id
+                    schema_name, schema_encoding, schema_data = _resolve_schema(
+                        connection, reader, is_ros1=is_ros1
+                    )
+                    if schema_data:
+                        schema_key = (schema_name, schema_encoding, schema_data)
+                        schema_id = schema_ids.get(schema_key)
+                        if schema_id is None:
+                            schema_id = writer.register_schema(
+                                name=schema_name,
+                                encoding=schema_encoding,
+                                data=schema_data,
+                            )
+                            schema_ids[schema_key] = schema_id
+                    else:
+                        schema_id = 0
                     channel_id = writer.register_channel(
                         topic=connection.topic,
-                        message_encoding=_message_encoding(connection, source.format),
+                        message_encoding=message_encoding,
                         schema_id=schema_id,
-                        metadata=_channel_metadata(connection, source.format),
+                        metadata=metadata,
                     )
                     channel_ids[channel_key] = channel_id
                     channel_sequences[channel_id] = 0

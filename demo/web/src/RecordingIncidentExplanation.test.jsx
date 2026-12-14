@@ -88,7 +88,8 @@ it("keeps hypotheses untested and makes real evidence navigable", () => {
   ).not.toBeInTheDocument();
 });
 
-it("downloads incident clip as a blob and copies formatted time range with status feedback", async () => {
+it("downloads incident clip as a blob with deferred revocation and copies formatted time range with status feedback", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
@@ -116,38 +117,47 @@ it("downloads incident clip as a blob and copies formatted time range with statu
     clickedAnchors.push({ href: this.href, download: this.download });
   });
 
-  render(
-    <RecordingIncidentExplanation
-      incident={incident}
-      apiUrl="http://localhost:8000"
-      datasetId="local:run 1.mcap"
-      analysisId="abc123"
-      originNs="1000000000000000000"
-      onInspect={() => {}}
-      onMembers={() => {}}
-    />,
-  );
+  try {
+    render(
+      <RecordingIncidentExplanation
+        incident={incident}
+        apiUrl="http://localhost:8000"
+        datasetId="local:run 1.mcap"
+        analysisId="abc123"
+        originNs="1000000000000000000"
+        onInspect={() => {}}
+        onMembers={() => {}}
+      />,
+    );
 
-  fireEvent.click(
-    screen.getByRole("button", { name: "Download clip (.mcap)" }),
-  );
-  await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledTimes(1));
-  expect(fetchMock).toHaveBeenCalledWith(
-    "http://localhost:8000/api/investigations/local%3Arun%201.mcap/incidents/inc-001/clip?analysis_id=abc123&pad_s=2",
-  );
-  expect(createObjectURL).toHaveBeenCalledWith(clipBlob);
-  expect(clickedAnchors).toEqual([
-    { href: "blob:clip-object-url", download: "run1_inc-001.mcap" },
-  ]);
-  expect(revokeObjectURL).toHaveBeenCalledWith("blob:clip-object-url");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Download clip (.mcap)" }),
+    );
+    await waitFor(() => expect(clickedAnchors).toHaveLength(1));
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://localhost:8000/api/investigations/local%3Arun%201.mcap/incidents/inc-001/clip?analysis_id=abc123&pad_s=2",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(createObjectURL).toHaveBeenCalledWith(clipBlob);
+    expect(clickedAnchors).toEqual([
+      { href: "blob:clip-object-url", download: "run1_inc-001.mcap" },
+    ]);
+    // Revocation is deferred so Safari can read the blob before cleanup.
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1000);
+    expect(revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:clip-object-url");
 
-  fireEvent.click(screen.getByRole("button", { name: "Copy time range" }));
-  await waitFor(() =>
-    expect(screen.getByRole("status")).toHaveTextContent("Copied time range"),
-  );
-  expect(writeText).toHaveBeenCalledWith(
-    "1.000s–2.000s (1000000001000000000–1000000002000000000 ns)",
-  );
+    fireEvent.click(screen.getByRole("button", { name: "Copy time range" }));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("Copied time range"),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      "1.000s–2.000s (1000000001000000000–1000000002000000000 ns)",
+    );
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("renders inline alert on 413/404 clip errors and clears error when incident changes", async () => {
@@ -255,4 +265,83 @@ it("copies relative time range when originNs is omitted", async () => {
     expect(screen.getByRole("status")).toHaveTextContent("Copied time range"),
   );
   expect(writeText).toHaveBeenCalledWith("1.000s–2.000s");
+});
+
+it("aborts in-flight clip download on incident change or unmount without triggering download or alert", async () => {
+  let capturedSignal;
+  const fetchMock = vi.fn(
+    (_url, options) =>
+      new Promise((_resolve, reject) => {
+        capturedSignal = options.signal;
+        options.signal.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click");
+
+  const { rerender, unmount } = render(
+    <RecordingIncidentExplanation
+      incident={incident}
+      apiUrl="http://localhost:8000"
+      datasetId="local:run.mcap"
+      analysisId="abc123"
+      onInspect={() => {}}
+      onMembers={() => {}}
+    />,
+  );
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "Download clip (.mcap)" }),
+  );
+  expect(capturedSignal.aborted).toBe(false);
+
+  rerender(
+    <RecordingIncidentExplanation
+      incident={{ ...incident, incident_id: "inc-002" }}
+      apiUrl="http://localhost:8000"
+      datasetId="local:run.mcap"
+      analysisId="abc123"
+      onInspect={() => {}}
+      onMembers={() => {}}
+    />,
+  );
+  expect(capturedSignal.aborted).toBe(true);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(clickSpy).not.toHaveBeenCalled();
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "Download clip (.mcap)" }),
+  );
+  const unmountSignal = capturedSignal;
+  expect(unmountSignal.aborted).toBe(false);
+  unmount();
+  expect(unmountSignal.aborted).toBe(true);
+});
+
+it("reports an unavailable clipboard status when navigator.clipboard is missing", async () => {
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: undefined,
+  });
+
+  render(
+    <RecordingIncidentExplanation
+      incident={incident}
+      apiUrl=""
+      datasetId="upload:bag.mcap"
+      analysisId="def456"
+      onInspect={() => {}}
+      onMembers={() => {}}
+    />,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Copy time range" }));
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "Clipboard unavailable in this browser context",
+  );
+  expect(screen.queryByText("Copied time range")).not.toBeInTheDocument();
 });
