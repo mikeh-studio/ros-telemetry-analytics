@@ -134,33 +134,26 @@ def _mcap_source_files(source_path: Path) -> list[Path]:
     if source_path.is_file():
         return [source_path]
     resolved_dir = source_path.resolve()
-    metadata_path = source_path / "metadata.yaml"
-    if metadata_path.is_file():
-        try:
-            payload = yaml.safe_load(metadata_path.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError):
-            payload = {}
-        if isinstance(payload, dict):
-            info = payload.get("rosbag2_bagfile_information")
-            rel_paths = info.get("relative_file_paths") if isinstance(info, dict) else None
-            if isinstance(rel_paths, list):
-                referenced: list[Path] = []
-                for rel in rel_paths:
-                    if not isinstance(rel, str) or not rel:
-                        continue
-                    candidate = (resolved_dir / rel).resolve()
-                    if (
-                        candidate.is_relative_to(resolved_dir)
-                        and candidate.is_file()
-                        and candidate.suffix.lower() == ".mcap"
-                    ):
-                        referenced.append(candidate)
-                if referenced:
-                    return referenced
-    return sorted(
-        (path for path in resolved_dir.rglob("*.mcap") if path.is_file()),
-        key=lambda path: str(path),
-    )
+    # Use only the files declared by rosbag2. A partial list would silently
+    # drop messages and a directory scan could mix in unrelated recordings.
+    try:
+        payload = yaml.safe_load((resolved_dir / "metadata.yaml").read_text(encoding="utf-8"))
+        paths = payload["rosbag2_bagfile_information"]["relative_file_paths"]
+    except (yaml.YAMLError, KeyError, TypeError) as exc:
+        raise ValueError("Invalid MCAP directory metadata") from exc
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("Missing MCAP segment list")
+    segments: dict[Path, None] = {}
+    for relative in paths:
+        if not isinstance(relative, str) or Path(relative).is_absolute():
+            raise ValueError("Invalid relative MCAP segment path")
+        segment = (resolved_dir / relative).resolve()
+        if not segment.is_relative_to(resolved_dir) or segment.suffix.lower() != ".mcap":
+            raise ValueError("Invalid MCAP segment location or format")
+        if not segment.is_file() or segment in segments:
+            raise ValueError("Missing or duplicate MCAP segment")
+        segments[segment] = None
+    return list(segments)
 
 
 def _export_mcap_direct(
@@ -172,9 +165,6 @@ def _export_mcap_direct(
     topics: set[str] | None,
 ) -> tuple[int, set[str]]:
     mcap_files = _mcap_source_files(source_path)
-    if not mcap_files:
-        writer.start(profile="ros2", library="ros-telemetry-analytics")
-        return 0, set()
 
     schema_ids: dict[tuple[str, str, bytes], int] = {}
     channel_ids: dict[tuple[int, str, int, str, tuple[tuple[str, str], ...]], int] = {}

@@ -196,7 +196,7 @@ test("recorded demo keeps all four robot signals and no fabricated gateway strea
   );
 });
 
-test("initial readiness arriving after the snapshot does not expand a healthy pipeline", async ({
+test("an event stream connecting after the snapshot does not expand a healthy pipeline", async ({
   page,
 }) => {
   await openFixture(page, base, { deferOpen: true });

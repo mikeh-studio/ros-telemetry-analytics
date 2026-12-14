@@ -606,3 +606,48 @@ def test_compare_detects_loss_of_previously_measurable_topic_rate(tmp_path: Path
     assert any("rate became unmeasurable" in reason for reason in matched["reasons"])
     assert any("candidate message_count=1" in reason for reason in matched["reasons"])
     _validator().validate(result)
+
+
+@pytest.mark.parametrize("field", ["pipeline_status", "bag_id", "topic_count", "message_count"])
+def test_diff_requires_analysis_identity_and_counts(tmp_path: Path, field: str) -> None:
+    directory = _write_analyzed_dir(tmp_path / "run", bag_id="run", topics=[])
+    path = directory / "summary.json"
+    summary = json.loads(path.read_text())
+    del summary[field]
+    path.write_text(json.dumps(summary))
+    with pytest.raises(ValueError, match=field):
+        compare_recordings(directory, directory)
+
+
+def test_diff_rejects_truncated_anomaly_table(tmp_path: Path) -> None:
+    base = _write_analyzed_dir(tmp_path / "base", bag_id="base", topics=[])
+    candidate = _write_analyzed_dir(
+        tmp_path / "candidate",
+        bag_id="candidate",
+        topics=[],
+        anomalies=[{"topic": "/imu", "event_type": "accel_spike", "severity": "warn"}],
+    )
+    pl.DataFrame(schema=EVENT_SCHEMA).write_parquet(candidate / "anomaly_events.parquet")
+    with pytest.raises(ValueError, match="event_count"):
+        compare_recordings(base, candidate)
+
+
+def test_diff_allows_multiple_message_types_per_topic(tmp_path: Path) -> None:
+    directory = _write_analyzed_dir(
+        tmp_path / "multi",
+        bag_id="run",
+        topics=[{"topic": "/data", "message_count": 5}],
+    )
+    path = directory / "summary.json"
+    summary = json.loads(path.read_text())
+    summary["topic_count"] = 2
+    path.write_text(json.dumps(summary))
+    pl.DataFrame(
+        {
+            "bag_id": ["run", "run"],
+            "topic": ["/data", "/data"],
+            "message_type": ["std_msgs/msg/String", "std_msgs/msg/Int32"],
+            "message_count": [3, 2],
+        }
+    ).write_parquet(directory / "topic_manifest.parquet")
+    assert compare_recordings(directory, directory)["status"] == "PASS"

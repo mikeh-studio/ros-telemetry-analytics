@@ -105,12 +105,14 @@ def _load_analyzed_directory(directory: Path, role: str, input_kind: str) -> _Re
     if not isinstance(summary, dict):
         raise ValueError(f"{role} summary.json must be a JSON object")
     pipeline_status = summary.get("pipeline_status")
-    if pipeline_status is not None and (
-        not isinstance(pipeline_status, str) or pipeline_status.lower() != "success"
-    ):
+    if pipeline_status != "success":
         raise ValueError(
             f"{role} summary.json reports non-success pipeline_status: {pipeline_status!r}"
         )
+
+    bag_id = summary.get("bag_id")
+    if not isinstance(bag_id, str) or not bag_id.strip():
+        raise ValueError(f"{role} summary.json is missing a valid bag_id")
 
     topic_health = _read_parquet_rows(
         directory / "topic_health.parquet",
@@ -146,66 +148,60 @@ def _load_analyzed_directory(directory: Path, role: str, input_kind: str) -> _Re
         f"{role} anomaly_events.parquet",
     )
 
-    bag_ids: set[str] = set()
-    summary_bag_id = summary.get("bag_id")
-    if summary_bag_id is not None:
-        bag_ids.add(str(summary_bag_id))
-    for table_rows in (topic_health, domain_metrics, anomaly_events):
-        for row in table_rows:
-            row_bag_id = row.get("bag_id")
-            if row_bag_id is not None:
-                bag_ids.add(str(row_bag_id))
-    if len(bag_ids) > 1:
-        raise ValueError(
-            f"{role} analyzed directory has inconsistent bag_id values: {sorted(bag_ids)}"
-        )
+    for name, rows in (
+        ("topic_health", topic_health),
+        ("domain_metrics", domain_metrics),
+        ("anomaly_events", anomaly_events),
+    ):
+        if any(row.get("bag_id") != bag_id for row in rows):
+            raise ValueError(f"{role} {name}.parquet has inconsistent bag_id values")
 
-    total_topic_messages = 0
+    def check_count(field: str, expected: Any, actual: int) -> None:
+        if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+            raise ValueError(f"{role} summary.json has invalid {field}: {expected!r}")
+        if expected != actual:
+            raise ValueError(
+                f"{role} summary.json {field} ({expected}) does not match artifact count ({actual})"
+            )
+
+    topic_counts: dict[str, int] = {}
     for row in topic_health:
-        raw_count = row.get("message_count")
-        if raw_count is None:
-            count = 0
-        elif isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
+        topic = row["topic"]
+        if not isinstance(topic, str) or not topic or topic in topic_counts:
             raise ValueError(
-                f"{role} topic_health.parquet has invalid message_count for topic "
-                f"{row.get('topic')!r}: {raw_count!r}"
+                f"{role} topic_health.parquet has invalid or duplicate topic {topic!r}"
             )
-        else:
-            count = raw_count
-        total_topic_messages += count
+        count = row["message_count"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError(f"{role} invalid message_count for topic {topic!r}: {count!r}")
+        topic_counts[topic] = count
 
-    if "message_count" in summary:
-        summary_message_count = summary["message_count"]
-        if (
-            isinstance(summary_message_count, bool)
-            or not isinstance(summary_message_count, int)
-            or summary_message_count < 0
-        ):
-            raise ValueError(
-                f"{role} summary.json has invalid message_count: {summary_message_count!r}"
-            )
-        if summary_message_count != total_topic_messages:
-            raise ValueError(
-                f"{role} summary.json message_count ({summary_message_count}) does not match "
-                f"topic_health.parquet total ({total_topic_messages})"
-            )
+    check_count("message_count", summary.get("message_count"), sum(topic_counts.values()))
+    # A topic can have multiple message types. The scanner counts each pair
+    # while topic_health aggregates all types with the same topic name.
+    topic_count = len(topic_counts)
+    manifest_path = directory / "topic_manifest.parquet"
+    if summary.get("topic_count") != topic_count and manifest_path.is_file():
+        manifest = _read_parquet_rows(
+            manifest_path,
+            {"bag_id", "topic", "message_type", "message_count"},
+            f"{role} topic_manifest.parquet",
+        )
+        totals: Counter[str] = Counter()
+        for row in manifest:
+            if row["bag_id"] != bag_id:
+                raise ValueError(f"{role} topic_manifest.parquet has inconsistent bag_id values")
+            totals[row["topic"]] += row["message_count"]
+        if dict(totals) != topic_counts:
+            raise ValueError(f"{role} topic_manifest.parquet disagrees with topic health")
+        topic_count = len(manifest)
+    check_count("topic_count", summary.get("topic_count"), topic_count)
 
-    if "topic_count" in summary:
-        summary_topic_count = summary["topic_count"]
-        if (
-            isinstance(summary_topic_count, bool)
-            or not isinstance(summary_topic_count, int)
-            or summary_topic_count < 0
-        ):
-            raise ValueError(
-                f"{role} summary.json has invalid topic_count: {summary_topic_count!r}"
-            )
-        if summary_topic_count != len(topic_health):
-            raise ValueError(
-                f"{role} summary.json topic_count ({summary_topic_count}) does not match "
-                f"topic_health.parquet row count ({len(topic_health)})"
-            )
-
+    domain = summary.get("domain_analysis")
+    if isinstance(domain, dict):
+        for field, table in (("metric_count", domain_metrics), ("event_count", anomaly_events)):
+            if field in domain:
+                check_count(field, domain[field], len(table))
     return _RecordingArtifacts(
         path=directory.resolve(),
         input_kind=input_kind,

@@ -461,3 +461,7 @@ def test_export_incident_clip_preserves_mcap_publish_time_and_sequence(tmp_path:
         (base_ns, base_ns - 3_000, 100),
         (base_ns + 2_000, base_ns - 1_000, 102),
     ]
+
+    part_b.rename(bag_dir / "unrelated.mcap")
+    with pytest.raises(ValueError, match="Missing or duplicate MCAP segment"):
+        export_incident_clip(bag_dir, base_ns, base_ns + 10_000, pad_s=0.0)

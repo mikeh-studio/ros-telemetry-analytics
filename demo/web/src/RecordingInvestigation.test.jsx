@@ -432,6 +432,7 @@ it("resets retained context when the analysis changes while away", async () => {
   m.analysis_id = "new-analysis";
   m.incident_count = 0;
   rerender(<RecordingInvestigation apiUrl="" active datasetId="a" />);
+  await screen.findByText(/No incidents found by the current checks/);
   await waitFor(() =>
     expect(screen.getByRole("slider")).toHaveAttribute("max", "10"),
   );

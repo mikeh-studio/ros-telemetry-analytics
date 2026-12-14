@@ -249,7 +249,15 @@ def main(argv: list[str] | None = None) -> int:
                 gap_increase_ratio_warn=args.gap_increase_ratio,
                 min_gap_increase_ms=args.min_gap_increase_ms,
             )
-        except (ValueError, OSError, yaml.YAMLError, KeyError, TypeError, re.error) as error:
+        except (
+            ValueError,
+            OSError,
+            yaml.YAMLError,
+            KeyError,
+            TypeError,
+            OverflowError,
+            re.error,
+        ) as error:
             logging.error("Recording diff failed: %s", error)
             print(
                 json.dumps(

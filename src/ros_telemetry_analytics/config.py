@@ -149,7 +149,9 @@ def load_pipeline_config(
     """Load and validate pipeline configuration, applying CLI path overrides."""
     config_path = config_path.expanduser().resolve()
     with config_path.open("r", encoding="utf-8") as config_file:
-        raw = yaml.safe_load(config_file) or {}
+        raw = yaml.safe_load(config_file)
+    if raw is None:
+        raw = {}
 
     if not isinstance(raw, dict):
         raise ValueError("pipeline configuration root must be a mapping")
