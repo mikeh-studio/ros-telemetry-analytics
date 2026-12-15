@@ -6,26 +6,32 @@ import heapq
 import inspect
 import io
 import math
+import os
 import re
+import struct
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import lz4.frame
 import yaml
 import zstandard
+from mcap.data_stream import ReadDataStream
 from mcap.reader import SeekingReader
 from mcap.reader import make_reader as make_mcap_reader
 from mcap.records import Channel as McapChannel
-from mcap.records import DataEnd as McapDataEnd
 from mcap.records import Header as McapHeader
-from mcap.records import Message as McapMessage
+from mcap.records import Opcode as McapOpcode
 from mcap.records import Schema as McapSchema
-from mcap.stream_reader import StreamReader as McapStreamReader
 from mcap.writer import Writer as McapWriter
 
 from ros_telemetry_analytics.discovery import discover_bags
 from ros_telemetry_analytics.reader import open_bag
+
+MCAP_MAGIC = b"\x89MCAP0\r\n"
+_SKIP_CHUNK_BYTES = 65_536
+_MAX_METADATA_RECORD_BYTES = 16 * 1024 * 1024
 
 NS_PER_SECOND = 1_000_000_000
 MAX_PAD_SECONDS = 30.0
@@ -183,26 +189,160 @@ def _mcap_source_metadata(source_path: Path) -> tuple[list[Path], str | None]:
     return list(segments), compression_mode
 
 
+class _FullReadStream:
+    """Stream adapter that loops until `size` bytes are read or true EOF is reached."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            return self._inner.read()
+        if size == 0:
+            return b""
+        first = self._inner.read(size)
+        if not first or len(first) == size:
+            return first
+        chunks = [first]
+        remaining = size - len(first)
+        while remaining > 0:
+            chunk = self._inner.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def seekable(self) -> bool:
+        return bool(getattr(self._inner, "seekable", lambda: False)())
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return self._inner.seek(offset, whence)
+
+
+class _LimitedReader:
+    """File-like reader capped to exactly `limit` bytes from an underlying stream."""
+
+    def __init__(self, inner: Any, limit: int) -> None:
+        self._inner = inner
+        self.remaining = limit
+
+    def read(self, size: int = -1) -> bytes:
+        if self.remaining <= 0:
+            return b""
+        to_read = self.remaining if (size is None or size < 0) else min(size, self.remaining)
+        if to_read == 0:
+            return b""
+        data = self._inner.read(to_read)
+        self.remaining -= len(data)
+        return data
+
+    def seekable(self) -> bool:
+        return False
+
+
+def _read_exact(stream: Any, size: int) -> bytes:
+    if size == 0:
+        return b""
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("Unexpected EOF while reading MCAP stream")
+    return data
+
+
+def _skip_exact(stream: Any, size: int) -> None:
+    if size <= 0:
+        return
+    if getattr(stream, "seekable", lambda: False)():
+        stream.seek(size, os.SEEK_CUR)
+        return
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(min(remaining, _SKIP_CHUNK_BYTES))
+        if not chunk:
+            raise ValueError("Unexpected EOF while skipping MCAP record")
+        remaining -= len(chunk)
+
+
 def _decompress_zstd_bounded(
     payload: bytes,
     *,
     decompressor: zstandard.ZstdDecompressor,
     max_bytes: int,
 ) -> bytes:
+    if max_bytes < 0:
+        raise ClipLimitError("Exported MCAP clip exceeds maximum size budget")
+    if not payload:
+        raise ValueError("Failed to decompress ROS 2 message payload: empty zstd frame")
     try:
-        with decompressor.stream_reader(io.BytesIO(payload)) as reader:
+        params = zstandard.get_frame_parameters(payload)
+    except zstandard.ZstdError as exc:
+        raise ValueError(f"Failed to decompress ROS 2 message payload: {exc}") from exc
+    if params.content_size != zstandard.CONTENTSIZE_UNKNOWN and params.content_size > max_bytes:
+        raise ClipLimitError(f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes")
+    try:
+        with decompressor.stream_reader(io.BytesIO(payload), read_across_frames=True) as reader:
             output = reader.read(max_bytes + 1)
     except zstandard.ZstdError as exc:
         raise ValueError(f"Failed to decompress ROS 2 message payload: {exc}") from exc
     if len(output) > max_bytes:
         raise ClipLimitError(f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes")
+    # Verify every frame in the payload terminated cleanly (no truncated EOF).
+    remaining = payload
+    try:
+        while remaining:
+            dobj = decompressor.decompressobj()
+            dobj.decompress(remaining)
+            if not dobj.eof:
+                raise ValueError(
+                    "Failed to decompress ROS 2 message payload: incomplete zstd frame"
+                )
+            remaining = dobj.unconsumed_tail
+    except zstandard.ZstdError as exc:
+        raise ValueError(f"Failed to decompress ROS 2 message payload: {exc}") from exc
+    return output
+
+
+def _decompress_zstd_stream_bounded(
+    limited_stream: _LimitedReader,
+    *,
+    decompressor: zstandard.ZstdDecompressor,
+    max_bytes: int,
+) -> bytes:
+    """Decompress a single ROS 2 message from a bounded sub-stream with memory & EOF checks."""
+    if max_bytes < 0:
+        raise ClipLimitError("Exported MCAP clip exceeds maximum size budget")
+    # Cap raw compressed bytes read into memory to prevent unbounded allocation.
+    raw_cap = max(max_bytes + 65_536, 131_072)
+    if limited_stream.remaining <= raw_cap:
+        raw_payload = _read_exact(limited_stream, limited_stream.remaining)
+        return _decompress_zstd_bounded(
+            raw_payload,
+            decompressor=decompressor,
+            max_bytes=max_bytes,
+        )
+    # Oversized compressed payload: stream-decompress directly up to max_bytes + 1.
+    try:
+        with decompressor.stream_reader(
+            _FullReadStream(limited_stream), read_across_frames=True
+        ) as reader:
+            output = reader.read(max_bytes + 1)
+    except zstandard.ZstdError as exc:
+        raise ValueError(f"Failed to decompress ROS 2 message payload: {exc}") from exc
+    if len(output) > max_bytes:
+        raise ClipLimitError(f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes")
+    if limited_stream.remaining > 0:
+        raise ValueError("Failed to decompress ROS 2 message payload: trailing compressed bytes")
     return output
 
 
 def _summary_supports_seeking(reader: Any) -> bool:
     if not isinstance(reader, SeekingReader):
         return False
-    summary = reader.get_summary()
+    try:
+        summary = reader.get_summary()
+    except Exception:
+        return False
     if summary is None or not summary.chunk_indexes:
         return False
     schemas = summary.schemas or {}
@@ -236,6 +376,220 @@ def _iter_seeking_messages(
     )
 
 
+def _scan_mcap_records_stream(
+    stream: Any,
+    *,
+    file_idx: int,
+    clip_start_ns: int,
+    clip_end_ns: int,
+    topics: set[str] | None,
+    compression_mode: str | None,
+    decompressor: zstandard.ZstdDecompressor | None,
+    max_bytes: int,
+    budget_state: list[int],
+    schemas: dict[int, McapSchema],
+    channels: dict[int, McapChannel],
+    items: list[tuple[int, int, int, Any, Any, bytes, int, int, bool]],
+    msg_counter: list[int],
+    profile_holder: list[str],
+    in_chunk: bool = False,
+) -> bool:
+    """Stream-scan MCAP records without materializing out-of-window payloads or whole chunks."""
+    while True:
+        prefix = stream.read(9)
+        if not prefix:
+            return False
+        if len(prefix) < 9:
+            raise ValueError("Truncated MCAP record header")
+        opcode, length = struct.unpack("<BQ", prefix)
+
+        if opcode == McapOpcode.DATA_END:
+            _skip_exact(stream, length)
+            return True
+
+        if opcode == McapOpcode.HEADER:
+            if length > _MAX_METADATA_RECORD_BYTES:
+                raise ValueError("MCAP Header record exceeds size limit")
+            body = _read_exact(stream, length)
+            header = McapHeader.read(ReadDataStream(io.BytesIO(body)))
+            if not profile_holder[0] and header.profile:
+                profile_holder[0] = header.profile
+            continue
+
+        if opcode == McapOpcode.SCHEMA:
+            if length > _MAX_METADATA_RECORD_BYTES:
+                raise ValueError("MCAP Schema record exceeds size limit")
+            body = _read_exact(stream, length)
+            schema = McapSchema.read(ReadDataStream(io.BytesIO(body)))
+            schemas[schema.id] = schema
+            continue
+
+        if opcode == McapOpcode.CHANNEL:
+            if length > _MAX_METADATA_RECORD_BYTES:
+                raise ValueError("MCAP Channel record exceeds size limit")
+            body = _read_exact(stream, length)
+            channel = McapChannel.read(ReadDataStream(io.BytesIO(body)))
+            channels[channel.id] = channel
+            continue
+
+        if opcode == McapOpcode.MESSAGE:
+            if length < 22:
+                raise ValueError("Invalid MCAP Message record length")
+            msg_hdr = _read_exact(stream, 22)
+            channel_id, sequence, log_time, publish_time = struct.unpack("<HIQQ", msg_hdr)
+            payload_len = length - 22
+
+            if log_time < clip_start_ns or log_time > clip_end_ns:
+                _skip_exact(stream, payload_len)
+                continue
+
+            channel = channels.get(channel_id)
+            if channel is None:
+                raise ValueError(f"MCAP message references unknown channel id {channel_id}")
+
+            if topics is not None and channel.topic not in topics:
+                _skip_exact(stream, payload_len)
+                continue
+
+            if channel.schema_id != 0:
+                schema = schemas.get(channel.schema_id)
+                if schema is None:
+                    raise ValueError(
+                        f"MCAP channel {channel.topic!r} references missing schema id "
+                        f"{channel.schema_id}"
+                    )
+            else:
+                schema = None
+
+            remaining = max_bytes - budget_state[0]
+            if remaining < 0:
+                raise ClipLimitError(
+                    f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes"
+                )
+
+            if compression_mode == "message" and decompressor is not None:
+                limited = _LimitedReader(stream, payload_len)
+                payload = _decompress_zstd_stream_bounded(
+                    limited,
+                    decompressor=decompressor,
+                    max_bytes=remaining,
+                )
+            else:
+                if payload_len > remaining:
+                    raise ClipLimitError(
+                        f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes"
+                    )
+                payload = _read_exact(stream, payload_len)
+
+            budget_state[0] += len(payload) + 32
+            if budget_state[0] > max_bytes:
+                raise ClipLimitError(
+                    f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes"
+                )
+
+            items.append(
+                (
+                    int(log_time),
+                    file_idx,
+                    msg_counter[0],
+                    schema,
+                    channel,
+                    payload,
+                    int(publish_time),
+                    int(sequence),
+                    False,
+                )
+            )
+            msg_counter[0] += 1
+            continue
+
+        if opcode == McapOpcode.CHUNK and not in_chunk:
+            if length < 40:
+                raise ValueError("Invalid MCAP Chunk record length")
+            hdr32 = _read_exact(stream, 32)
+            _start_t, _end_t, _uncomp_size, _uncomp_crc, comp_len = struct.unpack("<QQQII", hdr32)
+            if comp_len > 64 or 32 + comp_len + 8 > length:
+                raise ValueError("Invalid MCAP Chunk compression header")
+            compression = _read_exact(stream, comp_len).decode("utf-8")
+            records_len = struct.unpack("<Q", _read_exact(stream, 8))[0]
+            consumed_hdr = 32 + comp_len + 8
+            if consumed_hdr + records_len > length:
+                raise ValueError("Invalid MCAP Chunk records length")
+
+            chunk_raw = _LimitedReader(stream, records_len)
+            if compression == "":
+                chunk_stream: Any = _FullReadStream(chunk_raw)
+                _scan_mcap_records_stream(
+                    chunk_stream,
+                    file_idx=file_idx,
+                    clip_start_ns=clip_start_ns,
+                    clip_end_ns=clip_end_ns,
+                    topics=topics,
+                    compression_mode=compression_mode,
+                    decompressor=decompressor,
+                    max_bytes=max_bytes,
+                    budget_state=budget_state,
+                    schemas=schemas,
+                    channels=channels,
+                    items=items,
+                    msg_counter=msg_counter,
+                    profile_holder=profile_holder,
+                    in_chunk=True,
+                )
+            elif compression == "zstd":
+                chunk_decomp = zstandard.ZstdDecompressor()
+                with chunk_decomp.stream_reader(
+                    _FullReadStream(chunk_raw), read_across_frames=True
+                ) as zstd_reader:
+                    _scan_mcap_records_stream(
+                        _FullReadStream(zstd_reader),
+                        file_idx=file_idx,
+                        clip_start_ns=clip_start_ns,
+                        clip_end_ns=clip_end_ns,
+                        topics=topics,
+                        compression_mode=compression_mode,
+                        decompressor=decompressor,
+                        max_bytes=max_bytes,
+                        budget_state=budget_state,
+                        schemas=schemas,
+                        channels=channels,
+                        items=items,
+                        msg_counter=msg_counter,
+                        profile_holder=profile_holder,
+                        in_chunk=True,
+                    )
+            elif compression == "lz4":
+                with lz4.frame.LZ4FrameFile(_FullReadStream(chunk_raw), mode="rb") as lz4_reader:
+                    _scan_mcap_records_stream(
+                        _FullReadStream(lz4_reader),
+                        file_idx=file_idx,
+                        clip_start_ns=clip_start_ns,
+                        clip_end_ns=clip_end_ns,
+                        topics=topics,
+                        compression_mode=compression_mode,
+                        decompressor=decompressor,
+                        max_bytes=max_bytes,
+                        budget_state=budget_state,
+                        schemas=schemas,
+                        channels=channels,
+                        items=items,
+                        msg_counter=msg_counter,
+                        profile_holder=profile_holder,
+                        in_chunk=True,
+                    )
+            else:
+                raise ValueError(f"Unsupported MCAP chunk compression: {compression!r}")
+
+            if chunk_raw.remaining > 0:
+                _skip_exact(chunk_raw, chunk_raw.remaining)
+            trailing = length - consumed_hdr - records_len
+            if trailing > 0:
+                _skip_exact(stream, trailing)
+            continue
+
+        _skip_exact(stream, length)
+
+
 def _scan_mcap_stream_bounded(
     stream: Any,
     *,
@@ -247,79 +601,47 @@ def _scan_mcap_stream_bounded(
     decompressor: zstandard.ZstdDecompressor | None,
     max_bytes: int,
     budget_state: list[int],
-) -> tuple[str, list[tuple[int, int, int, Any, Any, bytes, int, int]]]:
+) -> tuple[str, list[tuple[int, int, int, Any, Any, bytes, int, int, bool]]]:
     """Single-pass bounded scan for unindexed, non-repeated-schema, or .mcap.zstd streams."""
-    profile = ""
+    wrapped = _FullReadStream(stream)
     schemas: dict[int, McapSchema] = {}
     channels: dict[int, McapChannel] = {}
-    items: list[tuple[int, int, int, Any, Any, bytes, int, int]] = []
-    msg_idx = 0
+    items: list[tuple[int, int, int, Any, Any, bytes, int, int, bool]] = []
+    msg_counter = [0]
+    profile_holder = [""]
 
     try:
-        for record in McapStreamReader(stream).records:
-            if isinstance(record, McapHeader):
-                profile = record.profile or ""
-            elif isinstance(record, McapSchema):
-                schemas[record.id] = record
-            elif isinstance(record, McapChannel):
-                channels[record.id] = record
-            elif isinstance(record, McapMessage):
-                log_time = int(record.log_time)
-                if log_time < clip_start_ns or log_time > clip_end_ns:
-                    continue
-                channel = channels.get(record.channel_id)
-                if channel is None:
-                    raise ValueError(
-                        f"MCAP message references unknown channel id {record.channel_id}"
-                    )
-                if topics is not None and channel.topic not in topics:
-                    continue
-                schema = schemas.get(channel.schema_id) if channel.schema_id != 0 else None
-                raw_payload = bytes(record.data)
-                remaining = max_bytes - budget_state[0]
-                if remaining < 0:
-                    raise ClipLimitError(
-                        f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes"
-                    )
-                if compression_mode == "message" and decompressor is not None:
-                    payload = _decompress_zstd_bounded(
-                        raw_payload,
-                        decompressor=decompressor,
-                        max_bytes=remaining,
-                    )
-                else:
-                    payload = raw_payload
-                budget_state[0] += len(payload) + 32
-                if budget_state[0] > max_bytes:
-                    raise ClipLimitError(
-                        f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes"
-                    )
-                items.append(
-                    (
-                        log_time,
-                        file_idx,
-                        msg_idx,
-                        schema,
-                        channel,
-                        payload,
-                        int(record.publish_time),
-                        int(record.sequence),
-                    )
-                )
-                msg_idx += 1
-            elif isinstance(record, McapDataEnd):
-                break
+        magic = _read_exact(wrapped, len(MCAP_MAGIC))
+        if magic != MCAP_MAGIC:
+            raise ValueError("Invalid MCAP magic header")
+        _scan_mcap_records_stream(
+            wrapped,
+            file_idx=file_idx,
+            clip_start_ns=clip_start_ns,
+            clip_end_ns=clip_end_ns,
+            topics=topics,
+            compression_mode=compression_mode,
+            decompressor=decompressor,
+            max_bytes=max_bytes,
+            budget_state=budget_state,
+            schemas=schemas,
+            channels=channels,
+            items=items,
+            msg_counter=msg_counter,
+            profile_holder=profile_holder,
+        )
     except zstandard.ZstdError as exc:
         raise ValueError(f"Failed to decompress MCAP segment: {exc}") from exc
 
     items.sort(key=lambda item: (item[0], item[1], item[2]))
-    return profile, items
+    return profile_holder[0], items
 
 
 def _export_mcap_direct(
     source_path: Path,
     writer: McapWriter,
     *,
+    buffer: _BoundedBytesIO,
     clip_start_ns: int,
     clip_end_ns: int,
     max_bytes: int,
@@ -342,7 +664,9 @@ def _export_mcap_direct(
             raw_stream = stack.enter_context(path.open("rb"))
             if compression_mode == "file" and path.name.lower().endswith(".zstd"):
                 assert decompressor is not None
-                zstd_stream = stack.enter_context(decompressor.stream_reader(raw_stream))
+                zstd_stream = stack.enter_context(
+                    decompressor.stream_reader(raw_stream, read_across_frames=True)
+                )
                 seg_profile, buffered = _scan_mcap_stream_bounded(
                     zstd_stream,
                     file_idx=file_idx,
@@ -387,6 +711,8 @@ def _export_mcap_direct(
         if topics is not None and len(topics) == 0:
             return 0, set()
 
+        needs_msg_decompress = compression_mode == "message" and decompressor is not None
+
         def _seeking_stream(file_idx: int, reader: SeekingReader):
             for msg_idx, (schema, channel, message) in enumerate(
                 _iter_seeking_messages(
@@ -396,25 +722,16 @@ def _export_mcap_direct(
                     clip_end_ns=clip_end_ns,
                 )
             ):
-                raw_payload = bytes(message.data)
-                payload = (
-                    _decompress_zstd_bounded(
-                        raw_payload,
-                        decompressor=decompressor,
-                        max_bytes=max_bytes,
-                    )
-                    if compression_mode == "message" and decompressor is not None
-                    else raw_payload
-                )
                 yield (
                     int(message.log_time),
                     file_idx,
                     msg_idx,
                     schema,
                     channel,
-                    payload,
+                    bytes(message.data),
                     int(message.publish_time),
                     int(message.sequence),
+                    needs_msg_decompress,
                 )
 
         iterators = [
@@ -436,14 +753,25 @@ def _export_mcap_direct(
             _msg_idx,
             schema,
             channel,
-            payload,
+            raw_payload,
             publish_time,
             sequence,
+            decompress_now,
         ) in merged:
             if log_time < clip_start_ns or log_time > clip_end_ns:
                 continue
             if topics is not None and channel.topic not in topics:
                 continue
+            if decompress_now:
+                assert decompressor is not None
+                remaining = max_bytes - buffer.tell()
+                payload = _decompress_zstd_bounded(
+                    raw_payload,
+                    decompressor=decompressor,
+                    max_bytes=remaining,
+                )
+            else:
+                payload = raw_payload
             if schema is not None:
                 schema_data = bytes(schema.data)
                 schema_key = (schema.name, schema.encoding, schema_data)
@@ -549,6 +877,7 @@ def export_incident_clip(
         message_count, exported_topics = _export_mcap_direct(
             source.path,
             writer,
+            buffer=buffer,
             clip_start_ns=clip_start_ns,
             clip_end_ns=clip_end_ns,
             max_bytes=max_bytes,
