@@ -2153,6 +2153,23 @@ describe("ROS Workbench", () => {
     });
 
     render(<App />);
+    const catalog = await screen.findByRole("heading", {
+      name: /Dataset catalog/,
+    });
+    expect(catalog).toBeVisible();
+    expect(window.location.search).toBe("?view=home");
+    expect(screen.queryByRole("link", { name: /Open Camera/ })).toBeNull();
+    const filter = screen.getByRole("textbox", { name: "Filter datasets" });
+    fireEvent.change(filter, { target: { value: "Localization" } });
+    expect(screen.queryByRole("button", { name: "Demo Field Run" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    fireEvent.click(screen.getByRole("button", { name: "Demo Field Run" }));
+    fireEvent.click(screen.getByRole("button", { name: "Workspace home" }));
+    fireEvent.click(
+      within(screen.getByRole("main")).getByRole("button", {
+        name: "Demo Field Run",
+      }),
+    );
     await waitFor(() => {
       expect(screen.getByText("Read-only demo")).toBeVisible();
       expect(screen.getByRole("tab", { name: "Recording" })).toBeVisible();

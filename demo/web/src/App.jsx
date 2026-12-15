@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import DatasetContext, {
   capability,
   datasetSupportsView,
@@ -12,11 +12,13 @@ import LocalizationInvestigation from "./LocalizationInvestigation";
 import LocalizationOverview from "./LocalizationOverview";
 import RecordingInvestigation from "./RecordingInvestigation";
 import useWorkbenchState from "./useWorkbenchState";
-import useWorkspaceView from "./useWorkspaceView";
+import useWorkspaceView, { isWorkspace } from "./useWorkspaceView";
+import Workspace from "./workspace/Workspace";
 import { API_URL, EMPTY_LOCALIZATION } from "./workbenchConfig";
 
 export default function App() {
   const onUploadedRef = useRef(null);
+  const [handoff, setHandoff] = useState(null);
   const initialOfflineHandoffDone = useRef(false);
   const state = useWorkbenchState({
     onUploaded: () => onUploadedRef.current?.(),
@@ -25,6 +27,24 @@ export default function App() {
   const [activeView, setActiveView] = useWorkspaceView(
     offlineLike,
     state.readinessLoaded,
+    state.isPublicDemo &&
+      (!state.datasetsLoaded ||
+        state.availableDatasets.filter((d) => d.catalog_visible !== false)
+          .length > 1),
+    {
+      datasetId: state.selectedDatasetId,
+      handoff,
+      restoreAnalysis(id, previous) {
+        if (
+          !state.availableDatasets.some(
+            (d) => d.dataset_id === id && d.catalog_visible !== false,
+          )
+        )
+          return;
+        if (state.selectedDatasetId !== id) state.chooseDataset(id);
+        setHandoff(previous?.dataset === id ? previous : null);
+      },
+    },
   );
   const handleTabSelect = useCallback(
     (next) => {
@@ -34,6 +54,7 @@ export default function App() {
     [setActiveView],
   );
   onUploadedRef.current = () => {
+    setHandoff(null);
     if (offlineLike) handleTabSelect("recordings");
   };
   const {
@@ -74,7 +95,10 @@ export default function App() {
       return;
     }
     initialOfflineHandoffDone.current = true;
-    if (!datasetSupportsView(selectedDataset, activeView, true)) {
+    if (
+      !isWorkspace(activeView) &&
+      !datasetSupportsView(selectedDataset, activeView, true)
+    ) {
       const nextView = bestSupportedView(selectedDataset, true);
       if (nextView) setActiveView(nextView);
     }
@@ -112,6 +136,7 @@ export default function App() {
   const handleSelectDataset = useCallback(
     (id) => {
       initialOfflineHandoffDone.current = true;
+      setHandoff(null);
       chooseDataset(id);
       const nextDataset = availableDatasets.find((d) => d.dataset_id === id);
       if (
@@ -125,8 +150,68 @@ export default function App() {
     [availableDatasets, activeView, offlineLike, chooseDataset, setActiveView],
   );
 
+  // Workspace shortcuts need a compatible selection after leaving an
+  // evaluation. The full tool tabs still preserve the user's chosen dataset.
+  const navigateWorkspace = (next) => {
+    if (
+      !isWorkspace(next) &&
+      !datasetSupportsView(selectedDataset, next, offlineLike)
+    ) {
+      const candidates = availableDatasets.filter(
+        (d) =>
+          d.catalog_visible !== false &&
+          datasetSupportsView(d, next, offlineLike),
+      );
+      const dataset =
+        (next === "health" &&
+          candidates.find((d) => d.dataset_id === snapshot.dataset_id)) ||
+        candidates[0];
+      if (dataset) {
+        setHandoff(null);
+        chooseDataset(dataset.dataset_id);
+      }
+    }
+    handleTabSelect(next);
+  };
+
+  const browsing = isWorkspace(activeView);
+  const target = handoff?.dataset === selectedDatasetId ? handoff : null;
+  const openDataset = (dataset, caseId) => {
+    // Reopening a guided investigation should select that case, even if
+    // the same recording is already open at another incident.
+    if (caseId != null || dataset.dataset_id !== selectedDatasetId) {
+      setHandoff((previous) =>
+        caseId == null
+          ? null
+          : {
+              dataset: dataset.dataset_id,
+              caseId,
+              revision: (previous?.revision ?? 0) + 1,
+            },
+      );
+    }
+    if (dataset.dataset_id !== selectedDatasetId)
+      chooseDataset(dataset.dataset_id);
+    handleTabSelect(bestSupportedView(dataset, offlineLike) || "recordings");
+  };
+
   return (
     <WorkbenchShell
+      workspace={
+        browsing && (
+          <Workspace
+            page={activeView}
+            navigate={navigateWorkspace}
+            datasets={availableDatasets}
+            loaded={datasetsLoaded && readinessLoaded}
+            publicDemo={isPublicDemo}
+            offline={isOffline}
+            notice={catalogNotice}
+            onRefresh={refreshEvidenceCatalog}
+            onOpen={openDataset}
+          />
+        )
+      }
       activeView={activeView}
       setActiveView={handleTabSelect}
       tabAvailability={tabAvailability}
@@ -212,7 +297,8 @@ export default function App() {
             />
           ) : (
             <LocalizationInvestigation
-              key={selectedDatasetId}
+              key={JSON.stringify([selectedDatasetId, target?.revision])}
+              initialCaseId={target?.caseId}
               standalone
               active={activeView === "localization"}
               evaluation={
@@ -248,7 +334,8 @@ export default function App() {
           recordingCapability,
         ) ? (
           <RecordingInvestigation
-            key={selectedDatasetId}
+            key={JSON.stringify([selectedDatasetId, target?.revision])}
+            initialCaseId={target?.caseId}
             datasetId={selectedDatasetId}
             apiUrl={API_URL}
             active={activeView === "recordings"}

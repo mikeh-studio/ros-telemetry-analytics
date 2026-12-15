@@ -13,6 +13,7 @@
 .workbench-theme .replay-controls {
   --replay-control-height: 44px;
 }
+.workspace,
 .workbench-theme {
   --accent: #f0f0fa;
   --font-body: Arial, Helvetica, sans-serif;
