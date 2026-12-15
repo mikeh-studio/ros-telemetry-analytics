@@ -31,6 +31,20 @@ export default function App() {
       (!state.datasetsLoaded ||
         state.availableDatasets.filter((d) => d.catalog_visible !== false)
           .length > 1),
+    {
+      datasetId: state.selectedDatasetId,
+      handoff,
+      restoreAnalysis(id, previous) {
+        if (
+          !state.availableDatasets.some(
+            (d) => d.dataset_id === id && d.catalog_visible !== false,
+          )
+        )
+          return;
+        if (state.selectedDatasetId !== id) state.chooseDataset(id);
+        setHandoff(previous?.dataset === id ? previous : null);
+      },
+    },
   );
   const handleTabSelect = useCallback(
     (next) => {
@@ -136,6 +150,30 @@ export default function App() {
     [availableDatasets, activeView, offlineLike, chooseDataset, setActiveView],
   );
 
+  // Workspace shortcuts need a compatible selection after leaving an
+  // evaluation. The full tool tabs still preserve the user's chosen dataset.
+  const navigateWorkspace = (next) => {
+    if (
+      !isWorkspace(next) &&
+      !datasetSupportsView(selectedDataset, next, offlineLike)
+    ) {
+      const candidates = availableDatasets.filter(
+        (d) =>
+          d.catalog_visible !== false &&
+          datasetSupportsView(d, next, offlineLike),
+      );
+      const dataset =
+        (next === "health" &&
+          candidates.find((d) => d.dataset_id === snapshot.dataset_id)) ||
+        candidates[0];
+      if (dataset) {
+        setHandoff(null);
+        chooseDataset(dataset.dataset_id);
+      }
+    }
+    handleTabSelect(next);
+  };
+
   const browsing = isWorkspace(activeView);
   const target = handoff?.dataset === selectedDatasetId ? handoff : null;
   const openDataset = (dataset, caseId) => {
@@ -163,7 +201,7 @@ export default function App() {
         browsing && (
           <Workspace
             page={activeView}
-            navigate={handleTabSelect}
+            navigate={navigateWorkspace}
             datasets={availableDatasets}
             loaded={datasetsLoaded && readinessLoaded}
             publicDemo={isPublicDemo}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useState } from "react";
 import { saved, remember } from "./workbenchConfig";
 
 const ANALYSIS = ["health", "recordings", "localization"];
@@ -15,6 +15,7 @@ export default function useWorkspaceView(
   offlineMode = false,
   readinessLoaded = true,
   publicHome = false,
+  { datasetId, handoff, restoreAnalysis } = {},
 ) {
   // Capture the original preference before readiness and the catalog resolve.
   const [initial] = useState(() => {
@@ -43,8 +44,15 @@ export default function useWorkspaceView(
     },
     [activeView],
   );
+  const restoreEntry = useEffectEvent((state) => {
+    const view = locationView();
+    if (view && !isWorkspace(view) && state?.datasetId) {
+      restoreAnalysis?.(state.datasetId, state.handoff);
+    }
+    setRequested(view);
+  });
   useEffect(() => {
-    const restore = () => setRequested(locationView());
+    const restore = (event) => restoreEntry(event.state);
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
   }, []);
@@ -53,7 +61,9 @@ export default function useWorkspaceView(
     if (!isWorkspace(activeView)) remember("workbench.view", activeView);
     const url = new URL(window.location.href);
     url.searchParams.set("view", activeView);
-    window.history.replaceState(null, "", url);
-  }, [activeView, readinessLoaded, requested]);
+    // Store local dataset IDs on the history entry, outside shareable URLs.
+    const context = isWorkspace(activeView) ? null : { datasetId, handoff };
+    window.history.replaceState(context, "", url);
+  }, [activeView, readinessLoaded, requested, datasetId, handoff]);
   return [activeView, selectView];
 }

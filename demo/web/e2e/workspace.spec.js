@@ -84,3 +84,46 @@ test("guided investigations open the same evidence in the full tools", async ({
   expect(errors).toEqual([]);
   expect(writes).toEqual([]);
 });
+
+test("Back and Forward restore the dataset for each analysis", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.WORKBENCH_PUBLIC_E2E,
+    "Requires the prepared public demo",
+  );
+  await page.goto("/");
+  const home = page.getByRole("button", { name: "Workspace home" });
+  await page
+    .getByRole("link", { name: "Open Camera image degradation" })
+    .click();
+  await page.getByRole("button", { name: "Open full recording" }).click();
+  const reviewed = page.getByLabel("Reviewed examples");
+  await expect(reviewed).toHaveValue("image-usefulness");
+  await home.click();
+  await page
+    .getByRole("main")
+    .getByRole("button", { name: "TUHH · Warehouse", exact: true })
+    .click();
+  await expect(page.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await page.goBack();
+  await expect(
+    page.getByRole("heading", { name: /Dataset catalog/ }),
+  ).toBeVisible();
+  await page.goBack();
+  await expect(reviewed).toHaveValue("image-usefulness");
+  await page.goForward();
+  await expect(
+    page.getByRole("heading", { name: /Dataset catalog/ }),
+  ).toBeVisible();
+  await page.goForward();
+  await expect(page.locator(".investigation-case-title")).toBeVisible();
+  await home.click();
+  await page.getByRole("link", { name: "Recording tools" }).click();
+  await expect(
+    page.getByRole("slider", { name: "Recorded time cursor" }),
+  ).toBeVisible();
+});
