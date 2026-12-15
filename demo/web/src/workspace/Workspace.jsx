@@ -1,4 +1,11 @@
-import { useState, useEffect, useRef, createContext, useContext } from "react";
+import {
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  createContext,
+  useContext,
+} from "react";
 import {
   House,
   VideoCamera,
@@ -133,11 +140,14 @@ function Icon({ d, size = 18 }) {
           : Camera;
   return <I size={size} className="kind" />;
 }
-function Header({ compact, toggle, show, where, badge }) {
+function Header({ compact, toggle, show, where, badge, menu, menuButton }) {
   return (
     <header>
       <div className="identity">
         <button
+          ref={menuButton}
+          aria-expanded={menu}
+          aria-controls="workspace-nav"
           className="mobile"
           aria-label="Open navigation"
           onClick={toggle}
@@ -185,6 +195,7 @@ function Header({ compact, toggle, show, where, badge }) {
 function Sidebar({
   page,
   menu,
+  closeMenu,
   group,
   faved,
   history,
@@ -206,17 +217,16 @@ function Sidebar({
       {tail}
     </Link>
   );
-  const go = useContext(Navigation);
   return (
     <>
       {menu && (
-        <button
-          onClick={() => go(page)}
-          className="veil"
-          aria-label="Close menu"
-        />
+        <button onClick={closeMenu} className="veil" aria-label="Close menu" />
       )}
-      <nav className={menu ? "open" : ""} aria-label="Workspace">
+      <nav
+        id="workspace-nav"
+        className={menu ? "open" : ""}
+        aria-label="Workspace"
+      >
         <div className="primary">
           {nav("home", "Home", House, page === "home")}
           {nav(
@@ -653,6 +663,11 @@ export default function Workspace({
     .map((id) => [...featured, ...catalog].find((d) => d.id === id))
     .filter(Boolean);
   const main = useRef(null);
+  const menuButton = useRef(null);
+  const closeMenu = useCallback(() => {
+    open(false);
+    menuButton.current?.focus({ preventScroll: true });
+  }, []);
   useEffect(() => {
     open(false);
     show("");
@@ -683,11 +698,11 @@ export default function Workspace({
         open(false);
         show("search");
       }
-      if (e.key === "Escape") open(false);
+      if (e.key === "Escape" && menu) closeMenu();
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, []);
+  }, [menu, closeMenu]);
   function pin(id) {
     const ids = favorites.includes(id)
       ? favorites.filter((v) => v !== id)
@@ -704,7 +719,7 @@ export default function Workspace({
     <Navigation.Provider value={go}>
       <div className={"workspace " + (compact ? "compact" : "")}>
         <Header
-          {...{ compact, where, show, badge }}
+          {...{ compact, where, show, badge, menu, menuButton }}
           toggle={() => {
             if (window.matchMedia("(max-width:800px)").matches) open(!menu);
             else {
@@ -714,7 +729,16 @@ export default function Workspace({
           }}
         />
         <Sidebar
-          {...{ page, menu, group, faved, history, catalog, openItem }}
+          {...{
+            page,
+            menu,
+            closeMenu,
+            group,
+            faved,
+            history,
+            catalog,
+            openItem,
+          }}
           offline={offline || publicDemo}
         />
         <main tabIndex="-1" ref={main}>
@@ -791,6 +815,7 @@ export default function Workspace({
         </main>
         {modal && (
           <Dialog
+            key={modal}
             mode={modal}
             close={() => show("")}
             featured={searchable}

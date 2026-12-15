@@ -127,3 +127,77 @@ test("Back and Forward restore the dataset for each analysis", async ({
     page.getByRole("slider", { name: "Recorded time cursor" }),
   ).toBeVisible();
 });
+
+test.describe("Workspace controls", () => {
+  test.beforeEach(async ({ page }) => {
+    // Exercise the controls in CI without requiring any recording bundles.
+    const datasets = Array.from({ length: 18 }, (_, i) => ({
+      dataset_id: "recording-" + i,
+      name: "Field run " + i,
+      source: "public_dataset",
+      capabilities: {
+        recordings: "ready",
+        localization: "unsupported",
+        health: "unsupported",
+      },
+    }));
+    await page.route("**/api/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/health")
+        return route.fulfill({
+          json: {
+            status: "ready",
+            mode: "offline",
+            public_demo: true,
+            read_only: true,
+          },
+        });
+      if (path === "/api/datasets")
+        return route.fulfill({
+          json: { default_dataset_id: datasets[0].dataset_id, datasets },
+        });
+      return route.fulfill({ status: 404, json: {} });
+    });
+    await page.goto("/");
+    await expect(
+      page.getByRole("heading", { name: /Dataset catalog/ }),
+    ).toBeVisible();
+  });
+
+  test("dismissing the mobile drawer keeps the catalog scroll position", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 640 });
+    await page
+      .getByRole("button", { name: "Field run 16", exact: true })
+      .scrollIntoViewIfNeeded();
+    const before = await page.evaluate(() => window.scrollY);
+    expect(before).toBeGreaterThan(0);
+    const toggle = page.getByRole("button", { name: "Open navigation" });
+    await toggle.click();
+    await page
+      .getByRole("button", { name: "Close menu" })
+      .click({ position: { x: 340, y: 270 } });
+    await expect(
+      page.getByRole("navigation", { name: "Workspace" }),
+    ).toBeHidden();
+    expect(await page.evaluate(() => window.scrollY)).toBe(before);
+    await expect(toggle).toBeFocused();
+  });
+
+  test("the search shortcut accepts typing immediately from Help", async ({
+    page,
+  }) => {
+    await page.getByRole("button", { name: "Workspace help" }).click();
+    await expect(
+      page.getByRole("heading", { name: "About this workspace" }),
+    ).toBeVisible();
+    await page.keyboard.press("Control+k");
+    const search = page.getByLabel("Search by name or signal");
+    await expect(search).toBeFocused({ timeout: 1500 });
+    await page.keyboard.type("run 16");
+    await expect(
+      page.getByRole("dialog").getByRole("button", { name: "Field run 16" }),
+    ).toBeVisible();
+  });
+});
