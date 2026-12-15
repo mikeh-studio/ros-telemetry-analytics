@@ -315,6 +315,7 @@ export default function RecordingInvestigation({
   active,
   datasetId,
   recordingStatus,
+  initialCaseId,
   onEvidenceRebuilt,
   readOnly = false,
 }) {
@@ -428,10 +429,15 @@ export default function RecordingInvestigation({
         loadedAnalysis.current = identity;
         setNotAnalyzed(false);
         setDetail(body);
-        const bounds = [0, body.duration_s];
+        const initial =
+          initialCaseId && body.cases?.find((c) => c.id === initialCaseId);
+        const bounds = initial
+          ? [initial.start_s, initial.end_s]
+          : [0, body.duration_s];
+        if (initial) setCaseId(initial.id);
         setDraft(bounds);
         setWindow(bounds);
-        setCursor(0);
+        setCursor(initial?.focus_s ?? 0);
       })
       .catch((reason) => {
         if (!controller.signal.aborted) {
@@ -444,7 +450,7 @@ export default function RecordingInvestigation({
         }
       });
     return () => controller.abort();
-  }, [selected, apiUrl, active, refresh, recordingStatus]);
+  }, [selected, apiUrl, active, refresh, recordingStatus, initialCaseId]);
 
   useEffect(() => {
     if (!incidentId || !detail || detail.dataset_id !== selected) return;

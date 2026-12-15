@@ -357,10 +357,18 @@ export function decisionText(selected, samples, thresholds) {
   return { opening, explanation, evidence };
 }
 
-function Session({ investigation, summary, apiUrl, active = true }) {
+function Session({
+  investigation,
+  summary,
+  apiUrl,
+  active = true,
+  initialCaseId,
+}) {
   const cases = investigation.cases || [];
   const [filter, setFilter] = useState("all");
-  const [selectedId, setSelectedId] = useState(cases[0]?.case_id);
+  const [selectedId, setSelectedId] = useState(
+    initialCaseId ?? cases[0]?.case_id,
+  );
   const [loaded, setLoaded] = useState(null);
   const [error, setError] = useState("");
   const [cursor, setCursor] = useState(0);
@@ -708,6 +716,7 @@ export default function LocalizationInvestigation({
   apiUrl,
   overview,
   standalone = false,
+  initialCaseId,
   active = true,
 }) {
   const summary = evaluation.summary || {},
@@ -844,6 +853,7 @@ export default function LocalizationInvestigation({
               <Session
                 active={active}
                 key={investigation.evaluation_id}
+                initialCaseId={initialCaseId}
                 investigation={investigation}
                 summary={summary}
                 apiUrl={apiUrl}

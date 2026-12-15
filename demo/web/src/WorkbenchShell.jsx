@@ -1,10 +1,12 @@
 import {
+  HouseIcon,
   PulseIcon,
   RecordIcon,
   NavigationArrowIcon,
 } from "@phosphor-icons/react";
 
 export default function WorkbenchShell({
+  workspace,
   activeView,
   setActiveView,
   tabAvailability,
@@ -23,10 +25,18 @@ export default function WorkbenchShell({
       ? [["localization", "Localization", NavigationArrowIcon]]
       : []),
   ];
-  return (
-    <main className="workbench-theme">
+  const analysis = (
+    <main className="workbench-theme" hidden={Boolean(workspace)}>
       <header className="command-header">
         <div className="title-lockup">
+          <button
+            className="home-link"
+            aria-label="Workspace home"
+            title="Workspace home"
+            onClick={() => setActiveView("home")}
+          >
+            <HouseIcon size={20} />
+          </button>
           <svg
             className="brand-mark"
             viewBox="8 8 48 48"
@@ -156,5 +166,11 @@ export default function WorkbenchShell({
 
       {children}
     </main>
+  );
+  return (
+    <>
+      {workspace}
+      {analysis}
+    </>
   );
 }
