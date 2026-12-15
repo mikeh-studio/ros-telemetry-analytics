@@ -134,3 +134,141 @@ it("does not restart a rebuild when the completion callback changes", async () =
   expect(first).not.toHaveBeenCalled();
   expect(latest).toHaveBeenCalledTimes(1);
 });
+
+it("labels initial analysis as Analyze recording and Analyzing recording…", async () => {
+  vi.useFakeTimers();
+  const onComplete = vi.fn();
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(response({ status: "idle" }))
+    .mockResolvedValueOnce(
+      response({ status: "running", stage: "Extracting topics" }),
+    )
+    .mockResolvedValueOnce(
+      response({ status: "completed", analysis_id: "initial" }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  await act(async () => {
+    render(
+      <EvidencePreparation
+        apiUrl=""
+        datasetId="local:bag.mcap"
+        needsInitialAnalysis
+        onComplete={onComplete}
+      />,
+    );
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Analyze recording" }));
+  });
+  expect(
+    screen.getByRole("button", { name: "Analyzing recording…" }),
+  ).toBeDisabled();
+  expect(screen.getByRole("status")).toHaveTextContent("Extracting topics");
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(onComplete).toHaveBeenCalledTimes(1);
+});
+
+it("supports inline variant class and custom label while preserving polling and completion", async () => {
+  vi.useFakeTimers();
+  const onComplete = vi.fn();
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(response({ status: "idle" }))
+    .mockResolvedValueOnce(
+      response({ status: "running", stage: "Analyzing recording" }),
+    )
+    .mockResolvedValueOnce(
+      response({ status: "completed", analysis_id: "refreshed" }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  let container;
+  await act(async () => {
+    ({ container } = render(
+      <EvidencePreparation
+        apiUrl=""
+        datasetId="a"
+        variant="inline"
+        label="Refresh analysis"
+        onComplete={onComplete}
+      />,
+    ));
+  });
+  expect(
+    container.querySelector(".evidence-preparation.evidence-preparation-inline"),
+  ).toBeInTheDocument();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Refresh analysis" }));
+  });
+  expect(
+    screen.getByRole("button", { name: "Rebuilding evidence…" }),
+  ).toBeDisabled();
+  expect(fetch.mock.calls[1][1].method).toBe("POST");
+  expect(fetch.mock.calls[1][1].headers).toEqual({
+    "X-Requested-With": "ROS-Workbench",
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(onComplete).toHaveBeenCalledTimes(1);
+  expect(
+    screen.getByRole("button", { name: "Refresh analysis" }),
+  ).not.toBeDisabled();
+});
+
+it("notifies completion once when initial GET reports completed for unanalyzed or stale recordings", async () => {
+  const onComplete = vi.fn();
+  const fetch = vi.fn().mockResolvedValue(
+    response({ status: "completed", analysis_id: "done-1" }),
+  );
+  vi.stubGlobal("fetch", fetch);
+
+  const { rerender } = render(
+    <EvidencePreparation
+      apiUrl=""
+      datasetId="local:bag.mcap"
+      needsInitialAnalysis
+      onComplete={onComplete}
+    />,
+  );
+  await act(async () => {});
+  expect(onComplete).toHaveBeenCalledTimes(1);
+
+  // Re-rendering the same dataset must not loop onComplete.
+  rerender(
+    <EvidencePreparation
+      apiUrl=""
+      datasetId="local:bag.mcap"
+      needsInitialAnalysis
+      onComplete={onComplete}
+    />,
+  );
+  await act(async () => {});
+  expect(onComplete).toHaveBeenCalledTimes(1);
+
+  // Refresh analysis label also recovers on initial completed status for a new dataset.
+  rerender(
+    <EvidencePreparation
+      apiUrl=""
+      datasetId="local:stale.mcap"
+      label="Refresh analysis"
+      onComplete={onComplete}
+    />,
+  );
+  await act(async () => {});
+  expect(onComplete).toHaveBeenCalledTimes(2);
+
+  // Default header Rebuild evidence does not auto-reload on an old completed status.
+  const headerComplete = vi.fn();
+  render(
+    <EvidencePreparation
+      apiUrl=""
+      datasetId="local:ready.mcap"
+      onComplete={headerComplete}
+    />,
+  );
+  await act(async () => {});
+  expect(headerComplete).not.toHaveBeenCalled();
+});

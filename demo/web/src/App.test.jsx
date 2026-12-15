@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { resolveApiUrl } from "./workbenchConfig";
 
 class FakeEventSource {
   static instances = [];
@@ -108,7 +109,7 @@ describe("ROS Workbench", () => {
 
   it.each(["url", "saved"])(
     "falls back from archived Navigation in %s",
-    (source) => {
+    async (source) => {
       if (source === "url")
         window.history.replaceState(null, "", "/?view=navigation");
       else localStorage.setItem("workbench.view", "navigation");
@@ -118,8 +119,10 @@ describe("ROS Workbench", () => {
         "aria-selected",
         "true",
       );
-      expect(window.location.search).toBe("?view=health");
-      expect(localStorage.getItem("workbench.view")).toBe("health");
+      await waitFor(() => {
+        expect(window.location.search).toBe("?view=health");
+        expect(localStorage.getItem("workbench.view")).toBe("health");
+      });
     },
   );
 
@@ -805,77 +808,74 @@ describe("ROS Workbench", () => {
     );
   });
 
-  it.each(["readiness", "connection"])(
-    "keeps a healthy pipeline collapsed while initial %s is pending",
-    async (delayed) => {
-      let resolveHealth;
-      fetch.mockImplementation((url) =>
-        url.includes("/api/health")
-          ? new Promise((resolve) => {
-              resolveHealth = resolve;
-            })
-          : new Promise(() => {}),
-      );
-      const { container } = render(<App />);
-      const events = FakeEventSource.instances[0];
-      const healthy = {
-        run_id: "startup-run",
-        run: { payload: { status: "running" } },
-        robot_health: { payload: { status: "healthy" } },
-        topics: [
-          {
-            topic: "/_telemetry/gateway_health",
-            payload: { health_status: "healthy" },
+  it("waits for initial readiness before opening SSE and keeps a healthy pipeline collapsed while connection is pending", async () => {
+    let resolveHealth;
+    fetch.mockImplementation((url) =>
+      url.includes("/api/health")
+        ? new Promise((resolve) => {
+            resolveHealth = resolve;
+          })
+        : new Promise(() => {}),
+    );
+    const { container } = render(<App />);
+    expect(FakeEventSource.instances).toHaveLength(0);
+    const healthy = {
+      run_id: "startup-run",
+      run: { payload: { status: "running" } },
+      robot_health: { payload: { status: "healthy" } },
+      topics: [
+        {
+          topic: "/_telemetry/gateway_health",
+          payload: { health_status: "healthy" },
+        },
+      ],
+      anomalies: [],
+      incident_history: [],
+      completion: {},
+      consumer_offsets: [],
+      mission_progress_ms: 0,
+    };
+    await act(async () => {
+      resolveHealth({
+        ok: true,
+        json: async () => ({
+          status: "ready",
+          services: {
+            kafka: "ready",
+            flink: "ready",
+            flink_job: "ready",
+            projection_api: "ready",
+            replayer: "ready",
           },
-        ],
-        anomalies: [],
-        incident_history: [],
-        completion: {},
-        consumer_offsets: [],
-        mission_progress_ms: 0,
-      };
-      const readiness = () =>
-        resolveHealth({
-          ok: true,
-          json: async () => ({
-            status: "ready",
-            services: {
-              kafka: "ready",
-              flink: "ready",
-              flink_job: "ready",
-              projection_api: "ready",
-              replayer: "ready",
-            },
-          }),
-        });
-      await act(async () => {
-        events.emit("snapshot", healthy);
-        if (delayed === "readiness") events.onopen();
-        else readiness();
+        }),
       });
-      const panel = container.querySelector(".telemetry-pipeline");
-      expect(panel).not.toHaveAttribute("open");
-      expect(
-        within(panel).getByText("Checking connection"),
-      ).toBeInTheDocument();
-      expect(
-        within(
-          screen.getByRole("region", { name: "Operations status" }),
-        ).queryByText("healthy"),
-      ).not.toBeInTheDocument();
-      await act(async () => {
-        if (delayed === "readiness") readiness();
-        else events.onopen();
-      });
-      expect(within(panel).getByText("Monitoring")).toBeInTheDocument();
-      expect(panel).not.toHaveAttribute("open");
-      await act(async () => events.onerror());
-      expect(panel).toHaveAttribute("open");
-      expect(
-        within(panel.querySelector("summary")).getByText("Unavailable"),
-      ).toBeInTheDocument();
-    },
-  );
+    });
+    expect(FakeEventSource.instances).toHaveLength(1);
+    const events = FakeEventSource.instances[0];
+    await act(async () => {
+      events.emit("snapshot", healthy);
+    });
+    const panel = container.querySelector(".telemetry-pipeline");
+    expect(panel).not.toHaveAttribute("open");
+    expect(
+      within(panel).getByText("Checking connection"),
+    ).toBeInTheDocument();
+    expect(
+      within(
+        screen.getByRole("region", { name: "Operations status" }),
+      ).queryByText("healthy"),
+    ).not.toBeInTheDocument();
+    await act(async () => {
+      events.onopen();
+    });
+    expect(within(panel).getByText("Monitoring")).toBeInTheDocument();
+    expect(panel).not.toHaveAttribute("open");
+    await act(async () => events.onerror());
+    expect(panel).toHaveAttribute("open");
+    expect(
+      within(panel.querySelector("summary")).getByText("Unavailable"),
+    ).toBeInTheDocument();
+  });
 
   it.each(["response", "network"])(
     "opens the pipeline for an initial readiness %s failure",
@@ -895,6 +895,9 @@ describe("ROS Workbench", () => {
           : new Promise(() => {}),
       );
       const { container } = render(<App />);
+      expect(FakeEventSource.instances).toHaveLength(0);
+      await act(async () => settleHealth());
+      expect(FakeEventSource.instances).toHaveLength(1);
       const events = FakeEventSource.instances[0];
       await act(async () => {
         events.onopen();
@@ -911,8 +914,6 @@ describe("ROS Workbench", () => {
         });
       });
       const panel = container.querySelector(".telemetry-pipeline");
-      expect(panel).not.toHaveAttribute("open");
-      await act(async () => settleHealth());
       expect(panel).toHaveAttribute("open");
       expect(
         within(panel.querySelector("summary")).getByText("Unavailable"),
@@ -1317,5 +1318,1007 @@ describe("ROS Workbench", () => {
     );
     expect(screen.getByLabelText("Dataset")).toHaveValue(before);
     expect(dialog.open).toBe(true);
+  });
+
+  it("defaults to Recording view in offline mode with zero SSE or background polling", async () => {
+    vi.useFakeTimers();
+    try {
+      fetch.mockImplementation((url) => {
+        if (url.includes("/api/health")) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              status: "ready",
+              mode: "offline",
+              services: { projection_api: "ready" },
+              source: "offline_recordings",
+            }),
+          });
+        }
+        if (url.endsWith("/api/datasets")) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              default_dataset_id: "local:field_run.mcap",
+              datasets: [
+                {
+                  dataset_id: "local:field_run.mcap",
+                  name: "Field Run",
+                  source: "local_filesystem",
+                  file_format: "rosbag2_mcap",
+                  status: "ready",
+                  selectable: false,
+                  capabilities: {
+                    health: "unsupported",
+                    recordings: "not_analyzed",
+                    localization: "unsupported",
+                  },
+                },
+              ],
+            }),
+          });
+        }
+        if (url.endsWith("/preparation")) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({ status: "idle" }),
+          });
+        }
+        return Promise.resolve({
+          ok: false,
+          status: 404,
+          json: async () => ({ detail: "Not found" }),
+        });
+      });
+
+      const { container } = render(<App />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const tabs = screen.getAllByRole("tab");
+      expect(tabs.map((tab) => tab.getAttribute("aria-label"))).toEqual([
+        "Recording",
+        "Localization",
+      ]);
+      expect(
+        screen.queryByRole("tab", { name: "Telemetry" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Start replay" }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(window.location.search).toBe("?view=recordings");
+      expect(localStorage.getItem("workbench.view")).toBe("recordings");
+      expect(container.querySelector(".offline-badge")).toHaveTextContent(
+        "Offline mode",
+      );
+      expect(
+        within(container.querySelector(".dataset-facts")).getByText(
+          "Local recording",
+        ),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Analyze recording" }),
+      ).toBeVisible();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      // Keyboard navigation cycles strictly across the 2 offline tabs
+      const recordingTab = screen.getByRole("tab", { name: "Recording" });
+      const localizationTab = screen.getByRole("tab", { name: "Localization" });
+      fireEvent.keyDown(recordingTab, { key: "ArrowRight" });
+      expect(localizationTab).toHaveFocus();
+      expect(localizationTab).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(localizationTab, { key: "ArrowRight" });
+      expect(recordingTab).toHaveFocus();
+      expect(recordingTab).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(recordingTab, { key: "End" });
+      expect(localizationTab).toHaveFocus();
+      fireEvent.keyDown(localizationTab, { key: "Home" });
+      expect(recordingTab).toHaveFocus();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(12_000);
+      });
+
+      const urls = fetch.mock.calls.map(([url]) => url);
+      expect(FakeEventSource.instances).toHaveLength(0);
+      expect(urls.filter((u) => u.includes("/api/health"))).toHaveLength(1);
+      expect(urls.some((u) => u.includes("/api/flink/summary"))).toBe(false);
+      expect(urls.some((u) => u.includes("/api/runs/current/snapshot"))).toBe(
+        false,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("switches to Recording view after uploading a bag in offline mode and analyzes it cleanly", async () => {
+    window.history.replaceState(null, "", "/?view=health");
+    let uploaded = false;
+    let analyzed = false;
+    fetch.mockImplementation((url, options = {}) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+            source: "offline_recordings",
+          }),
+        });
+      }
+      if (url.includes("/api/datasets/upload")) {
+        uploaded = true;
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ dataset_id: "upload:drone.mcap" }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "local:existing.mcap",
+            datasets: [
+              {
+                dataset_id: "local:existing.mcap",
+                name: "Existing",
+                source: "local_filesystem",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "not_analyzed",
+                  localization: "unsupported",
+                },
+              },
+              ...(uploaded
+                ? [
+                    {
+                      dataset_id: "upload:drone.mcap",
+                      name: "Drone",
+                      source: "user_upload",
+                      capabilities: {
+                        health: "unsupported",
+                        recordings: analyzed ? "ready" : "not_analyzed",
+                        localization: "unsupported",
+                      },
+                    },
+                  ]
+                : []),
+            ],
+          }),
+        });
+      }
+      if (url.endsWith("/preparation")) {
+        if (options.method === "POST") {
+          analyzed = true;
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              status: "completed",
+              analysis_id: "a".repeat(32),
+            }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: "idle" }),
+        });
+      }
+      if (url.includes("/interval?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            analysis_id: "a".repeat(32),
+            previews: [],
+            events: [],
+            event_count: 0,
+            series: [
+              {
+                topic: "/cam",
+                domain: "images",
+                field: "mean_intensity",
+                frame: "cam",
+                unit: "0–255",
+                points: [{ t: 0, min: 10, max: 20, value: 15, count: 1 }],
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/investigations/upload%3Adrone.mcap") && analyzed) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            dataset_id: "upload:drone.mcap",
+            analysis_id: "a".repeat(32),
+            name: "Drone",
+            duration_s: 10,
+            message_count: 50,
+            cases: [],
+            reference_topics: [],
+            coverage: [],
+            integrity: "local_digest_only",
+            source_sha256: "abc",
+            event_count: 0,
+            events: [],
+          }),
+        });
+      }
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        json: async () => ({ detail: "Not analyzed yet" }),
+      });
+    });
+
+    const { container } = render(<App />);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("tab", { name: "Telemetry" }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
+    // Coerced away from ?view=health cleanly on offline load
+    expect(window.location.search).toBe("?view=recordings");
+    expect(localStorage.getItem("workbench.view")).toBe("recordings");
+
+    // Explicitly switch to Localization before uploading so upload switches back to Recording
+    fireEvent.click(screen.getByRole("tab", { name: "Localization" }));
+    expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    const dialog = container.querySelector("dialog");
+    dialog.showModal = () => {
+      dialog.open = true;
+    };
+    dialog.close = () => {
+      dialog.open = false;
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Upload recording" }));
+    expect(
+      within(dialog).getByText(
+        "After validation, your recording will open for offline analysis.",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.change(container.querySelector('input[type="file"]'), {
+      target: { files: [new File(["mcap"], "drone.mcap")] },
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.getByLabelText("Dataset")).toHaveValue("upload:drone.mcap");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const analyzeButton = await screen.findByRole("button", {
+      name: "Analyze recording",
+    });
+    fireEvent.click(analyzeButton);
+    expect(
+      await screen.findByRole("slider", { name: "Recorded time cursor" }),
+    ).toBeVisible();
+  });
+
+  it("avoids writing ?view=health before readiness resolves and coerces saved health in offline mode", async () => {
+    localStorage.setItem("workbench.view", "health");
+    let resolveHealth;
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return new Promise((resolve) => {
+          resolveHealth = resolve;
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "local:run1.bag",
+            datasets: [
+              {
+                dataset_id: "local:run1.bag",
+                name: "Run 1",
+                source: "local_filesystem",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "not_analyzed",
+                  localization: "unsupported",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.endsWith("/preparation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: "idle" }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    // Before /api/health resolves, URL must not be polluted with ?view=health
+    expect(window.location.search).toBe("");
+
+    await act(async () => {
+      resolveHealth({
+        ok: true,
+        json: async () => ({
+          status: "ready",
+          mode: "offline",
+          services: { projection_api: "ready" },
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(window.location.search).toBe("?view=recordings");
+      expect(localStorage.getItem("workbench.view")).toBe("recordings");
+    });
+    expect(
+      screen.queryByRole("tab", { name: "Telemetry" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("auto-switches views on dataset selection and offers 1-click view switch in AnalysisUnavailable", async () => {
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "local:bag.mcap",
+            datasets: [
+              {
+                dataset_id: "local:bag.mcap",
+                name: "Warehouse Bag",
+                source: "local_filesystem",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "not_analyzed",
+                  localization: "unsupported",
+                },
+              },
+              {
+                dataset_id: "localization:tuhh",
+                name: "TUHH · Saved localization evaluation",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "unsupported",
+                  localization: "ready",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/localization/evaluation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "available",
+            dataset_id: "localization:tuhh",
+            summary: {
+              sample_metrics: { precision: 0.9, recall: 0.8, f1: 0.85 },
+              event_metrics: {
+                precision: 0.88,
+                recall: 0.75,
+                false_alarm_event_count: 1,
+              },
+            },
+            trajectory: [],
+            event_matches: [],
+          }),
+        });
+      }
+      if (url.endsWith("/preparation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: "idle" }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Dataset")).toHaveValue("local:bag.mcap");
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
+
+    // Selecting a localization dataset while on Recording auto-switches to Localization
+    fireEvent.click(screen.getByLabelText("Dataset"));
+    fireEvent.click(
+      screen.getByRole("option", { name: /TUHH · Saved localization evaluation/ }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+
+    // Clicking Recording tab explicitly does NOT auto-switch; shows 1-click "Open Localization"
+    fireEvent.click(screen.getByRole("tab", { name: "Recording" }));
+    expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const openLoc = screen.getByRole("button", { name: "Open Localization" });
+    expect(openLoc).toBeVisible();
+    fireEvent.click(openLoc);
+    expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    // Selecting a bag recording while on Localization auto-switches back to Recording
+    fireEvent.click(screen.getByLabelText("Dataset"));
+    fireEvent.click(screen.getByRole("option", { name: /Warehouse Bag/ }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+
+    // Clicking Localization tab explicitly on bag shows 1-click "Open Recording"
+    fireEvent.click(screen.getByRole("tab", { name: "Localization" }));
+    const openRec = screen.getByRole("button", { name: "Open Recording" });
+    expect(openRec).toBeVisible();
+    fireEvent.click(openRec);
+    expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("lands directly on Localization on initial offline catalog load when default dataset is a localization evaluation", async () => {
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "localization:tuhh",
+            datasets: [
+              {
+                dataset_id: "localization:tuhh",
+                name: "TUHH · Saved localization evaluation",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "unsupported",
+                  localization: "ready",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/localization/evaluation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "available",
+            dataset_id: "localization:tuhh",
+            summary: {
+              sample_metrics: { precision: 0.9, recall: 0.8, f1: 0.85 },
+              event_metrics: {
+                precision: 0.88,
+                recall: 0.75,
+                false_alarm_event_count: 1,
+              },
+            },
+            trajectory: [],
+            event_matches: [],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(window.location.search).toBe("?view=localization");
+  });
+
+  it("coalesces burst metric SSE events while refreshing completed immediately", async () => {
+    render(<App />);
+    await waitFor(() =>
+      expect(FakeEventSource.instances.length).toBeGreaterThan(0),
+    );
+    const snapshotCalls = () =>
+      fetch.mock.calls.filter(([url]) =>
+        String(url).includes("/api/runs/current/snapshot"),
+      ).length;
+    await waitFor(() => expect(snapshotCalls()).toBe(1));
+
+    const source = FakeEventSource.instances.at(-1);
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        for (let i = 0; i < 5; i += 1) {
+          source.emit("metric", { seq: i });
+        }
+      });
+      expect(snapshotCalls()).toBe(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      expect(snapshotCalls()).toBe(2);
+
+      await act(async () => {
+        source.emit("anomaly", { id: "a-1" });
+        source.emit("completed", { run_id: "run-1" });
+      });
+      expect(snapshotCalls()).toBe(3);
+
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(snapshotCalls()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resolves same-origin API URL when served directly by FastAPI", () => {
+    expect(
+      resolveApiUrl({ VITE_API_URL: "https://api.example.com" }, { port: "8000" }),
+    ).toBe("https://api.example.com");
+    expect(resolveApiUrl({ MODE: "test" }, { port: "8000" })).toBe(
+      "http://localhost:8000",
+    );
+    expect(resolveApiUrl({ DEV: true }, { port: "8000" })).toBe(
+      "http://localhost:8000",
+    );
+    expect(resolveApiUrl({ MODE: "development" }, { port: "3000" })).toBe(
+      "http://localhost:8000",
+    );
+    expect(resolveApiUrl({ MODE: "development" }, { port: "5173" })).toBe(
+      "http://localhost:8000",
+    );
+    expect(resolveApiUrl({ MODE: "production" }, { port: "3000" })).toBe("");
+    expect(resolveApiUrl({ MODE: "production" }, { port: "5173" })).toBe("");
+    expect(resolveApiUrl({ MODE: "production" }, { port: "8000" })).toBe("");
+    expect(resolveApiUrl({ MODE: "production" }, { port: "9090" })).toBe("");
+    expect(resolveApiUrl({ MODE: "production" }, { port: "" })).toBe("");
+  });
+
+  it("hides write controls, Telemetry, and dead Localization tab in public read-only demo mode", async () => {
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            read_only: true,
+            public_demo: true,
+            services: { projection_api: "ready" },
+            source: "offline_recordings",
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "demo_bag",
+            datasets: [
+              {
+                dataset_id: "demo_bag",
+                name: "Demo Field Run",
+                source: "public_dataset",
+                file_format: "rosbag2_mcap",
+                license: "CC-BY-4.0",
+                selectable: false,
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/investigations/demo_bag/interval?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            analysis_id: "d".repeat(32),
+            previews: [],
+            events: [],
+            event_count: 0,
+            series: [
+              {
+                topic: "/cam",
+                domain: "images",
+                field: "mean_intensity",
+                frame: "cam",
+                unit: "0–255",
+                points: [{ t: 1, min: 10, max: 30, value: 20, count: 2 }],
+              },
+            ],
+          }),
+        });
+      }
+      if (url.endsWith("/api/investigations/demo_bag")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            dataset_id: "demo_bag",
+            analysis_id: "d".repeat(32),
+            origin_ns: "1700000000000000000",
+            duration_s: 10,
+            message_count: 100,
+            preview_count: 0,
+            verified_previews: 0,
+            extraction_errors: 0,
+            incident_count: 0,
+            cases: [],
+            reference_topics: [],
+            coverage: [],
+            topic_health: [],
+            integrity: "local_digest_only",
+            source_sha256: "abc",
+            clip_export_available: false,
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    const { container } = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Read-only demo")).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
+
+    expect(screen.queryByText("Offline mode")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: "Telemetry" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: "Localization" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(
+      screen.queryByRole("button", { name: /upload recording/i }),
+    ).not.toBeInTheDocument();
+    expect(container.querySelector("dialog")).not.toBeInTheDocument();
+
+    // Recording evidence renders cleanly without any rebuild/analyze controls
+    expect(
+      await screen.findByRole("slider", { name: "Recorded time cursor" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /rebuild evidence/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /analyze recording/i }),
+    ).not.toBeInTheDocument();
+
+    // About drawer keeps provenance/license visible while hiding Refresh catalog
+    fireEvent.click(
+      screen.getByRole("button", { name: "About this recording" }),
+    );
+    expect(screen.getByText(/CC-BY-4\.0/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /refresh.*catalog/i }),
+    ).not.toBeInTheDocument();
+
+    // Zero /preparation or /upload requests ever issued
+    expect(
+      fetch.mock.calls.some(([url]) => String(url).includes("/preparation")),
+    ).toBe(false);
+    expect(
+      fetch.mock.calls.some(([url]) => String(url).includes("/upload")),
+    ).toBe(false);
+    expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
+  it("keeps the Localization tab visible in public demo mode when a localization evaluation is available", async () => {
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            read_only: true,
+            public_demo: true,
+            services: { projection_api: "ready" },
+            source: "offline_recordings",
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "demo_bag",
+            datasets: [
+              {
+                dataset_id: "demo_bag",
+                name: "Demo Field Run",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+              {
+                dataset_id: "localization:tuhh",
+                name: "TUHH Localization",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "unsupported",
+                  localization: "ready",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/interval?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            analysis_id: "d".repeat(32),
+            previews: [],
+            events: [],
+            event_count: 0,
+            series: [],
+          }),
+        });
+      }
+      if (url.endsWith("/api/investigations/demo_bag")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            dataset_id: "demo_bag",
+            analysis_id: "d".repeat(32),
+            origin_ns: "1700000000000000000",
+            duration_s: 10,
+            message_count: 100,
+            preview_count: 0,
+            verified_previews: 0,
+            extraction_errors: 0,
+            incident_count: 0,
+            cases: [],
+            reference_topics: [],
+            coverage: [],
+            topic_health: [],
+            integrity: "local_digest_only",
+            source_sha256: "abc",
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("Read-only demo")).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Recording" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "Localization" })).toBeVisible();
+    });
+    expect(
+      screen.queryByRole("tab", { name: "Telemetry" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("preserves ?view=localization in public demo mode when /api/health resolves before /api/datasets", async () => {
+    window.history.replaceState(null, "", "/?view=localization");
+    let resolveDatasets;
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            read_only: true,
+            public_demo: true,
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return new Promise((resolve) => {
+          resolveDatasets = resolve;
+        });
+      }
+      if (url.includes("/api/localization/evaluation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "available",
+            dataset_id: "localization:tuhh",
+            summary: {
+              sample_metrics: { precision: 0.9, recall: 0.8, f1: 0.85 },
+              event_metrics: {
+                precision: 0.88,
+                recall: 0.75,
+                false_alarm_event_count: 1,
+              },
+            },
+            trajectory: [],
+            event_matches: [],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByText("Read-only demo")).toBeVisible(),
+    );
+    // While /api/datasets is still in flight, Localization tab must stay visible and selected.
+    expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(window.location.search).toBe("?view=localization");
+
+    await act(async () => {
+      resolveDatasets({
+        ok: true,
+        json: async () => ({
+          default_dataset_id: "localization:tuhh",
+          datasets: [
+            {
+              dataset_id: "localization:tuhh",
+              name: "TUHH Localization",
+              source: "public_dataset",
+              capabilities: {
+                health: "unsupported",
+                recordings: "unsupported",
+                localization: "ready",
+              },
+            },
+          ],
+        }),
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(window.location.search).toBe("?view=localization");
+  });
+
+  it("defers initial offline view handoff until /api/datasets resolves even when /api/health resolves first", async () => {
+    let resolveDatasets;
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return new Promise((resolve) => {
+          resolveDatasets = resolve;
+        });
+      }
+      if (url.includes("/api/localization/evaluation")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "available",
+            dataset_id: "localization:tuhh",
+            summary: {
+              sample_metrics: { precision: 0.9, recall: 0.8, f1: 0.85 },
+              event_metrics: {
+                precision: 0.88,
+                recall: 0.75,
+                false_alarm_event_count: 1,
+              },
+            },
+            trajectory: [],
+            event_matches: [],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByText("Offline mode")).toBeVisible(),
+    );
+
+    await act(async () => {
+      resolveDatasets({
+        ok: true,
+        json: async () => ({
+          default_dataset_id: "localization:tuhh",
+          datasets: [
+            {
+              dataset_id: "localization:tuhh",
+              name: "TUHH · Saved localization evaluation",
+              source: "public_dataset",
+              capabilities: {
+                health: "unsupported",
+                recordings: "unsupported",
+                localization: "ready",
+              },
+            },
+          ],
+        }),
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(window.location.search).toBe("?view=localization");
   });
 });

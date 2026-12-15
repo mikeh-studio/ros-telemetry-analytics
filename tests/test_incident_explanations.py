@@ -211,8 +211,16 @@ def request(app, path, params=None):
     async def call():
         messages = []
 
+        received = False
+        disconnected = asyncio.Event()
+
         async def receive():
-            return {"type": "http.request", "body": b"", "more_body": False}
+            nonlocal received
+            if not received:
+                received = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
 
         async def send(message):
             messages.append(message)

@@ -216,3 +216,443 @@ def test_isolated_worker_publishes_loadable_recording(prepared):
     assert evidence.interval(directory, metadata, 0, 4)["previews"]
     assert (output / "test" / old["analysis_id"]).exists()
     assert not list((output / "test").glob(".rebuild-*"))
+
+
+def _make_png_bytes(pixels: np.ndarray) -> bytes:
+    """Encode an 8-bit grayscale (H, W) or RGB (H, W, 3) array as uncompressed-filter PNG."""
+    if pixels.ndim == 2:
+        height, width = pixels.shape
+        color_type = 0
+        rows = pixels
+    else:
+        height, width, channels = pixels.shape
+        color_type = 2 if channels == 3 else 6
+        rows = pixels
+    raw = b"".join(b"\x00" + row.tobytes() for row in rows)
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def compressed_image(stamp: int, fmt: str, payload: bytes, frame: str = "camera"):
+    types = get_typestore(Stores.ROS2_HUMBLE).types
+    return types["sensor_msgs/msg/CompressedImage"](
+        types["std_msgs/msg/Header"](types["builtin_interfaces/msg/Time"](stamp, 0), frame),
+        fmt,
+        np.frombuffer(payload, dtype=np.uint8).copy(),
+    )
+
+
+def test_storage_key_accepts_safe_ids_and_rejects_traversal():
+    assert evidence.storage_key("tum_rgbd_freiburg1_xyz") == "tum_rgbd_freiburg1_xyz"
+    upload_key = evidence.storage_key("upload:sample.mcap")
+    assert upload_key.startswith("upload__sample__")
+    assert "/" not in upload_key and ":" not in upload_key and ".." not in upload_key
+    assert upload_key == evidence.storage_key("upload:sample.mcap")
+    local_key = evidence.storage_key("local:run_01__deadbeef")
+    assert local_key.startswith("local__run_01__deadbeef__")
+    for bad in (
+        "",
+        ".hidden",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "a..b",
+        "bad\x00id",
+        "upload:",
+        "upload:../escape.mcap",
+        "upload:nested/sample.mcap",
+        "upload:.dotfile.mcap",
+        "local:sub\\bag",
+        "other:prefix",
+    ):
+        with pytest.raises(ValueError):
+            evidence.storage_key(bad)
+
+
+def test_dynamic_upload_and_local_preparation_and_traversal_rejection(
+    tmp_path, write_serialized_bag
+):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    assert evidence.specs(root) == {}
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    local_root = tmp_path / "local_bags"
+    local_root.mkdir()
+    output = tmp_path / "evidence"
+
+    # Single-file upload bag
+    upload_bag_dir = write_serialized_bag(
+        tmp_path / "upload_stage",
+        [("/camera", image(i), i * 1_000_000_000) for i in range(4)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    upload_mcap = upload_dir / "sample.mcap"
+    upload_mcap.write_bytes(next(upload_bag_dir.glob("*.mcap")).read_bytes())
+
+    # Symlink escape in upload_dir must be ignored during discovery.
+    outside = tmp_path / "outside.mcap"
+    outside.write_bytes(upload_mcap.read_bytes())
+    (upload_dir / "escape.mcap").symlink_to(outside)
+
+    # Local ROS 2 directory bag
+    write_serialized_bag(
+        local_root / "field_run",
+        [("/camera", image(i), i * 1_000_000_000) for i in range(4)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+
+    resolved = evidence.resolve_specs(root, upload_dir=upload_dir, local_roots=(local_root,))
+    assert "upload:sample.mcap" in resolved
+    assert "upload:escape.mcap" not in resolved
+    local_ids = [key for key in resolved if key.startswith("local:")]
+    assert len(local_ids) == 1
+    local_id = local_ids[0]
+    assert resolved["upload:sample.mcap"]["profile"] is None
+    assert resolved[local_id]["profile"] is None
+
+    # Before build, collection reports "not_analyzed".
+    before = {
+        row["dataset_id"]: row["status"]
+        for row in evidence.collection(
+            root, output, upload_dir=upload_dir, local_roots=(local_root,)
+        )["datasets"]
+    }
+    assert before["upload:sample.mcap"] == "not_analyzed"
+    assert before[local_id] == "not_analyzed"
+
+    # Build and load both dynamic datasets.
+    for dataset_id in ("upload:sample.mcap", local_id):
+        meta = evidence.build_bundle(
+            root, dataset_id, output, upload_dir=upload_dir, local_roots=(local_root,)
+        )
+        assert meta["status"] == "ready"
+        assert meta["verified_previews"] == meta["preview_count"] > 0
+        directory, loaded = evidence.load_bundle(
+            root, output, dataset_id, upload_dir=upload_dir, local_roots=(local_root,)
+        )
+        assert loaded["dataset_id"] == dataset_id
+        assert (directory / "metadata.json").is_file()
+
+    after = {
+        row["dataset_id"]: row["status"]
+        for row in evidence.collection(
+            root, output, upload_dir=upload_dir, local_roots=(local_root,)
+        )["datasets"]
+    }
+    assert after["upload:sample.mcap"] == "ready"
+    assert after[local_id] == "ready"
+
+    # Traversal IDs are rejected with KeyError.
+    with pytest.raises(KeyError):
+        evidence.load_bundle(
+            root, output, "upload:../escape.mcap", upload_dir=upload_dir, local_roots=(local_root,)
+        )
+    with pytest.raises(KeyError):
+        evidence.build_bundle(
+            root, "upload:../escape.mcap", output, upload_dir=upload_dir, local_roots=(local_root,)
+        )
+
+    # Symlink escape in output storage directory is rejected.
+    symlink_output = tmp_path / "symlink_evidence"
+    symlink_output.mkdir()
+    escaped_dir = tmp_path / "escaped_target"
+    escaped_dir.mkdir()
+    (symlink_output / evidence.storage_key("upload:sample.mcap")).symlink_to(escaped_dir)
+    with pytest.raises(ValueError, match="storage location"):
+        evidence.build_bundle(root, "upload:sample.mcap", symlink_output, upload_dir=upload_dir)
+
+
+def test_recipe_signature_ignores_unrelated_modules_and_tracks_analysis_changes(
+    tmp_path, monkeypatch
+):
+    fake_pkg = tmp_path / "pkg"
+    fake_pkg.mkdir()
+    for name in (
+        *evidence.ANALYSIS_MODULES,
+        "cli.py",
+        "assets.py",
+        "navigation_regression.py",
+        "localization_eval.py",
+        "localization_study.py",
+    ):
+        (fake_pkg / name).write_text(f"# {name}\n", encoding="utf-8")
+
+    monkeypatch.setattr(evidence, "__file__", str(fake_pkg / "investigations.py"))
+    profile = tmp_path / "profile.yaml"
+    profile.write_text("analytics:\n  domain_analyzers:\n    enabled: true\n", encoding="utf-8")
+    spec = {
+        "name": "Sample",
+        "input": "sample.mcap",
+        "profile": "profile.yaml",
+        "reference_topics": ["/tf"],
+    }
+
+    baseline = evidence.recipe_signature(tmp_path, spec)
+
+    # Editing unrelated modules MUST NOT invalidate recipe_signature.
+    for unrelated in (
+        "cli.py",
+        "assets.py",
+        "navigation_regression.py",
+        "localization_eval.py",
+        "localization_study.py",
+    ):
+        (fake_pkg / unrelated).write_text(f"# modified {unrelated}\n", encoding="utf-8")
+    assert evidence.recipe_signature(tmp_path, spec) == baseline
+
+    # Editing an analysis module MUST invalidate recipe_signature.
+    (fake_pkg / "domain.py").write_text("# modified domain.py\n", encoding="utf-8")
+    after_domain = evidence.recipe_signature(tmp_path, spec)
+    assert after_domain != baseline
+
+    # Editing the profile MUST invalidate recipe_signature.
+    profile.write_text("analytics:\n  domain_analyzers:\n    enabled: false\n", encoding="utf-8")
+    assert evidence.recipe_signature(tmp_path, spec) != after_domain
+
+    # Default profile (profile=None) hashes packaged default_pipeline.yaml cleanly.
+    none_sig = evidence.recipe_signature(tmp_path, {"profile": None})
+    assert isinstance(none_sig, str) and len(none_sig) == 64
+
+
+def test_compressed_image_preview_reconciles_and_unsupported_codec_is_safe(
+    tmp_path, write_serialized_bag
+):
+    rgb = np.array(
+        [
+            [[20, 40, 60], [80, 100, 120]],
+            [[140, 160, 180], [200, 220, 240]],
+        ],
+        dtype=np.uint8,
+    )
+    png_bytes = _make_png_bytes(rgb)
+    messages = [
+        ("/cam/compressed", compressed_image(i, "png", png_bytes), i * 1_000_000_000)
+        for i in range(4)
+    ] + [
+        ("/cam/h264", compressed_image(i, "h264", b"\x00\x00\x00\x01\x67bad"), i * 1_000_000_000)
+        for i in range(4)
+    ]
+    bag = write_serialized_bag(
+        tmp_path / "compressed_recording",
+        messages,
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    source = next(bag.glob("*.mcap"))
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    (upload_dir / "compressed.mcap").write_bytes(source.read_bytes())
+
+    output = tmp_path / "evidence"
+    metadata = evidence.build_bundle(
+        tmp_path, "upload:compressed.mcap", output, upload_dir=upload_dir
+    )
+    assert metadata["status"] == "ready"
+    assert metadata["extraction_errors"] == 0
+    assert metadata["preview_count"] > 0
+    assert metadata["verified_previews"] == metadata["preview_count"]
+
+    directory, loaded = evidence.load_bundle(
+        tmp_path, output, "upload:compressed.mcap", upload_dir=upload_dir
+    )
+    iv = evidence.interval(directory, loaded, 0, 3)
+    preview = next(p for p in iv["previews"] if p["topic"] == "/cam/compressed")
+    assert preview["verified"] is True
+    assert preview["encoding"] == "png"
+    assert preview["image"] is not None
+    header, _ = decode_png(preview["image"])
+    assert struct.unpack(">II", header[:8]) == (2, 2)
+    assert preview["mean_intensity"] == pytest.approx(130.0)
+    assert preview["sharpness_score"] is not None and preview["sharpness_score"] > 0
+
+    # Unsupported codec preview returns None cleanly.
+    unsupported = compressed_image(0, "h264", b"\x00\x00\x00\x01\x67bad")
+    assert evidence.png_preview(unsupported) is None
+
+
+def test_frozen_bundle_loads_without_raw_bag_and_still_verifies_integrity(prepared):
+    root, output, metadata, source = prepared
+    directory, _ = evidence.load_bundle(root, output, "test")
+
+    # While raw source exists, allow_frozen_bundle=True still checks source digest.
+    stat = source.stat()
+    original_bytes = source.read_bytes()
+    tampered = bytearray(original_bytes)
+    tampered[-1] ^= 1
+    source.write_bytes(bytes(tampered))
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    with pytest.raises(ValueError, match="Source bytes changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    source.write_bytes(original_bytes)
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    # Remove the raw source bag to simulate a hosted frozen container.
+    source.unlink()
+
+    # Default mode rejects missing raw bag.
+    with pytest.raises(FileNotFoundError):
+        evidence.load_bundle(root, output, "test")
+    assert evidence.collection(root, output)["datasets"][0]["status"] == "not_installed"
+
+    # Frozen mode loads cleanly without the raw bag.
+    loaded_dir, loaded_meta = evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    assert loaded_dir == directory
+    assert loaded_meta["analysis_id"] == metadata["analysis_id"]
+    assert (
+        evidence.collection(root, output, allow_frozen_bundle=True)["datasets"][0]["status"]
+        == "ready"
+    )
+
+    # Tampering with an incident artifact is still rejected in frozen mode.
+    incidents_path = directory / "incidents.json"
+    original_incidents = incidents_path.read_text(encoding="utf-8")
+    incidents_path.write_text(original_incidents + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Incident artifact changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    assert (
+        evidence.collection(root, output, allow_frozen_bundle=True)["datasets"][0]["status"]
+        == "stale"
+    )
+    incidents_path.write_text(original_incidents, encoding="utf-8")
+
+    # Changing the recipe/profile is still rejected in frozen mode.
+    profile = root / "configs/profile.yaml"
+    profile.write_text(
+        profile.read_text(encoding="utf-8") + "\n# recipe-change\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="stale"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+
+
+def test_build_bundle_rejects_empty_bag_and_double_dot_local_slug_is_valid(
+    tmp_path: Path, write_serialized_bag
+) -> None:
+    from ros_telemetry_analytics.discovery import discover_bags
+
+    # Zero-message bag raises ValueError("Recording contains no messages") instead of TypeError.
+    empty_bag = write_serialized_bag(
+        tmp_path / "empty_recording",
+        [],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    source = next(empty_bag.glob("*.mcap"))
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "investigations.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "datasets": {
+                    "empty_bag": {
+                        "name": "Empty Bag",
+                        "input": str(source.relative_to(tmp_path)),
+                        "role": "real_recording",
+                        "purpose": "Empty recording guard test",
+                        "source": "https://example.test",
+                        "license": "test",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Recording contains no messages"):
+        evidence.build_bundle(tmp_path, "empty_bag", tmp_path / "evidence")
+
+    # Filenames with consecutive dots collapse cleanly so local:<bag_id> passes storage_key().
+    dotted = tmp_path / "local" / "run..2.mcap"
+    dotted.parent.mkdir()
+    dotted.write_bytes(b"placeholder")
+    (discovered,) = discover_bags([dotted])
+    assert ".." not in discovered.bag_id
+    assert evidence.storage_key(f"local:{discovered.bag_id}").startswith("local__")
+
+
+def test_frozen_bundle_rejects_mutated_source_registration_checksum_and_size(prepared) -> None:
+    root, output, metadata, source = prepared
+    manifest_path = root / "configs/investigations.yaml"
+    original_manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    source.unlink()
+
+    # Baseline frozen load succeeds with matching spec.
+    _, loaded = evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    assert loaded["analysis_id"] == metadata["analysis_id"]
+
+    # 1. Mutating spec["input"] rejects the frozen bundle.
+    mutated_input = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    mutated_input["datasets"]["test"]["input"] = "recording/different.mcap"
+    manifest_path.write_text(yaml.safe_dump(mutated_input), encoding="utf-8")
+    with pytest.raises(ValueError, match="source registration changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+
+    # 2. Mutating spec["recorded_sha256"] rejects the frozen bundle.
+    mutated_sha = yaml.safe_load(yaml.safe_dump(original_manifest))
+    mutated_sha["datasets"]["test"]["recorded_sha256"] = "0" * 64
+    manifest_path.write_text(yaml.safe_dump(mutated_sha), encoding="utf-8")
+    with pytest.raises(ValueError, match="source checksum changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+
+    # 3. Mutating spec["bytes"] rejects the frozen bundle.
+    mutated_bytes = yaml.safe_load(yaml.safe_dump(original_manifest))
+    mutated_bytes["datasets"]["test"]["bytes"] = int(metadata["source_bytes"]) + 1
+    manifest_path.write_text(yaml.safe_dump(mutated_bytes), encoding="utf-8")
+    with pytest.raises(ValueError, match="source size changed"):
+        evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+
+    # Restoring matching checksum and size passes again.
+    restored = yaml.safe_load(yaml.safe_dump(original_manifest))
+    restored["datasets"]["test"]["recorded_sha256"] = metadata["source_sha256"]
+    restored["datasets"]["test"]["bytes"] = metadata["source_bytes"]
+    manifest_path.write_text(yaml.safe_dump(restored), encoding="utf-8")
+    _, reloaded = evidence.load_bundle(root, output, "test", allow_frozen_bundle=True)
+    assert reloaded["analysis_id"] == metadata["analysis_id"]
+
+
+def test_collection_resolves_specs_once_and_skips_unsupported_local_files(
+    tmp_path: Path, monkeypatch, write_serialized_bag
+) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    local_dir = tmp_path / "local_bags"
+    local_dir.mkdir()
+    for name in ("run_a", "run_b", "run_c"):
+        write_serialized_bag(
+            local_dir / name,
+            [("/camera", image(i), i * 1_000_000_000) for i in range(2)],
+            storage_plugin=StoragePlugin.MCAP,
+        )
+    notes_file = tmp_path / "README.txt"
+    notes_file.write_text("not a ros bag", encoding="utf-8")
+    missing_path = tmp_path / "does_not_exist.mcap"
+
+    # Passing unsupported .txt and missing paths alongside valid bag root returns only valid bags.
+    specs = evidence.resolve_specs(root, local_roots=(notes_file, missing_path, local_dir))
+    local_ids = sorted(key for key in specs if key.startswith("local:"))
+    assert len(local_ids) == 3
+
+    # collection() should call resolve_specs() exactly once (not once per dataset).
+    resolve_calls = 0
+    original_resolve_specs = evidence.resolve_specs
+
+    def counting_resolve_specs(*args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return original_resolve_specs(*args, **kwargs)
+
+    monkeypatch.setattr(evidence, "resolve_specs", counting_resolve_specs)
+    result = evidence.collection(root, tmp_path / "evidence", local_roots=(notes_file, local_dir))
+    assert len(result["datasets"]) == 3
+    assert resolve_calls == 1

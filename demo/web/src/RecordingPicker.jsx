@@ -1,6 +1,31 @@
 import { useEffect, useRef, useState } from "react";
 import { CaretDownIcon, CheckIcon } from "@phosphor-icons/react";
 
+function optionStatus(dataset) {
+  const caps = dataset?.capabilities;
+  if (!caps) return null;
+  if (caps.localization === "ready" && caps.recordings !== "ready") {
+    return { label: "Localization", tone: "accent" };
+  }
+  switch (caps.recordings) {
+    case "ready":
+      return { label: "Ready", tone: "ok" };
+    case "limited":
+      return { label: "Limited", tone: "warn" };
+    case "stale":
+      return { label: "Needs refresh", tone: "warn" };
+    case "not_analyzed":
+      return { label: "Not analyzed", tone: "muted" };
+    case "not_installed":
+      return { label: "Not installed", tone: "muted" };
+    default:
+      if (caps.health === "ready") {
+        return { label: "Replay only", tone: "muted" };
+      }
+      return null;
+  }
+}
+
 export default function RecordingPicker({ datasets, selected, onSelect }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -120,28 +145,41 @@ export default function RecordingPicker({ datasets, selected, onSelect }) {
           role="listbox"
           aria-label="Recordings"
         >
-          {options.map((d, i) => (
-            <div
-              key={d.dataset_id}
-              id={`recording-option-${i}`}
-              role="option"
-              aria-selected={d.dataset_id === selected?.dataset_id}
-              className={i === active ? "active" : ""}
-              onMouseDown={(e) => e.preventDefault()}
-              onPointerMove={() => setActive(i)}
-              onClick={() => choose(i)}
-            >
-              <span>
-                {d.name}
-                {!d.selectable && !d.capabilities
-                  ? ` — ${d.status || "unavailable"}`
-                  : ""}
-              </span>
-              {d.dataset_id === selected?.dataset_id && (
-                <CheckIcon size={18} aria-hidden="true" />
-              )}
-            </div>
-          ))}
+          {options.map((d, i) => {
+            const status = optionStatus(d);
+            const isSelected = d.dataset_id === selected?.dataset_id;
+            return (
+              <div
+                key={d.dataset_id}
+                id={`recording-option-${i}`}
+                role="option"
+                aria-selected={isSelected}
+                className={i === active ? "active" : ""}
+                onMouseDown={(e) => e.preventDefault()}
+                onPointerMove={() => setActive(i)}
+                onClick={() => choose(i)}
+              >
+                <span className="recording-option-name">
+                  {d.name}
+                  {!d.selectable && !d.capabilities
+                    ? ` — ${d.status || "unavailable"}`
+                    : ""}
+                </span>
+                {(status || isSelected) && (
+                  <span className="recording-option-meta">
+                    {status && (
+                      <span
+                        className={`recording-option-status recording-option-status-${status.tone}`}
+                      >
+                        {status.label}
+                      </span>
+                    )}
+                    {isSelected && <CheckIcon size={18} aria-hidden="true" />}
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

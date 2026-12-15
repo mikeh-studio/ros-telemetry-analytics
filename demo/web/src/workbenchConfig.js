@@ -12,7 +12,13 @@ export function remember(key, value) {
     /* Storage may be disabled. */
   }
 }
-export const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+export function resolveApiUrl(env = import.meta.env) {
+  if (env?.VITE_API_URL) return env.VITE_API_URL;
+  if (env?.MODE === "test") return "http://localhost:8000";
+  if (env?.DEV || env?.MODE === "development") return "http://localhost:8000";
+  return "";
+}
+export const API_URL = resolveApiUrl();
 export const CONNECTION_ERROR =
   "Telemetry API unavailable. Keep the stack running; this view will reconnect automatically.";
 
@@ -60,6 +66,8 @@ export const SERVICE_LABELS = {
 
 export const EMPTY_READINESS = {
   status: "starting",
+  read_only: false,
+  public_demo: false,
   services: Object.fromEntries(
     Object.keys(SERVICE_LABELS).map((name) => [name, "unknown"]),
   ),

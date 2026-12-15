@@ -8,28 +8,104 @@ export default function WorkbenchShell({
   activeView,
   setActiveView,
   tabAvailability,
+  offlineMode = false,
+  publicDemo = false,
+  hasLocalization = true,
   dialog,
   children,
 }) {
+  const hideHealth = offlineMode || publicDemo;
+  const showLocalization = !(publicDemo && hasLocalization === false);
+  const visibleTabs = [
+    ...(!hideHealth ? [["health", "Telemetry", PulseIcon]] : []),
+    ["recordings", "Recording", RecordIcon],
+    ...(showLocalization
+      ? [["localization", "Localization", NavigationArrowIcon]]
+      : []),
+  ];
   return (
     <main className="workbench-theme">
       <header className="command-header">
         <div className="title-lockup">
+          <svg
+            className="brand-mark"
+            viewBox="8 8 48 48"
+            width="34"
+            height="34"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <polygon points="32,12 50,22 32,32 14,22" fill="#F0F0F5" fillOpacity="0.14" />
+            <polygon points="14,22 32,32 32,52 14,42" fill="#F0F0F5" fillOpacity="0.05" />
+            <polygon points="50,22 32,32 32,52 50,42" fill="#F0F0F5" fillOpacity="0.09" />
+            <polygon
+              points="32,12 50,22 50,42 32,52 14,42 14,22"
+              stroke="#F0F0F5"
+              strokeOpacity="0.78"
+              strokeWidth="2"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M32 32V16"
+              stroke="#F0F0F5"
+              strokeWidth="2.8"
+              strokeLinecap="round"
+            />
+            <path
+              d="M32 32L46 40"
+              stroke="#F0F0F5"
+              strokeWidth="2.8"
+              strokeLinecap="round"
+            />
+            <path
+              d="M32 32L18 40"
+              stroke="#F0F0F5"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeOpacity="0.72"
+            />
+            <circle
+              cx="32"
+              cy="32"
+              r="3.4"
+              fill="#F0F0F5"
+              stroke="#000000"
+              strokeWidth="1.2"
+            />
+            <circle cx="32" cy="14.5" r="5.5" fill="#F0F0F5" fillOpacity="0.2" />
+            <circle
+              cx="32"
+              cy="14.5"
+              r="3.1"
+              fill="#F0F0F5"
+              stroke="#000000"
+              strokeWidth="1.2"
+            />
+          </svg>
           <h1>ROS Workbench</h1>
         </div>
-        <span className="workbench-subtitle">Robotics evidence & analysis</span>
+        <div className="header-meta">
+          {publicDemo ? (
+            <span className="status-pill demo-badge">Read-only demo</span>
+          ) : (
+            offlineMode && (
+              <span className="status-pill offline-badge">Offline mode</span>
+            )
+          )}
+          <span className="workbench-subtitle">
+            Robotics evidence & analysis
+          </span>
+        </div>
       </header>
       {dialog}
       <div
         className="workspace-tabs"
         role="tablist"
         aria-label="ROS Workbench views"
+        style={{ "--workspace-columns": visibleTabs.length }}
       >
-        {[
-          ["health", "Telemetry", PulseIcon],
-          ["recordings", "Recording", RecordIcon],
-          ["localization", "Localization", NavigationArrowIcon],
-        ].map(([id, label, Icon], index) => (
+        {visibleTabs.map(([id, label, Icon], index) => (
           <button
             key={id}
             id={`view-${id}`}
@@ -46,7 +122,7 @@ export default function WorkbenchShell({
               )
                 return;
               event.preventDefault();
-              const tabs = ["health", "recordings", "localization"];
+              const tabs = visibleTabs.map(([tabId]) => tabId);
               const next =
                 event.key === "Home"
                   ? tabs[0]
@@ -58,7 +134,7 @@ export default function WorkbenchShell({
                           tabs.length
                       ];
               setActiveView(next);
-              document.getElementById(`view-${next}`).focus();
+              document.getElementById(`view-${next}`)?.focus();
             }}
           >
             <span className="tab-label">

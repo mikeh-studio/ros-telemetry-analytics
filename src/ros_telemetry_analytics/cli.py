@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.util
 import json
 import logging
+import os
+import re
+import sys
 from pathlib import Path
+
+import yaml
 
 from ros_telemetry_analytics.assets import download_asset, load_asset_config
 from ros_telemetry_analytics.config import DEFAULT_CONFIG_PATH, load_pipeline_config
+from ros_telemetry_analytics.diff import compare_recordings
 from ros_telemetry_analytics.discovery import discover_bags
 from ros_telemetry_analytics.localization_eval import (
     LocalizationEvalConfig,
@@ -88,7 +96,136 @@ def build_parser() -> argparse.ArgumentParser:
     )
     navigation.add_argument("--input", type=_path, required=True)
     navigation.add_argument("--output", type=_path, required=True)
+
+    serve = subparsers.add_parser(
+        "serve",
+        help="Launch the offline ROS recording triage workbench without Kafka or Flink.",
+    )
+    serve.add_argument(
+        "paths",
+        nargs="*",
+        type=_path,
+        help="Optional bag files or directories to expose in the workbench.",
+    )
+    serve.add_argument(
+        "--input",
+        type=_path,
+        action="append",
+        dest="inputs",
+        help="Bag file or directory to expose in the workbench; repeat for multiple roots.",
+    )
+    serve.add_argument(
+        "--output",
+        type=_path,
+        default=Path("data/investigations"),
+        help="Directory for prepared investigation bundles (default: data/investigations).",
+    )
+    serve.add_argument(
+        "--upload-dir",
+        type=_path,
+        default=Path("data/uploads"),
+        help="Directory for browser-uploaded recordings (default: data/uploads).",
+    )
+    serve.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host interface to bind (default: 127.0.0.1).",
+    )
+    serve.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Port to listen on (default: 8000).",
+    )
+    serve.add_argument(
+        "--static-dir",
+        type=_path,
+        default=None,
+        help="Built frontend directory containing index.html (auto-detects demo/web/dist).",
+    )
+    serve.add_argument(
+        "--public-demo",
+        action="store_true",
+        help=(
+            "Run in read-only public demo mode "
+            "(disables uploads and analysis rebuilds; serves pre-built bundles)."
+        ),
+    )
+
+    diff_parser = subparsers.add_parser(
+        "diff",
+        help="Compare baseline and candidate ROS recordings or analyzed bag directories.",
+    )
+    diff_parser.add_argument("--baseline", type=_path, required=True)
+    diff_parser.add_argument("--candidate", type=_path, required=True)
+    diff_parser.add_argument("--output", type=_path, default=None)
+    diff_parser.add_argument("--config", type=_path, default=None)
+    diff_parser.add_argument("--rate-drop-ratio", type=float, default=0.2)
+    diff_parser.add_argument("--gap-increase-ratio", type=float, default=1.5)
+    diff_parser.add_argument("--min-gap-increase-ms", type=float, default=25.0)
     return parser
+
+
+def _serve(args: argparse.Namespace) -> int:
+    if not 1 <= args.port <= 65535:
+        logging.error("Port must be between 1 and 65535, got %s", args.port)
+        return 2
+
+    repo_root = Path(__file__).resolve().parents[2]
+    app_root = repo_root if (repo_root / "demo").is_dir() else Path.cwd().resolve()
+    resolved_static: Path | None = None
+    if args.static_dir is not None:
+        resolved_static = args.static_dir.resolve()
+        if not (resolved_static / "index.html").is_file():
+            logging.error("Static UI directory does not contain index.html: %s", resolved_static)
+            return 2
+    else:
+        default_dist = app_root / "demo/web/dist"
+        if (default_dist / "index.html").is_file():
+            resolved_static = default_dist.resolve()
+
+    try:
+        import fastapi  # noqa: F401
+        import uvicorn
+    except ImportError:
+        print(
+            "The workbench server requires the optional demo dependencies. "
+            "Install them with: pip install 'ros-telemetry-analytics[demo]'",
+            file=sys.stderr,
+        )
+        return 2
+
+    os.environ["WORKBENCH_MODE"] = "offline"
+    if args.public_demo:
+        os.environ["WORKBENCH_PUBLIC_DEMO"] = "1"
+    os.environ["INVESTIGATIONS_DIR"] = str(args.output.resolve())
+    os.environ["DATASET_UPLOAD_DIR"] = str(args.upload_dir.resolve())
+    raw_inputs = [*(args.paths or ()), *(args.inputs or ())]
+    if raw_inputs:
+        os.environ["LOCAL_BAG_ROOTS"] = os.pathsep.join(str(path.resolve()) for path in raw_inputs)
+    if resolved_static is not None:
+        os.environ["WORKBENCH_STATIC_DIR"] = str(resolved_static)
+    else:
+        os.environ.pop("WORKBENCH_STATIC_DIR", None)
+
+    if (app_root / "demo").is_dir() and str(app_root) not in sys.path:
+        sys.path.insert(0, str(app_root))
+        importlib.invalidate_caches()
+
+    try:
+        app_spec = importlib.util.find_spec("demo.api.app")
+    except (ModuleNotFoundError, ValueError):
+        app_spec = None
+    if app_spec is None:
+        print(
+            "Could not import 'demo.api.app'. Run 'ros-telemetry serve' from the "
+            "repository root or ensure the 'demo' package is on PYTHONPATH.",
+            file=sys.stderr,
+        )
+        return 2
+
+    uvicorn.run("demo.api.app:app", host=args.host, port=args.port)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -97,6 +234,45 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(message)s",
     )
+
+    if args.command == "serve":
+        return _serve(args)
+
+    if args.command == "diff":
+        try:
+            diff_result = compare_recordings(
+                args.baseline,
+                args.candidate,
+                config_path=args.config,
+                output_dir=args.output,
+                rate_drop_ratio_warn=args.rate_drop_ratio,
+                gap_increase_ratio_warn=args.gap_increase_ratio,
+                min_gap_increase_ms=args.min_gap_increase_ms,
+            )
+        except (
+            ValueError,
+            OSError,
+            yaml.YAMLError,
+            KeyError,
+            TypeError,
+            OverflowError,
+            re.error,
+        ) as error:
+            logging.error("Recording diff failed: %s", error)
+            print(
+                json.dumps(
+                    {"status": "INVALID", "reasons": [str(error)], "counts": {}},
+                    indent=2,
+                )
+            )
+            return 2
+        print(
+            json.dumps(
+                {key: diff_result[key] for key in ("status", "reasons", "counts")},
+                indent=2,
+            )
+        )
+        return {"PASS": 0, "REGRESSION": 1, "INVALID": 2}.get(diff_result["status"], 2)
 
     if args.command == "evaluate-navigation":
         try:

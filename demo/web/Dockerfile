@@ -4,6 +4,8 @@ WORKDIR /web
 COPY demo/web/package.json demo/web/package-lock.json ./
 RUN npm ci
 COPY demo/web ./
+ARG VITE_API_URL=http://localhost:8000
+ENV VITE_API_URL=${VITE_API_URL}
 RUN npm run build
 
 FROM nginx:1.29-alpine

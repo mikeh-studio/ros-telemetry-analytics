@@ -81,10 +81,17 @@ datasets:
         ("mission run.mcap", "mission_run.mcap"),
         ("../robot.bag", "robot.bag"),
         ("telemetry.DB3", "telemetry.db3"),
+        ("run..2.mcap", "run.2.mcap"),
+        ("a...b..c.bag", "a.b.c.bag"),
     ],
 )
 def test_safe_upload_name(filename: str, expected: str) -> None:
-    assert safe_upload_name(filename) == expected
+    from ros_telemetry_analytics.investigations import storage_key
+
+    sanitized = safe_upload_name(filename)
+    assert sanitized == expected
+    assert ".." not in sanitized
+    assert storage_key(f"upload:{sanitized}").startswith("upload__")
 
 
 def test_safe_upload_name_rejects_archives() -> None:
@@ -136,3 +143,72 @@ def test_investigation_profile_does_not_assume_periodic_commands():
     config = load_pipeline_config(root / "configs/public_robotics/lilocbench_investigation.yaml")
     assert config.analytics.expected_rate("/dingo_velocity_controller/cmd_vel") is None
     assert config.analytics.expected_rate("/laser_scan_front/scan") == 15
+
+
+def test_catalog_discovers_local_roots_and_handles_missing_configs(tmp_path: Path) -> None:
+    local_dir = tmp_path / "bags"
+    local_dir.mkdir()
+    mcap = local_dir / "mission_alpha.mcap"
+    mcap.write_bytes(b"mcap-bytes")
+    ros2_dir = local_dir / "ros2_capture"
+    ros2_dir.mkdir()
+    (ros2_dir / "metadata.yaml").write_text(
+        "rosbag2_bagfile_information:\n  storage_identifier: sqlite3\n",
+        encoding="utf-8",
+    )
+    (ros2_dir / "ros2_capture_0.db3").write_bytes(b"sqlite-bytes")
+
+    catalog = dataset_catalog(
+        root=tmp_path / "empty_root",
+        fixture_path=tmp_path / "missing_fixture.mcap",
+        upload_dir=tmp_path / "missing_uploads",
+        local_roots=[local_dir, tmp_path / "nonexistent_dir"],
+    )
+
+    local_entries = [item for item in catalog if item.source == "local_filesystem"]
+    assert len(local_entries) == 2
+    by_path = {item.path: item for item in local_entries}
+
+    mcap_entry = by_path[mcap.resolve()]
+    assert mcap_entry.dataset_id.startswith("local:")
+    assert mcap_entry.role == "local_recording"
+    assert mcap_entry.file_format == "rosbag2_mcap"
+    assert mcap_entry.status == "ready"
+    assert mcap_entry.selectable is True
+    assert mcap_entry.size_bytes == len(b"mcap-bytes")
+
+    dir_entry = by_path[ros2_dir.resolve()]
+    assert dir_entry.dataset_id.startswith("local:")
+    assert dir_entry.role == "local_recording"
+    assert dir_entry.file_format == "rosbag2_sqlite3"
+    assert dir_entry.status == "ready"
+    assert dir_entry.selectable is True
+
+    resolved = resolve_dataset(
+        mcap_entry.dataset_id,
+        root=tmp_path / "empty_root",
+        fixture_path=tmp_path / "missing_fixture.mcap",
+        upload_dir=tmp_path / "missing_uploads",
+        local_roots=[local_dir],
+    )
+    assert resolved.path == mcap.resolve()
+
+
+def test_uploaded_catalog_ignores_symlinks_escaping_upload_dir(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.mcap"
+    outside.write_bytes(b"secret-bag")
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    inside = upload_dir / "valid.mcap"
+    inside.write_bytes(b"inside-bag")
+    escaped_link = upload_dir / "escape.mcap"
+    escaped_link.symlink_to(outside)
+
+    catalog = dataset_catalog(
+        root=tmp_path / "empty_root",
+        fixture_path=tmp_path / "missing_fixture.mcap",
+        upload_dir=upload_dir,
+    )
+    upload_ids = {item.dataset_id for item in catalog if item.source == "user_upload"}
+    assert "upload:valid.mcap" in upload_ids
+    assert "upload:escape.mcap" not in upload_ids

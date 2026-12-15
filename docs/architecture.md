@@ -35,11 +35,46 @@ timing/VSLAM checks          domain analyzers
 all bag outcomes -----> latest_run.json + latest_report.md
 ```
 
-## Recorded streaming demo
+## Offline-first Workbench
 
-ROS Workbench is a second execution path over selectable recordings: the
-built-in deterministic MCAP fixture, installed public datasets, and uploads.
-It does not replace the batch pipeline:
+The primary interactive execution path runs in a single Python process with no
+Kafka, Flink, or replayer services:
+
+```text
+local bag roots (LOCAL_BAG_ROOTS) + browser uploads (DATASET_UPLOAD_DIR) + registered datasets
+        |
+        v
+FastAPI Workbench API (WORKBENCH_MODE=offline)
+        |--> static React SPA (demo/web/dist via WORKBENCH_STATIC_DIR, or web container)
+        |--> explicit child-process preparation (POST /api/investigations/{id}/preparation)
+        |       `-> investigations.py -> Parquet + incidents.json + PNG/scan previews
+        |--> read-only investigation endpoints (summary, interval, incidents)
+        `--> bounded MCAP clip export (clip_export.py -> GET .../incidents/{id}/clip)
+```
+
+`ros-telemetry serve [paths...]` sets `WORKBENCH_MODE=offline`, configures
+`LOCAL_BAG_ROOTS`, `INVESTIGATIONS_DIR`, and `DATASET_UPLOAD_DIR`, auto-detects
+`demo/web/dist` (or `--static-dir`) for `WORKBENCH_STATIC_DIR`, and serves both
+the API and SPA from one loopback Uvicorn process (`127.0.0.1:8000`). The lean
+default `compose.yaml` runs the same offline mode across two containers (`api`
+and `web`).
+
+In offline mode:
+
+- API lifespan skips Kafka `ProjectionConsumer` startup and summary-file
+  verification.
+- `GET /api/health` returns HTTP 200 with `{"status": "ready", "mode": "offline", "services": {"projection_api": "ready"}, "source": "offline_recordings"}`.
+- Streaming replay control routes reject requests with HTTP `409`
+  (`Replay streaming is disabled in offline mode.`).
+
+## Optional streaming replay stack
+
+The streaming telemetry pipeline (`compose.streaming.yaml`, layered onto
+`compose.yaml` with `WORKBENCH_MODE=streaming`) is an optional second execution
+path over selectable recordings—the built-in deterministic MCAP fixture,
+installed public datasets, and uploads—used for live/replay telemetry and the
+[reliability case study](reliability-case-study.md). It does not replace the
+batch or offline triage paths:
 
 ```text
 ROS bag / MCAP recording
@@ -120,18 +155,36 @@ sides, and compile-time contract checks cover the exactly-once sink settings.
   share the same timestamp-pairing engine; configured stereo relationships are
   also projected into the existing VSLAM output for compatibility.
 - `domain.py` selectively deserializes supported ROS payloads during the reader's
-  single pass and writes bounded, typed records. Raw payload bytes are never
-  published. Deserialization failures become explicit records rather than bag
-  failures.
+  single pass and writes bounded, typed records. It supports both uncompressed
+  `sensor_msgs/Image` and `sensor_msgs/CompressedImage` (decoding JPEG/PNG via
+  Pillow with a pure-Python PNG fallback into normalized `mono8`/`rgb8` pixel
+  arrays for brightness/sharpness statistics and previews, while returning
+  `None` cleanly for unsupported or corrupt codecs such as H.264). Raw payload
+  bytes are never published. Deserialization failures become explicit records
+  rather than bag failures.
 - `domain_analysis.py` computes odometry, IMU, command-response, TF, diagnostic,
-  and image metrics; groups anomaly events; and renders the deterministic bag
-  report.
+  and image metrics; evaluates header-vs-receive timestamp skew across stamped
+  domains (`odometry`, `imu`, `image`, `laser_scan`, `tf`) to emit
+  `header_receive_skew_p95_ms`, `header_receive_skew_max_abs_ms`, and
+  `header_stamp_skew` warnings; groups anomaly events; and renders the
+  deterministic bag report.
+- `diff.py` compares a baseline and candidate recording (raw bags or analyzed
+  bag directories), evaluates missing topics, rate/gap regressions, new anomaly
+  groups, and degraded domain metrics, and atomically writes `diff.json`
+  ([`schemas/bag-diff-v1.schema.json`](../schemas/bag-diff-v1.schema.json)) and
+  a PR-ready `diff_report.md`.
+- `clip_export.py` extracts bounded standalone `.mcap` slices
+  (`export_incident_clip`) around incident intervals directly from the source
+  recording, preserving ROS 1 / ROS 2 message schemas and channel encodings
+  while enforcing padding (`MAX_PAD_SECONDS = 30.0`), duration
+  (`DEFAULT_MAX_DURATION_S = 120.0`), and in-memory byte caps
+  (`DEFAULT_MAX_BYTES = 64 MiB`, raising `ClipLimitError`).
 - `pipeline.py` owns fingerprint skips, staging, publication, run locking,
   failure isolation, and operational manifests.
 - `assets.py` owns optional NVIDIA NGC sample downloads, size and SHA-256
   verification, safe tar extraction, and completion markers.
-- `cli.py` is the public command contract used by both console scripts and the
-  Makefile.
+- `cli.py` is the public command contract (`serve`, `diff`, `analyze`,
+  `discover`, and evaluators) used by both console scripts and the Makefile.
 
 ## Output contract
 
@@ -242,13 +295,30 @@ conditions, computes interval-specific delivery context from the complete messag
 index, and builds an explanation catalog with typed values and evidence references.
 Related configured streams remain context; they are not merged into a causal claim.
 
-`investigations.py` writes `events.parquet`, `event_evidence.parquet`, and
-`incidents.json` into a new analysis directory. It records their digests and the
-rule/configuration signatures before advancing `latest.json`. Evidence GET endpoints
-verify identities and digests, serve paginated summaries/details, and support
-targeted interval signal retrieval. Read requests do not run detectors, generate
-explanations, or parse raw bags. Existing interval plots still read prepared
-Parquet evidence.
+`investigations.py` resolves a dynamic investigation registry (`resolve_specs`)
+that combines registered public datasets from `configs/investigations.yaml`
+with browser uploads (`upload:<filename>` from `DATASET_UPLOAD_DIR`) and
+discovered local recordings (`local:<bag_id>` from `LOCAL_BAG_ROOTS`). Each
+dataset maps to an isolated, single-segment directory under `INVESTIGATIONS_DIR`
+via `storage_key(dataset_id)`: registered IDs keep their validated alphanumeric
+slug, while dynamic `upload:`/`local:` IDs map deterministically to
+`<prefix>__<sanitized-stem>__<sha256[:12]>`. `_bundle_dir` rejects symlinks,
+null bytes, and path-traversal attempts so dynamic IDs cannot escape the output
+root.
+
+Prepared bundles write `events.parquet`, `event_evidence.parquet`, and
+`incidents.json` into a new UUID analysis directory and record their digests
+and a scoped `recipe_signature` before atomically advancing `latest.json`.
+`recipe_signature` hashes only the normalized recording spec, resolved analysis
+profile, explanation catalog, and the explicit `ANALYSIS_MODULES` tuple—so
+unrelated CLI or evaluator edits do not invalidate existing prepared bundles.
+Evidence GET endpoints verify identities and digests, serve paginated
+summaries/details, support targeted interval signal retrieval, and export
+bounded incident `.mcap` clips (`GET /api/investigations/{dataset_id}/incidents/{incident_id}/clip?analysis_id=...&pad_s=2`,
+returning HTTP `413` if a clip exceeds duration or byte limits). Read requests
+do not run detectors or generate explanations; only explicit clip export
+streams the bounded source window via `clip_export.py`. Existing interval plots
+still read prepared Parquet evidence.
 
 The recording UI keeps generated incidents distinct from reviewed annotations and
 the live/replay `anomaly_id` revision model. Source nanoseconds remain strings in
@@ -258,7 +328,8 @@ types, and stale bundles have distinct outcomes. See the
 [incident schema](../schemas/recording-incidents-v1.schema.json).
 
 An explicit evidence-preparation POST with the Workbench request header starts a
-child process for a registered, installed recording. A file lock serializes builds;
+child process for any registered, uploaded (`upload:*`), or local (`local:*`)
+recording whose source is present. A file lock serializes builds;
 status is stored on disk and reported through GET. The frontend polls the job and
 reloads evidence on completion; callback changes do not restart it. Failed staging
 is cleaned up, and successful publication retains the current plus one previous
@@ -267,6 +338,30 @@ the container's resource budget but has its own Python interpreter. When the API
 runs as root, the child uses the evidence folder's UID/GID. The output mount is
 writable; source recordings remain read-only. See the [rebuild contract](recording-investigations.md#rebuild-evidence-from-the-page)
 for recovery and ownership details.
+
+## Run-to-run CI regression diffs
+
+`ros-telemetry diff` (`src/ros_telemetry_analytics/diff.py`) provides an
+offline, deterministic comparison between a baseline and a candidate recording
+without launching any server:
+
+```text
+baseline (.bag/.mcap/.db3/ROS2 dir or analyzed dir)
+candidate (.bag/.mcap/.db3/ROS2 dir or analyzed dir)
+    |
+    v (analyze raw inputs in isolated temporary directories if needed)
+compare_recordings() -> topic rates/gaps + anomaly group counts + domain metrics
+    |
+    +-> diff.json (schemas/bag-diff-v1.schema.json)
+    +-> diff_report.md (PR-ready Markdown summary)
+    `-> exit code: 0 (PASS), 1 (REGRESSION), 2 (INVALID)
+```
+
+Regressions trigger on missing candidate topics, topic rate drops exceeding
+`--rate-drop-ratio` (default `0.2`), max-gap increases exceeding
+`--gap-increase-ratio` (default `1.5`), topic health status degradations, new or
+increased anomaly groups, or degraded domain metric statuses (`ok -> warn/error`,
+`warn -> error`).
 
 ## Offline navigation comparisons
 
@@ -291,11 +386,20 @@ baseline collision gate, bundled-example fidelity and the 10,000-pair boundary.
 
 ## Workbench frontend boundaries
 
-`App.jsx` composes the four mounted workspaces. The shared shell owns accessible
-tabs and the header; workspace selection owns URL and preference persistence.
-`useWorkbenchState` owns catalog selection, uploads, replay requests, SSE recovery
-and service readiness. Telemetry presentation, replay controls and the upload
-dialog are separate components; their existing state transitions are unchanged.
+`App.jsx` composes the workbench workspaces (**Telemetry**, **Recording**, and
+**Localization**), hiding **Telemetry** whenever the API reports `mode: "offline"`
+or public read-only demo mode (and hiding **Localization** in public demo mode
+when no localization evaluation is available). The shared shell
+(`WorkbenchShell.jsx`) owns accessible tabs, the header, and the **Offline mode**
+/ **Read-only demo** badges; `useWorkspaceView` owns URL and preference
+persistence and coerces `health` (including an explicit `?view=health` URL
+parameter or saved preference) to **Recording** whenever `mode: "offline"` or
+public demo mode is active. `useWorkbenchState` owns catalog selection, uploads,
+replay requests, SSE recovery, and service readiness—suppressing
+`/api/runs/current/events` SSE connections, `/api/flink/summary` polling, and
+periodic `/api/health` polling whenever `mode === "offline"` or read-only demo
+mode is active. Telemetry
+presentation, replay controls, and the upload dialog are separate components;
 Recording and Localization retain their feature-specific evidence fetching.
 
 Shared CSS enters through `styles/tokens.css` and `styles/workbench.css`. The first

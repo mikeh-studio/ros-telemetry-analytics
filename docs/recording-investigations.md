@@ -1,6 +1,12 @@
 # Recording investigations
 
-Seven real recordings are prepared for investigation; see the [dataset audit](#dataset-audit). The **Recording** tab works without a replay. It provides versioned evidence, interval selection, three aligned plots with a shared recorded-time cursor, bounded image/scan previews, event details, and topic coverage.
+The **Recording** tab runs completely offline—without Kafka, Flink, or replay—on
+any local recording exposed through `ros-telemetry serve`, any `.mcap`/`.bag`/`.db3`
+file uploaded in the browser, or any of the seven audited public recordings (see
+the [dataset audit](#dataset-audit)). It provides versioned evidence,
+deterministic incident explanations, interval selection, three aligned plots with
+a shared recorded-time cursor, bounded image/scan previews, bounded `.mcap`
+incident clip exports, event details, and topic coverage.
 
 ## Generated incident explanations
 
@@ -26,12 +32,21 @@ thresholds, and frame limitations.
 
 **Reviewed examples** remain separate human-authored case notes. Selecting
 a reviewed case or manually submitting a new interval clears the selected
-generated explanation. Uploads still need separate offline preparation; live
-incident explanation and automatic baseline comparison are not part of this release.
+generated explanation. Browser uploads (`upload:*`) and local recordings
+(`local:*`) open in a neutral `not_analyzed` state and can be analyzed directly
+from the page by clicking **Analyze recording**—no separate CLI step required.
+Once an incident is selected, click **Download clip (.mcap)** to export a
+bounded `.mcap` slice (default ±2 s padding) for Foxglove or Rerun, or click
+**Copy time range** to copy relative seconds and nanosecond bounds. For
+run-to-run baseline vs. candidate regression checks in CI, use
+[`ros-telemetry diff`](#run-to-run-regression-diff-in-ci); live-stream
+incident explanation remains separate from offline recording bundles.
 
 Click **Rebuild evidence** after upgrading: old bundles are stale by
-design when analysis or explanation rules change. New UUID directories isolate
-each build; page rebuilds retain the current and one previous completed analysis. The packaged catalog is
+design when analysis or explanation rules change (the scoped recipe signature
+hashes only analysis-affecting modules, profile bytes, and explanation rules).
+New UUID directories isolate each build; page rebuilds retain the current and
+one previous completed analysis. The packaged catalog is
 `src/ros_telemetry_analytics/default_incident_explanations.yaml`, with validated
 repository overrides in `configs/incident_explanations.yaml`. These rules do not
 change the detector thresholds in analysis profiles.
@@ -49,6 +64,12 @@ Read-only endpoints, all requiring the exact `analysis_id`:
   filter overlapping incidents without regrouping them.
 - `GET /api/investigations/{dataset_id}/incidents/{incident_id}?analysis_id=...&member_offset=0&member_limit=50`
   returns the explanation and a page of original warnings (maximum 100 per page).
+- `GET /api/investigations/{dataset_id}/incidents/{incident_id}/clip?analysis_id=...&pad_s=2`
+  streams a standalone `.mcap` clip of the incident interval plus symmetric
+  padding (`0–30 s`, default `2 s`) directly from the source recording, preserving
+  ROS 1 / ROS 2 schemas and encodings. Duration is capped at 120 s and payload
+  size at 64 MiB (HTTP `413` if exceeded); response headers include
+  `X-Clip-Start-Ns`, `X-Clip-End-Ns`, and `X-Clip-Message-Count`.
 - The existing interval route accepts `topic` and `field` to retrieve a specific
   supporting signal before the display-series limit is applied.
 
@@ -59,13 +80,14 @@ and three source-backed case checks. Freiburg 1 XYZ had no configured warnings;
 unsupported/missing-evidence behavior is covered with synthetic tests rather than
 invented real-data examples.
 
-The synthetic browser flow needs no downloaded recordings. To additionally run
-the local prepared-data check, set `RECORDING_INCIDENTS_LIVE=1`,
-`RECORDING_INCIDENTS_API` to the local API URL, and `WORKBENCH_BASE_URL` to the
-frontend URL, then run:
+The synthetic browser flows (`e2e/offline-triage.spec.js` and
+`e2e/recording-incidents.spec.js`) need no downloaded recordings or streaming
+services. To additionally run the local prepared-data check, set
+`RECORDING_INCIDENTS_LIVE=1`, `RECORDING_INCIDENTS_API` to the local API URL,
+and `WORKBENCH_BASE_URL` to the frontend URL, then run:
 
 ```bash
-npm --prefix demo/web run test:e2e -- recording-incidents.spec.js
+npm --prefix demo/web run test:e2e -- offline-triage.spec.js recording-incidents.spec.js
 ```
 
 ## Review now
@@ -92,15 +114,48 @@ The download command fetches only the four comparison bags and three LILocBench 
 
 To prepare one recording: append its registered ID, for example `tum_vi_room4_512`. Preparation publishes a new UUID directory and updates `latest.json` only after successful extraction and source checks. Previous evidence remains intact. To update only reviewed annotation text after editing the YAML, run `.venv/bin/python scripts/curate_investigations.py`.
 
-With Docker, use the existing Compose workflow. The API mounts `data/investigations` writable for explicit rebuilds; original recordings remain read-only. For offline review without Kafka/Flink:
+For offline triage without Docker, Kafka, or Flink, build the frontend once and
+launch the single-process offline server (which sets `WORKBENCH_MODE=offline`
+and serves both the API and UI on `http://127.0.0.1:8000`):
 
 ```bash
-.venv/bin/python -m uvicorn demo.api.app:app --host 127.0.0.1 --port 8000 --lifespan off
-# In another terminal:
-npm --prefix demo/web run dev -- --host 127.0.0.1
+npm --prefix demo/web ci && npm --prefix demo/web run build
+.venv/bin/ros-telemetry serve ./my-bags
 ```
 
-Open `http://localhost:3000` and choose Recording. `--lifespan off` skips streaming-consumer startup: Telemetry will correctly show unavailable stack services. Stop these local servers before starting Compose on the same ports.
+During frontend development, omit the build step and run Vite alongside the
+offline API (`npm --prefix demo/web run dev -- --host 127.0.0.1`). With Docker,
+the default `docker compose up --build` starts the lean offline Workbench (`api`
++ `web` with `WORKBENCH_MODE=offline`); add `-f compose.streaming.yaml` only
+when you also want Kafka, Flink, and mission replay. The API mounts
+`data/investigations` writable for analysis and rebuilds; original recordings
+remain read-only. Stop local servers before starting Compose on the same ports.
+
+## Run-to-run regression diff in CI
+
+Compare a baseline recording against a candidate recording (raw `.mcap`, `.bag`,
+`.db3`, ROS 2 directory, or previously analyzed bag directories):
+
+```bash
+.venv/bin/ros-telemetry diff \
+  --baseline run_a.mcap \
+  --candidate run_b.mcap \
+  --output diff_out \
+  --rate-drop-ratio 0.2 \
+  --gap-increase-ratio 1.5
+```
+
+- Outputs `diff_out/diff.json` ([`schemas/bag-diff-v1.schema.json`](../schemas/bag-diff-v1.schema.json))
+  and a PR-ready `diff_out/diff_report.md`, and prints a concise JSON status
+  summary to stdout.
+- Evaluates missing topics, per-topic rate drops, max-gap increases, topic
+  health status regressions, new or increased anomaly groups, and degraded
+  domain metrics (including `CompressedImage` quality metrics and
+  `header_receive_skew_p95_ms` / `header_receive_skew_max_abs_ms`).
+- Deterministic CI exit codes:
+  - `0` — `PASS`
+  - `1` — `REGRESSION`
+  - `2` — `INVALID` (unreadable input, invalid threshold, or missing artifacts)
 
 ## Dataset audit
 
@@ -145,7 +200,7 @@ Select the recording once above all three tabs. Switching tabs does not select a
 - **Recording:** prepared incidents, reviewed examples, interval plots and source samples; works without Kafka/Flink.
 - **Localization:** a separately identified saved evaluation. Mismatched or changed evaluation identities are rejected.
 
-Availability separates dataset support, prepared analysis and runtime services; “Ready” does not mean fault-free. Uploaded files can be replayed after validation but do not automatically receive prepared investigation or localization evidence.
+Availability separates dataset support, prepared analysis and runtime services; “Ready” does not mean fault-free. Uploaded and local recordings appear as `not_analyzed` until you click **Analyze recording** in the **Recording** tab (they do not automatically receive saved localization evaluations). In offline mode (`WORKBENCH_MODE=offline`), the **Telemetry** tab is hidden, the header displays an **Offline mode** badge, SSE/Flink polling is suppressed, and any saved or `?view=health` URL coerces to **Recording**.
 
 The recording menu supports keyboard selection and dismissal. Provenance lives under About this recording; upload remains global. Equal-width tabs stay left aligned, replay controls wrap at narrow widths, and topic rows retain full paths and observed/expected measurements.
 
@@ -153,7 +208,7 @@ Raw recordings are observations, not physical-failure labels. Warehouse Run 17 i
 
 ## Evidence contract and validation
 
-- Read-only endpoints: `/api/investigations`, `/{dataset_id}`, and `/{dataset_id}/interval?analysis_id=...&start_s=...&end_s=...`. Registered IDs only; source paths are not client inputs.
+- Read-only endpoints: `/api/investigations`, `/{dataset_id}`, `/{dataset_id}/interval?analysis_id=...&start_s=...&end_s=...`, `/{dataset_id}/incidents`, `/{dataset_id}/incidents/{incident_id}`, and `/{dataset_id}/incidents/{incident_id}/clip?analysis_id=...&pad_s=2`. Only server-resolved IDs are accepted (registered datasets, `upload:<filename>`, and `local:<bag_id>`); arbitrary client source paths are never accepted, and bundle directories are isolated via validated single-segment storage keys.
 - Source identity, content digest, recipe signature and exact analysis ID are checked. Digest checks are cached by file stat identity, including ctime. Stale or changed evidence is rejected; publication is atomic per recording.
 - JSON source nanoseconds are strings. Plots use relative seconds. Odometry twist is labeled with its child frame; unstamped command frames stay unspecified.
 - Interval responses cap series at 60, time buckets at 240 per series, events at 200 with complete counts, and previews to prepared samples. Each bucket retains min/max/mean/count; empty buckets are not interpolated. The API caches 16 recent interval responses. Moving the cursor does not reread bags or fetch more evidence.
@@ -162,9 +217,16 @@ Raw recordings are observations, not physical-failure labels. Warehouse Run 17 i
 
 ## Rebuild evidence from the page
 
-Select a registered, installed recording and click **Rebuild evidence**. The button starts background analysis, shows the current stage, and reloads results automatically on success. Reopening the page reconnects to a running job. Failures leave previous bundles intact and allow retry. There is no terminal step for this flow.
+Select any registered, uploaded (`upload:*`), or local (`local:*`) recording
+whose source is present and click **Analyze recording** (when unanalyzed) or
+**Rebuild evidence** (when refreshing existing evidence). Unanalyzed recordings
+show a neutral empty state rather than an error alert. Clicking the button
+starts background analysis, shows the current stage, and reloads results
+automatically on success. Reopening the page reconnects to a running job.
+Failures leave previous bundles intact and allow retry. There is no terminal
+step for this flow.
 
-`POST /api/investigations/{dataset_id}/preparation` requires `X-Requested-With: ROS-Workbench` and starts a job (202); `GET` on the same path reports idle, running, completed, or failed. Repeated requests for the running recording reuse its job; another recording receives 409 until the worker is free. Unknown IDs return 404 and missing sources return 409. Reviewed cases are attached after analysis; an annotation failure is reported separately from successfully rebuilt evidence.
+`POST /api/investigations/{dataset_id}/preparation` requires `X-Requested-With: ROS-Workbench` and starts a job (202); `GET` on the same path reports idle, running, completed, or failed. Repeated requests for the running recording reuse its job; another recording receives 409 until the worker is free. Unknown IDs return 404 and missing sources return 409. Reviewed cases are attached for registered recordings after analysis; an annotation failure is reported separately from successfully rebuilt evidence.
 
 Analysis runs in a separate Python process so its parsing loops do not hold the API interpreter lock. An OS file lock serializes rebuilds; job status is stored on disk. Interrupted jobs are reported on the next status check and can be retried. Incomplete staging directories are cleaned after worker exit or when the next rebuild acquires the lock. The published bundle remains available until its replacement is complete. Each successful API rebuild keeps the current bundle and one previous version; older completed versions are removed.
 
@@ -176,4 +238,4 @@ Keep the default single API worker. The child shares the container's CPU and mem
 
 The tab opens with **Recording analysis** and a task instruction: select an incident or choose a time range to inspect signals and source samples. **Detected incidents** are grouped rule-based warnings, not confirmed failures. **Reviewed examples** are optional saved intervals with human-reviewed notes. **Signals and samples** identifies the shared time-range controls and plots.
 
-Evidence status describes explanation support, not confidence in a cause: **Evidence available**, **Limited evidence**, or **Explanation unavailable**. Measurements, possible explanations, uncertainty, and next checks remain separate. Chart aggregation and source identifiers remain available under **How to read the plots** and **Analysis coverage and source details**.
+Evidence status describes explanation support, not confidence in a cause: **Evidence available**, **Limited evidence**, or **Explanation unavailable**. Measurements, possible explanations, uncertainty, and next checks remain separate. Chart aggregation is summarized in the inline plot legend inside the scrubber bar, and source identifiers remain available under **Analysis coverage and source details**.

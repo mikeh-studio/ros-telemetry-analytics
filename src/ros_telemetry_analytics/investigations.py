@@ -7,10 +7,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import struct
 import time
 import uuid
 import zlib
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -21,13 +23,30 @@ import polars as pl
 import yaml
 
 from ros_telemetry_analytics import incident_explanations as explanations
-from ros_telemetry_analytics.config import load_pipeline_config
-from ros_telemetry_analytics.discovery import discover_bags
-from ros_telemetry_analytics.domain import _image_statistics
+from ros_telemetry_analytics.config import PACKAGED_CONFIG_PATH, load_pipeline_config
+from ros_telemetry_analytics.discovery import BAG_SUFFIXES, _source_files, discover_bags
+from ros_telemetry_analytics.domain import (
+    _image_statistics,
+    decode_compressed_image,
+    is_compressed_image,
+)
 from ros_telemetry_analytics.pipeline import run_pipeline
 from ros_telemetry_analytics.reader import open_bag
 
 MANIFEST = "configs/investigations.yaml"
+ANALYSIS_MODULES = (
+    "analysis.py",
+    "config.py",
+    "domain.py",
+    "domain_analysis.py",
+    "incident_explanations.py",
+    "incident_grouping.py",
+    "investigations.py",
+    "pipeline.py",
+    "reader.py",
+)
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DYNAMIC_PREFIXES = frozenset({"upload", "local"})
 # Only these numeric fields can be requested or rendered as evidence.
 FIELDS = {
     "images": {
@@ -77,17 +96,178 @@ def checked_digest(path: str, size: int, mtime_ns: int, ctime_ns: int, inode: in
     return sha256(Path(path))
 
 
-def specs(root: Path) -> dict:
-    return yaml.safe_load((root / MANIFEST).read_text())["datasets"]
+def _source_sha256(path: Path) -> str:
+    if path.is_file():
+        return sha256(path)
+    digest = hashlib.sha256()
+    root = path.resolve()
+    for file_path in _source_files(path):
+        relative = str(file_path.relative_to(root))
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(sha256(file_path).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
-def recipe_signature(root: Path, spec: dict) -> str:
-    digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
-    digest.update((root / spec["profile"]).read_bytes())
+def _checked_source_digest(path: Path) -> str:
+    if path.is_file():
+        stat = path.stat()
+        return checked_digest(
+            str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+        )
+    digest = hashlib.sha256()
+    root = path.resolve()
+    for file_path in _source_files(path):
+        stat = file_path.stat()
+        relative = str(file_path.relative_to(root))
+        file_digest = checked_digest(
+            str(file_path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+        )
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(file_digest.encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def storage_key(dataset_id: str) -> str:
+    """Return a single-segment, filesystem-safe directory name for dataset_id."""
+    if not isinstance(dataset_id, str) or not dataset_id:
+        raise ValueError("Dataset identifier must be a non-empty string")
+    if (
+        "\x00" in dataset_id
+        or "/" in dataset_id
+        or "\\" in dataset_id
+        or ".." in dataset_id
+        or dataset_id.startswith(".")
+    ):
+        raise ValueError(f"Unsafe dataset identifier: {dataset_id!r}")
+    if _SAFE_KEY_RE.fullmatch(dataset_id):
+        return dataset_id
+    prefix, sep, rest = dataset_id.partition(":")
+    if not sep or prefix not in _DYNAMIC_PREFIXES or not rest or rest.startswith("."):
+        raise ValueError(f"Unsupported dataset identifier: {dataset_id!r}")
+    stem = Path(rest).stem or rest
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem).strip("._-")[:48] or "recording"
+    suffix = hashlib.sha256(dataset_id.encode("utf-8")).hexdigest()[:12]
+    key = f"{prefix}__{safe_stem}__{suffix}"
+    if not _SAFE_KEY_RE.fullmatch(key) or ".." in key:
+        raise ValueError(f"Could not derive safe storage key for {dataset_id!r}")
+    return key
+
+
+def _bundle_dir(output: Path, dataset_id: str) -> Path:
+    key = storage_key(dataset_id)
+    base = output.resolve()
+    target = output / key
+    if target.is_symlink():
+        raise ValueError("Invalid dataset storage location")
+    resolved = target.resolve()
+    if not resolved.is_relative_to(base) or resolved == base:
+        raise ValueError("Invalid dataset storage location")
+    return target
+
+
+def _profile_path(root: Path, spec: dict[str, Any]) -> Path:
+    profile = spec.get("profile")
+    if profile is None:
+        return PACKAGED_CONFIG_PATH
+    path = Path(profile)
+    return path if path.is_absolute() else root / path
+
+
+def _source_path(root: Path, spec: dict[str, Any]) -> Path:
+    path = Path(spec["input"])
+    return path if path.is_absolute() else root / path
+
+
+def specs(root: Path) -> dict[str, dict[str, Any]]:
+    manifest = root / MANIFEST
+    if not manifest.exists():
+        return {}
+    data = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}
+    datasets = data.get("datasets")
+    return dict(datasets) if isinstance(datasets, dict) else {}
+
+
+def resolve_specs(
+    root: Path,
+    *,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+) -> dict[str, dict[str, Any]]:
+    resolved: dict[str, dict[str, Any]] = dict(specs(root))
+    if upload_dir is not None and upload_dir.is_dir():
+        upload_root = upload_dir.resolve()
+        for path in sorted(upload_dir.iterdir(), key=lambda item: item.name):
+            if path.name.startswith(".") or not path.is_file():
+                continue
+            if path.suffix.lower() not in BAG_SUFFIXES:
+                continue
+            resolved_path = path.resolve()
+            if not resolved_path.is_relative_to(upload_root):
+                continue
+            dataset_id = f"upload:{path.name}"
+            try:
+                storage_key(dataset_id)
+            except ValueError:
+                continue
+            resolved[dataset_id] = {
+                "name": path.stem,
+                "input": str(resolved_path),
+                "profile": None,
+                "role": "user_upload",
+                "purpose": "Uploaded recording",
+                "source": "user_upload",
+                "license": "not recorded",
+                "reference_topics": [],
+            }
+    if local_roots:
+        for item in local_roots:
+            root_path = Path(item).expanduser()
+            if not root_path.exists():
+                continue
+            if root_path.is_file() and root_path.suffix.lower() not in BAG_SUFFIXES:
+                continue
+            try:
+                sources = discover_bags([root_path], on_error=lambda _path, _exc: None)
+            except (ValueError, OSError):
+                continue
+            for source in sources:
+                dataset_id = f"local:{source.bag_id}"
+                try:
+                    storage_key(dataset_id)
+                except ValueError:
+                    continue
+                resolved[dataset_id] = {
+                    "name": source.path.stem if source.container == "file" else source.path.name,
+                    "input": str(source.path),
+                    "profile": None,
+                    "role": "local_recording",
+                    "purpose": "Local recording",
+                    "source": "local_filesystem",
+                    "license": "not recorded",
+                    "reference_topics": [],
+                }
+    return resolved
+
+
+def recipe_signature(root: Path, spec: dict[str, Any]) -> str:
+    normalized_spec = {
+        "profile": spec.get("profile"),
+        "reference_topics": list(spec.get("reference_topics", [])),
+        "image_frame_semantics": spec.get("image_frame_semantics", "coordinate_frame"),
+        "preview_focus_s": list(spec.get("preview_focus_s", [])),
+    }
+    digest = hashlib.sha256(json.dumps(normalized_spec, sort_keys=True).encode())
+    digest.update(_profile_path(root, spec).read_bytes())
     digest.update(json.dumps(explanations.catalog(root), sort_keys=True).encode())
-    # Include the analysis implementation, so old bundles never masquerade as new output.
-    for path in sorted(Path(__file__).parent.glob("*.py")):
-        digest.update(path.name.encode())
+    # Include only analysis-affecting modules so unrelated CLI/eval edits keep bundles valid.
+    module_dir = Path(__file__).parent
+    for name in ANALYSIS_MODULES:
+        path = module_dir / name
+        digest.update(name.encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
@@ -96,8 +276,47 @@ def rows(path: Path) -> list[dict]:
     return pl.read_parquet(path).to_dicts()
 
 
+def _encode_png(pixels: np.ndarray) -> str:
+    h, w, channels = pixels.shape
+    stride = max(1, math.ceil(max(h, w) / 256))
+    bounded = pixels[::stride, ::stride, : min(channels, 3)]
+    ph, pw, pc = bounded.shape
+    raw = b"".join(b"\x00" + row.tobytes() for row in bounded)
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", pw, ph, 8, 0 if pc == 1 else 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
 def png_preview(message: Any) -> str | None:
-    """Bounded RGB/grayscale PNG, honoring row stride and channel order."""
+    """Bounded RGB/grayscale PNG, honoring row stride, channel order, and compressed frames."""
+    if is_compressed_image(message):
+        decoded = decode_compressed_image(message)
+        if decoded is None:
+            return None
+        array, _encoding = decoded
+        if array.ndim == 2:
+            pixels = array[:, :, None]
+        elif array.ndim == 3 and array.shape[2] in {1, 3, 4}:
+            pixels = array[:, :, : min(array.shape[2], 3)]
+        else:
+            return None
+        if min(pixels.shape[0], pixels.shape[1]) <= 0:
+            return None
+        return _encode_png(pixels)
+
     encoding = str(message.encoding).lower()
     channels = {"mono8": 1, "8uc1": 1, "rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4}.get(encoding)
     pixel_bytes = {"mono16": 2, "16uc1": 2, "32fc1": 4}.get(encoding, channels)
@@ -121,31 +340,11 @@ def png_preview(message: Any) -> str | None:
             values *= 255 / (5 if encoding == "32fc1" else 5000)
         pixels = np.nan_to_num(values, nan=0, posinf=0, neginf=0).clip(0, 255).astype(np.uint8)
         pixels = pixels[:, :, None]
-        channels = 1
     else:
         pixels = active.reshape(h, w, channels)
-    stride = max(1, math.ceil(max(h, w) / 256))
-    pixels = pixels[::stride, ::stride, : min(channels, 3)]
     if encoding in {"bgr8", "bgra8"}:
-        pixels = pixels[:, :, ::-1]
-    ph, pw, pc = pixels.shape
-    raw = b"".join(b"\x00" + row.tobytes() for row in pixels)
-
-    def chunk(kind: bytes, payload: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(payload))
-            + kind
-            + payload
-            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
-        )
-
-    png = (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", pw, ph, 8, 0 if pc == 1 else 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(raw))
-        + chunk(b"IEND", b"")
-    )
-    return "data:image/png;base64," + base64.b64encode(png).decode()
+        pixels = pixels[:, :, :3][:, :, ::-1]
+    return _encode_png(pixels)
 
 
 def previews(
@@ -220,12 +419,20 @@ def previews(
             try:
                 message = reader.deserialize(raw, connection.msgtype)
                 if selection["domain"] == "images":
+                    compressed = is_compressed_image(message)
                     item["image"] = png_preview(message)
-                    item["encoding"] = message.encoding
+                    encoding = (
+                        str(message.format or "") if compressed else str(message.encoding or "")
+                    )
+                    item["encoding"] = encoding
                     item["preview_scale"] = (
-                        "Depth: black 0 m/invalid, white ≥5 m"
-                        if message.encoding.lower() in {"16uc1", "32fc1"}
-                        else "8-bit display; mono16 divided by 257"
+                        "Decoded compressed 8-bit display"
+                        if compressed
+                        else (
+                            "Depth: black 0 m/invalid, white ≥5 m"
+                            if encoding.lower() in {"16uc1", "32fc1"}
+                            else "8-bit display; mono16 divided by 257"
+                        )
                     )
                     statistics = _image_statistics(message)
                     item["verified"] = statistics[-1] == record["content_hash"]
@@ -331,32 +538,46 @@ def header_profile(directory: Path, image_frame_semantics: str = "coordinate_fra
     return output
 
 
-def build_bundle(root: Path, dataset_id: str, output: Path) -> dict:
-    spec = specs(root)[dataset_id]
-    source_path = root / spec["input"]
+def build_bundle(
+    root: Path,
+    dataset_id: str,
+    output: Path,
+    *,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+) -> dict:
+    spec = resolve_specs(root, upload_dir=upload_dir, local_roots=local_roots)[dataset_id]
+    dataset_dir = _bundle_dir(output, dataset_id)
+    source_path = _source_path(root, spec)
     if not source_path.exists():
         return {"dataset_id": dataset_id, "name": spec["name"], "status": "not_installed"}
     started = time.monotonic()
     recipe = recipe_signature(root, spec)
     (source,) = discover_bags([source_path])
-    digest = sha256(source.path)
+    digest = _source_sha256(source.path)
     if spec.get("recorded_sha256") and spec["recorded_sha256"] != digest:
         raise ValueError(f"Recorded checksum mismatch for {dataset_id}")
     if spec.get("bytes") and spec["bytes"] != source.size_bytes:
         raise ValueError(f"Expected size mismatch for {dataset_id}")
     analysis_id = uuid.uuid4().hex
-    destination = output / dataset_id / analysis_id
+    destination = dataset_dir / analysis_id
     destination.mkdir(parents=True, exist_ok=False)
     config = load_pipeline_config(
-        root / spec["profile"], input_roots=[source.path], output_root=destination / "analysis"
+        _profile_path(root, spec), input_roots=[source.path], output_root=destination / "analysis"
     )
     result = run_pipeline(config, force=True)
     if result["failed_count"] or result["discovered_count"] != 1:
         raise ValueError(f"Analysis failed: {result['results']}")
     directory = Path(result["results"][0]["output_path"])
     index = pl.read_parquet(directory / "message_index.parquet")
-    origin = int(index["timestamp_ns"].min())
-    end = int(index["timestamp_ns"].max())
+    if index.height == 0:
+        raise ValueError("Recording contains no messages")
+    origin_raw = index["timestamp_ns"].min()
+    end_raw = index["timestamp_ns"].max()
+    if origin_raw is None or end_raw is None:
+        raise ValueError("Recording contains no messages")
+    origin = int(origin_raw)
+    end = int(end_raw)
     coverage = rows(directory / "analysis_coverage.parquet")
     preview = previews(source, directory, origin, tuple(spec.get("preview_focus_s", [])))
     # Ensure results correspond to a stable source snapshot.
@@ -430,44 +651,62 @@ def build_bundle(root: Path, dataset_id: str, output: Path) -> dict:
         raise ValueError("Source changed while preparing incidents")
     write_json(destination / "metadata.json", metadata)
     # A dataset pointer publishes only after all of its artifacts are available.
-    write_json(output / dataset_id / "latest.json", {"analysis_id": analysis_id})
+    write_json(dataset_dir / "latest.json", {"analysis_id": analysis_id})
     return metadata
 
 
 def load_bundle(
-    root: Path, output: Path, dataset_id: str, analysis_id: str | None = None
+    root: Path,
+    output: Path,
+    dataset_id: str,
+    analysis_id: str | None = None,
+    *,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+    allow_frozen_bundle: bool = False,
+    spec: dict[str, Any] | None = None,
 ) -> tuple[Path, dict]:
-    spec = specs(root).get(dataset_id)
+    if spec is None:
+        spec = resolve_specs(root, upload_dir=upload_dir, local_roots=local_roots).get(dataset_id)
     if spec is None:
         raise KeyError("Unknown investigation dataset")
-    pointer = json.loads((output / dataset_id / "latest.json").read_text())
+    dataset_dir = _bundle_dir(output, dataset_id)
+    pointer = json.loads((dataset_dir / "latest.json").read_text())
     current_id = pointer["analysis_id"]
     if analysis_id is not None and analysis_id != current_id:
         raise ValueError("Analysis changed; reopen the recording")
     if len(current_id) != 32 or any(c not in "0123456789abcdef" for c in current_id):
         raise ValueError("Invalid analysis identity")
-    directory = output / dataset_id / current_id
+    directory = dataset_dir / current_id
     metadata = json.loads((directory / "metadata.json").read_text())
     if metadata.get("dataset_id") != dataset_id or metadata.get("analysis_id") != current_id:
         raise ValueError("Evidence identity mismatch")
     analysis = (directory / metadata["analysis_path"]).resolve()
     if not analysis.is_relative_to(directory.resolve()):
         raise ValueError("Invalid evidence location")
-    sources = discover_bags([root / spec["input"]])
-    if (
-        len(sources) != 1
-        or metadata["source_fingerprint"] != sources[0].fingerprint
-        or metadata["recipe_signature"] != recipe_signature(root, spec)
-    ):
-        raise ValueError("Evidence is stale; prepare this recording again")
-    stat = sources[0].path.stat()
-    if (
-        checked_digest(
-            str(sources[0].path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
-        )
-        != metadata["source_sha256"]
-    ):
-        raise ValueError("Source bytes changed; prepare this recording again")
+    source_path = _source_path(root, spec)
+    if not (allow_frozen_bundle and not source_path.exists()):
+        sources = discover_bags([source_path])
+        if (
+            len(sources) != 1
+            or metadata["source_fingerprint"] != sources[0].fingerprint
+            or metadata["recipe_signature"] != recipe_signature(root, spec)
+        ):
+            raise ValueError("Evidence is stale; prepare this recording again")
+        if _checked_source_digest(sources[0].path) != metadata["source_sha256"]:
+            raise ValueError("Source bytes changed; prepare this recording again")
+    else:
+        if metadata.get("recipe_signature") != recipe_signature(root, spec):
+            raise ValueError("Evidence is stale; prepare this recording again")
+        spec_input = spec.get("input")
+        if spec_input and metadata.get("source_input") != spec_input:
+            raise ValueError("Evidence source registration changed; prepare this recording again")
+        expected_sha = spec.get("recorded_sha256")
+        if expected_sha and metadata.get("source_sha256") != expected_sha:
+            raise ValueError("Evidence source checksum changed; prepare this recording again")
+        expected_bytes = spec.get("bytes")
+        if expected_bytes is not None and metadata.get("source_bytes") != expected_bytes:
+            raise ValueError("Evidence source size changed; prepare this recording again")
     if set(metadata.get("incident_artifacts", {})) != set(explanations.ARTIFACTS):
         raise ValueError("Incident evidence is not prepared; prepare this recording again")
     for name, expected in metadata["incident_artifacts"].items():
@@ -481,9 +720,18 @@ def load_bundle(
     return directory, metadata
 
 
-def collection(root: Path, output: Path) -> dict:
+def collection(
+    root: Path,
+    output: Path,
+    *,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+    allow_frozen_bundle: bool = False,
+) -> dict:
     records = []
-    for dataset_id, spec in specs(root).items():
+    for dataset_id, spec in resolve_specs(
+        root, upload_dir=upload_dir, local_roots=local_roots
+    ).items():
         row = {
             "dataset_id": dataset_id,
             "name": spec["name"],
@@ -491,7 +739,15 @@ def collection(root: Path, output: Path) -> dict:
             "purpose": spec["purpose"],
         }
         try:
-            _, metadata = load_bundle(root, output, dataset_id)
+            _, metadata = load_bundle(
+                root,
+                output,
+                dataset_id,
+                upload_dir=upload_dir,
+                local_roots=local_roots,
+                allow_frozen_bundle=allow_frozen_bundle,
+                spec=spec,
+            )
             row.update(
                 {
                     key: metadata[key]
@@ -499,7 +755,7 @@ def collection(root: Path, output: Path) -> dict:
                 }
             )
         except FileNotFoundError:
-            row["status"] = "not_analyzed" if (root / spec["input"]).exists() else "not_installed"
+            row["status"] = "not_analyzed" if _source_path(root, spec).exists() else "not_installed"
         except (OSError, ValueError, KeyError):
             row["status"] = "stale"
         records.append(row)

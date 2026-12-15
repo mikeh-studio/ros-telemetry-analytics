@@ -258,3 +258,259 @@ def test_disabled_domain_writer_publishes_complete_empty_contract(
     assert pl.read_parquet(bag_output / "anomaly_events.parquet").is_empty()
     summary = json.loads((bag_output / "summary.json").read_text())
     assert summary["domain_analysis"]["status"] == "disabled"
+
+
+def _encode_filtered_png(pixels: np.ndarray, filter_type: int = 0) -> bytes:
+    import struct
+    import zlib
+
+    if pixels.ndim == 2:
+        height, width = pixels.shape
+        channels = 1
+        color_type = 0
+        raw_rows = [pixels[y].tobytes() for y in range(height)]
+    else:
+        height, width, channels = pixels.shape
+        color_type = 2 if channels == 3 else 6
+        raw_rows = [pixels[y].tobytes() for y in range(height)]
+
+    encoded_rows = []
+    prev = bytes(width * channels)
+    for row in raw_rows:
+        if filter_type == 0:
+            filtered = row
+        elif filter_type == 1:
+            filtered = bytes(
+                (row[i] - (row[i - channels] if i >= channels else 0)) & 0xFF
+                for i in range(len(row))
+            )
+        elif filter_type == 2:
+            filtered = bytes((row[i] - prev[i]) & 0xFF for i in range(len(row)))
+        elif filter_type == 3:
+            filtered = bytes(
+                (row[i] - (((row[i - channels] if i >= channels else 0) + prev[i]) >> 1)) & 0xFF
+                for i in range(len(row))
+            )
+        else:
+            from ros_telemetry_analytics.domain import _paeth_predictor
+
+            filtered = bytes(
+                (
+                    row[i]
+                    - _paeth_predictor(
+                        row[i - channels] if i >= channels else 0,
+                        prev[i],
+                        prev[i - channels] if i >= channels else 0,
+                    )
+                )
+                & 0xFF
+                for i in range(len(row))
+            )
+        encoded_rows.append(bytes([filter_type]) + filtered)
+        prev = row
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"".join(encoded_rows)))
+        + chunk(b"IEND", b"")
+    )
+
+
+def test_compressed_image_decoder_handles_png_filters_pillow_path_and_corrupt(
+    tmp_path: Path,
+    write_serialized_bag,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from ros_telemetry_analytics.domain import decode_compressed_image
+
+    # Exercise all 5 PNG filter types and grayscale/RGB/RGBA via pure-Python fallback.
+    gray = np.array([[10, 40, 80], [20, 60, 120]], dtype=np.uint8)
+    for filter_type in range(5):
+        png_bytes = _encode_filtered_png(gray, filter_type=filter_type)
+        decoded = decode_compressed_image(SimpleNamespace(format="png", data=png_bytes))
+        assert decoded is not None
+        arr, enc = decoded
+        assert enc == "mono8"
+        assert np.array_equal(arr, gray)
+
+    rgba = np.array(
+        [[[10, 20, 30, 255], [40, 50, 60, 128]], [[70, 80, 90, 255], [100, 110, 120, 0]]],
+        dtype=np.uint8,
+    )
+    decoded_rgba = decode_compressed_image(
+        SimpleNamespace(format="png", data=_encode_filtered_png(rgba, filter_type=1))
+    )
+    assert decoded_rgba is not None
+    assert decoded_rgba[1] == "rgb8"
+    assert np.array_equal(decoded_rgba[0], rgba[:, :, :3])
+
+    # Unsupported / corrupt payloads return None cleanly.
+    assert decode_compressed_image(SimpleNamespace(format="h264", data=b"\x00\x00\x01")) is None
+    assert decode_compressed_image(SimpleNamespace(format="jpeg", data=b"")) is None
+
+    # Exercise Pillow decoding path (JPEG, corrupt, bounds, and 16-bit "I" mode).
+    class FakeDecompressionBombError(Exception):
+        pass
+
+    class FakePILImage:
+        def __init__(
+            self,
+            array: np.ndarray,
+            mode: str,
+            *,
+            width: int | None = None,
+            height: int | None = None,
+            fail_on_load: bool = False,
+        ) -> None:
+            self._array = array
+            self.mode = mode
+            self.height = int(array.shape[0]) if height is None else height
+            self.width = int(array.shape[1]) if width is None else width
+            self._fail_on_load = fail_on_load
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def load(self) -> None:
+            if self._fail_on_load:
+                raise AssertionError("img.load() must not be called for oversized images")
+            return None
+
+        def convert(self, target: str) -> np.ndarray:
+            return self._array
+
+        def __array__(self, dtype=None):
+            return np.asarray(self._array, dtype=dtype)
+
+    fake_rgb = np.array([[[30, 60, 90], [120, 150, 180]]], dtype=np.uint8)
+    fake_i32 = np.array([[0, 32_768, 65_535]], dtype=np.int32)
+    fake_pil = ModuleType("PIL")
+    fake_pil_image = ModuleType("PIL.Image")
+    fake_pil_image.DecompressionBombError = FakeDecompressionBombError
+
+    def fake_open(stream):
+        payload = stream.read()
+        if payload == b"\xff\xd8valid-jpeg\xff\xd9":
+            return FakePILImage(fake_rgb, "RGB")
+        if payload == b"\xff\xd8gray-jpeg\xff\xd9":
+            return FakePILImage(gray, "L")
+        if payload == b"\x89PNG-16bit-I":
+            return FakePILImage(fake_i32, "I")
+        if payload == b"\x89PNG-huge":
+            return FakePILImage(gray, "L", width=10_000, height=10_000, fail_on_load=True)
+        if payload == b"\x89PNG-bomb":
+            raise FakeDecompressionBombError("image exceeds pixel limit")
+        raise ValueError("corrupt image")
+
+    fake_pil_image.open = fake_open
+    fake_pil.Image = fake_pil_image
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "PIL", fake_pil)
+        mp.setitem(sys.modules, "PIL.Image", fake_pil_image)
+        jpeg_decoded = decode_compressed_image(
+            SimpleNamespace(format="jpeg", data=b"\xff\xd8valid-jpeg\xff\xd9")
+        )
+        assert jpeg_decoded is not None
+        assert jpeg_decoded[1] == "rgb8"
+        assert np.array_equal(jpeg_decoded[0], fake_rgb)
+        gray_decoded = decode_compressed_image(
+            SimpleNamespace(format="jpeg", data=b"\xff\xd8gray-jpeg\xff\xd9")
+        )
+        assert gray_decoded is not None
+        assert gray_decoded[1] == "mono8"
+        i16_decoded = decode_compressed_image(
+            SimpleNamespace(format="png", data=b"\x89PNG-16bit-I")
+        )
+        assert i16_decoded is not None
+        assert i16_decoded[1] == "mono8"
+        assert i16_decoded[0].dtype == np.uint8
+        assert np.array_equal(i16_decoded[0], np.array([[0, 127, 255]], dtype=np.uint8))
+        assert decode_compressed_image(SimpleNamespace(format="png", data=b"\x89PNG-huge")) is None
+        assert decode_compressed_image(SimpleNamespace(format="png", data=b"\x89PNG-bomb")) is None
+        assert decode_compressed_image(SimpleNamespace(format="jpeg", data=b"bad")) is None
+
+    # Exercise pure-Python PNG zlib bomb protection (oversized decompressed stream rejected).
+    import struct
+    import zlib
+
+    def _chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    bomb_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 0, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(b"\x00" * 1024))
+        + _chunk(b"IEND", b"")
+    )
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "PIL", None)
+        assert decode_compressed_image(SimpleNamespace(format="png", data=bomb_png)) is None
+
+    # End-to-end pipeline populates stats for valid CompressedImage and stays safe on H.264.
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    types = typestore.types
+    Header = types["std_msgs/msg/Header"]
+    Time = types["builtin_interfaces/msg/Time"]
+    CompressedImage = types["sensor_msgs/msg/CompressedImage"]
+
+    valid_png = _encode_filtered_png(gray, filter_type=0)
+    messages = [
+        (
+            "/camera/png/compressed",
+            CompressedImage(
+                Header(Time(1, 0), "camera"),
+                "png",
+                np.frombuffer(valid_png, dtype=np.uint8).copy(),
+            ),
+            1_000_000_000,
+        ),
+        (
+            "/camera/h264/compressed",
+            CompressedImage(
+                Header(Time(1, 0), "camera"),
+                "h264",
+                np.frombuffer(b"\x00\x00\x00\x01\x67bad", dtype=np.uint8).copy(),
+            ),
+            1_000_000_000,
+        ),
+    ]
+    write_serialized_bag(tmp_path / "input" / "compressed_run", messages)
+    config = PipelineConfig(
+        input_roots=(tmp_path / "input",),
+        output_root=tmp_path / "output",
+        excluded_directory_names=frozenset(),
+        parquet_batch_size=10,
+        analytics=AnalyticsConfig(rate_rules=()),
+    )
+    manifest = run_pipeline(config)
+    bag_output = config.output_root / "bags" / manifest["results"][0]["bag_id"]
+    assert pl.read_parquet(bag_output / "domain_records" / "extraction_errors.parquet").is_empty()
+    images = pl.read_parquet(bag_output / "domain_records" / "images.parquet")
+    valid_row = images.filter(pl.col("topic") == "/camera/png/compressed").row(0, named=True)
+    assert valid_row["height"] == 2
+    assert valid_row["width"] == 3
+    assert valid_row["mean_intensity"] == pytest.approx(55.0)
+    assert valid_row["sharpness_score"] is not None and valid_row["sharpness_score"] > 0
+    h264_row = images.filter(pl.col("topic") == "/camera/h264/compressed").row(0, named=True)
+    assert h264_row["height"] == 0 and h264_row["width"] == 0
+    assert h264_row["mean_intensity"] is None and h264_row["sharpness_score"] is None

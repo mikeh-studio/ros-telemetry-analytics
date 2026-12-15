@@ -1,11 +1,153 @@
+import { useEffect, useRef, useState } from "react";
 import { explanationStatusLabel } from "./recordingCopy";
+
+function formatTimeRange(incident, originNs) {
+  const relative = `${incident.start_s.toFixed(3)}s–${incident.end_s.toFixed(3)}s`;
+  if (originNs == null || originNs === "") return relative;
+  try {
+    const origin = BigInt(originNs);
+    const startNs = origin + BigInt(Math.round(incident.start_s * 1e9));
+    const endNs = origin + BigInt(Math.round(incident.end_s * 1e9));
+    return `${relative} (${startNs}–${endNs} ns)`;
+  } catch {
+    return relative;
+  }
+}
+
+function extractFilename(contentDisposition, fallback) {
+  if (!contentDisposition) return fallback;
+  const quoted = contentDisposition.match(/filename="([^"]+)"/i);
+  if (quoted?.[1]) return quoted[1];
+  const plain = contentDisposition.match(/filename=([^;\s]+)/i);
+  if (plain?.[1]) return plain[1].replace(/^["']|["']$/g, "");
+  return fallback;
+}
 
 export default function RecordingIncidentExplanation({
   incident,
+  apiUrl = "",
+  datasetId,
+  analysisId,
+  originNs,
+  clipExportAvailable = true,
   onInspect,
   onMembers,
 }) {
+  const [copyStatus, setCopyStatus] = useState("");
+  const [downloadingClip, setDownloadingClip] = useState(false);
+  const [clipError, setClipError] = useState("");
+  const activeIncidentIdRef = useRef(incident?.incident_id);
+  const clipAbortRef = useRef(null);
+  activeIncidentIdRef.current = incident?.incident_id;
+
+  useEffect(() => {
+    setCopyStatus("");
+  }, [datasetId, analysisId, incident?.incident_id, incident?.start_s, incident?.end_s]);
+
+  useEffect(() => {
+    setClipError("");
+    setDownloadingClip(false);
+    return () => {
+      clipAbortRef.current?.abort();
+      clipAbortRef.current = null;
+    };
+  }, [datasetId, analysisId, incident?.incident_id]);
+
   if (!incident) return null;
+  const clipUrl =
+    datasetId && analysisId && incident.incident_id
+      ? `${apiUrl}/api/investigations/${encodeURIComponent(datasetId)}/incidents/${encodeURIComponent(incident.incident_id)}/clip?analysis_id=${encodeURIComponent(analysisId)}&pad_s=2`
+      : null;
+
+  async function downloadClip() {
+    if (!clipUrl) return;
+    const targetIncidentId = incident.incident_id;
+    clipAbortRef.current?.abort();
+    const controller = new AbortController();
+    clipAbortRef.current = controller;
+    setClipError("");
+    setDownloadingClip(true);
+    try {
+      const response = await fetch(clipUrl, { signal: controller.signal });
+      if (
+        controller.signal.aborted ||
+        activeIncidentIdRef.current !== targetIncidentId
+      )
+        return;
+      if (!response.ok) {
+        let detail = "";
+        try {
+          const body = await response.json();
+          detail = body?.detail || "";
+        } catch {
+          detail = "";
+        }
+        if (
+          !controller.signal.aborted &&
+          activeIncidentIdRef.current === targetIncidentId
+        ) {
+          setClipError(
+            detail || `Clip download failed (HTTP ${response.status})`,
+          );
+        }
+        return;
+      }
+      const blob = await response.blob();
+      if (
+        controller.signal.aborted ||
+        activeIncidentIdRef.current !== targetIncidentId
+      )
+        return;
+      const filename = extractFilename(
+        response.headers?.get?.("content-disposition"),
+        `${datasetId}_${incident.incident_id}.mcap`,
+      );
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      try {
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+      } finally {
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL?.(objectUrl), 1000);
+      }
+    } catch (reason) {
+      if (
+        reason?.name === "AbortError" ||
+        controller.signal.aborted ||
+        activeIncidentIdRef.current !== targetIncidentId
+      ) {
+        return;
+      }
+      setClipError(reason?.message || "Clip download failed");
+    } finally {
+      if (clipAbortRef.current === controller) {
+        clipAbortRef.current = null;
+      }
+      if (
+        !controller.signal.aborted &&
+        activeIncidentIdRef.current === targetIncidentId
+      ) {
+        setDownloadingClip(false);
+      }
+    }
+  }
+
+  async function copyRange() {
+    const text = formatTimeRange(incident, originNs);
+    if (!navigator.clipboard?.writeText) {
+      setCopyStatus("Clipboard unavailable in this browser context");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyStatus("Copied time range");
+    } catch {
+      setCopyStatus("Clipboard unavailable in this browser context");
+    }
+  }
   const refs = new Map(incident.evidence.map((item) => [item.id, item]));
   const links = (ids) =>
     ids.map((id) => {
@@ -34,6 +176,43 @@ export default function RecordingIncidentExplanation({
         {incident.start_s.toFixed(3)}–{incident.end_s.toFixed(3)} s ·{" "}
         {explanationStatusLabel(incident.explanation_status)}
       </p>
+      {datasetId && analysisId && (
+        <>
+          <div className="recording-incident-actions">
+            {clipExportAvailable === false ? (
+              <span className="recording-muted">
+                Source bag unavailable for clip export
+              </span>
+            ) : (
+              clipUrl && (
+                <button
+                  type="button"
+                  className="text-action"
+                  disabled={downloadingClip}
+                  onClick={downloadClip}
+                >
+                  {downloadingClip
+                    ? "Preparing clip…"
+                    : "Download clip (.mcap)"}
+                </button>
+              )
+            )}
+            <button type="button" className="text-action" onClick={copyRange}>
+              Copy time range
+            </button>
+            {copyStatus && (
+              <span className="recording-muted" role="status">
+                {copyStatus}
+              </span>
+            )}
+          </div>
+          {clipError && (
+            <p role="alert" className="recording-clip-error">
+              {clipError}
+            </p>
+          )}
+        </>
+      )}
       {incident.member_count > incident.member_events.length && (
         <p className="recording-muted">
           Showing evidence for warnings {incident.member_offset + 1}–

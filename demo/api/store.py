@@ -21,19 +21,34 @@ class ProjectionStore:
     def __init__(self, database_path: Path, output_root: Path) -> None:
         self.database_path = database_path
         self.output_root = output_root
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._initialize()
+        self._initialized = False
 
-    def _connect(self) -> sqlite3.Connection:
+    @property
+    def db_path(self) -> Path:
+        return self.database_path
+
+    def _open_connection(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database_path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
 
+    def _ensure_initialized(self) -> None:
+        with self._lock:
+            if self._initialized:
+                return
+            self.database_path.parent.mkdir(parents=True, exist_ok=True)
+            self._initialize()
+            self._initialized = True
+
+    def _connect(self) -> sqlite3.Connection:
+        self._ensure_initialized()
+        return self._open_connection()
+
     def _initialize(self) -> None:
-        with self._connect() as connection:
+        with self._open_connection() as connection:
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS messages (
@@ -564,6 +579,10 @@ class ProjectionStore:
             if candidate_order >= current_order:
                 selected[topic] = metric
         return [selected[topic] for topic in sorted(selected)]
+
+    @classmethod
+    def empty_snapshot(cls) -> dict[str, Any]:
+        return cls._empty_snapshot()
 
     @staticmethod
     def _empty_snapshot() -> dict[str, Any]:

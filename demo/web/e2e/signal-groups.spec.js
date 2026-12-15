@@ -39,25 +39,25 @@ const base = {
   run_start_stream_ms: 1000,
 };
 
-async function openFixture(page, snapshot = base, readinessGate) {
-  await page.addInitScript(() => {
+async function openFixture(page, snapshot = base, { deferOpen = false } = {}) {
+  await page.addInitScript((defer) => {
     window.EventSource = class {
       constructor() {
         this.listeners = {};
         window.events = this;
-        setTimeout(() => this.onopen?.(), 0);
+        if (!defer) setTimeout(() => this.onopen?.(), 0);
       }
       addEventListener(type, callback) {
         this.listeners[type] = callback;
       }
       close() {}
     };
+    window.openEvents = () => window.events?.onopen?.();
     window.emitSnapshot = (payload) =>
       window.events.listeners.snapshot({ data: JSON.stringify(payload) });
-  });
+  }, deferOpen);
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (path.endsWith("/health") && readinessGate) await readinessGate;
     const json = path.endsWith("/health")
       ? {
           status: "ready",
@@ -196,25 +196,17 @@ test("recorded demo keeps all four robot signals and no fabricated gateway strea
   );
 });
 
-test("initial readiness arriving after the snapshot does not expand a healthy pipeline", async ({
+test("an event stream connecting after the snapshot does not expand a healthy pipeline", async ({
   page,
 }) => {
-  let releaseReadiness;
-  const readinessGate = new Promise((resolve) => {
-    releaseReadiness = resolve;
-  });
-  try {
-    await openFixture(page, base, readinessGate);
-    const pipeline = page.locator(".telemetry-pipeline");
-    await expect(pipeline).toContainText("Checking connection");
-    await expect(pipeline).not.toHaveAttribute("open");
-    await expect(
-      page.getByRole("region", { name: "Operations status" }),
-    ).not.toContainText("healthy");
-    releaseReadiness();
-    await expect(pipeline).toContainText("Monitoring");
-    await expect(pipeline).not.toHaveAttribute("open");
-  } finally {
-    releaseReadiness();
-  }
+  await openFixture(page, base, { deferOpen: true });
+  const pipeline = page.locator(".telemetry-pipeline");
+  await expect(pipeline).toContainText("Checking connection");
+  await expect(pipeline).not.toHaveAttribute("open");
+  await expect(
+    page.getByRole("region", { name: "Operations status" }),
+  ).not.toContainText("healthy");
+  await page.evaluate(() => window.openEvents());
+  await expect(pipeline).toContainText("Monitoring");
+  await expect(pipeline).not.toHaveAttribute("open");
 });

@@ -8,7 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -17,8 +17,9 @@ import polars as pl
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.datastructures import MutableHeaders
 
 from demo.api import localization_investigation, recording_investigation
 from demo.api.consumer import ProjectionConsumer
@@ -45,6 +46,80 @@ UPLOAD_DIR = Path(os.environ.get("DATASET_UPLOAD_DIR", ROOT / "data/uploads")).r
 MAX_UPLOAD_BYTES = int(os.environ.get("DATASET_UPLOAD_MAX_BYTES", 256 * 1024**2))
 if MAX_UPLOAD_BYTES <= 0:
     raise ValueError("DATASET_UPLOAD_MAX_BYTES must be a positive integer")
+VALID_WORKBENCH_MODES = frozenset({"offline", "streaming"})
+TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    (
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; connect-src 'self'; font-src 'self' data:; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    ),
+)
+DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
+DOCS_CSP = (
+    "default-src 'self'; img-src 'self' data: https://fastapi.tiangolo.com; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "connect-src 'self'; font-src 'self' data: https://cdn.jsdelivr.net; "
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+)
+
+
+def public_demo_mode() -> bool:
+    return os.environ.get("WORKBENCH_PUBLIC_DEMO", "").strip().lower() in TRUTHY_ENV_VALUES
+
+
+def workbench_mode() -> str:
+    if public_demo_mode():
+        return "offline"
+    mode = os.environ.get("WORKBENCH_MODE", "streaming").strip().lower() or "streaming"
+    if mode not in VALID_WORKBENCH_MODES:
+        raise ValueError(
+            f"Unsupported WORKBENCH_MODE {mode!r}; expected one of: offline, streaming"
+        )
+    return mode
+
+
+def local_bag_roots() -> tuple[Path, ...]:
+    raw = os.environ.get("LOCAL_BAG_ROOTS", "")
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for entry in raw.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        resolved = Path(cleaned).expanduser().resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _investigations_dir() -> Path:
+    return Path(os.environ.get("INVESTIGATIONS_DIR", ROOT / "data/investigations")).resolve()
+
+
+def _static_ui_dir() -> Path | None:
+    raw = os.environ.get("WORKBENCH_STATIC_DIR", "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser().resolve()
+    if candidate.is_dir() and (candidate / "index.html").is_file():
+        return candidate
+    return None
+
+
+def _require_streaming_mode() -> None:
+    if workbench_mode() == "offline":
+        raise HTTPException(
+            status_code=409,
+            detail="Replay streaming is disabled in offline mode.",
+        )
 
 
 def _evenly_spaced_indices(length: int, count: int) -> list[int]:
@@ -184,25 +259,80 @@ CONSUMER = ProjectionConsumer(
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    if not public_demo_mode():
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    if workbench_mode() == "offline":
+        yield
+        return
     await CONSUMER.start()
     await _resume_pending_summary_verification()
     yield
     await CONSUMER.stop()
 
 
+def _cors_config() -> dict[str, Any]:
+    explicit = os.environ.get("WEB_ORIGIN")
+    if explicit:
+        return {"allow_origins": [explicit]}
+    if public_demo_mode():
+        return {"allow_origins": []}
+    if workbench_mode() == "offline":
+        return {
+            "allow_origins": ["http://localhost:3000", "http://127.0.0.1:3000"],
+            "allow_origin_regex": r"^http://(localhost|127\.0\.0\.1)(:\d+)?$",
+        }
+    return {"allow_origins": ["http://localhost:3000", "http://127.0.0.1:3000"]}
+
+
+class SecurityHeadersMiddleware:
+    def __init__(self, asgi_app: Any) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path")
+        csp_override = DOCS_CSP if path in DOCS_PATHS else None
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in SECURITY_HEADERS:
+                    if name == "Content-Security-Policy" and csp_override is not None:
+                        headers.setdefault(name, csp_override)
+                    else:
+                        headers.setdefault(name, value)
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 app = FastAPI(title="ROS Workbench API", lifespan=lifespan)
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[os.environ.get("WEB_ORIGIN", "http://localhost:3000")],
+    **_cors_config(),
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
+    expose_headers=[
+        "Content-Disposition",
+        "X-Clip-Start-Ns",
+        "X-Clip-End-Ns",
+        "X-Clip-Message-Count",
+    ],
 )
 
 
 app.include_router(
     recording_investigation.router(
-        ROOT, Path(os.environ.get("INVESTIGATIONS_DIR", ROOT / "data/investigations")).resolve()
+        ROOT,
+        _investigations_dir(),
+        upload_dir=lambda: None if public_demo_mode() else UPLOAD_DIR,
+        local_roots=lambda: () if public_demo_mode() else local_bag_roots(),
+        read_only=public_demo_mode,
+        allow_frozen_bundle=public_demo_mode,
     )
 )
 
@@ -240,6 +370,21 @@ async def _replayer_post(path: str, query: dict[str, str | int] | None = None) -
 @app.get("/healthz")
 @app.get("/api/health")
 async def health() -> JSONResponse:
+    mode = workbench_mode()
+    public_demo = public_demo_mode()
+    if mode == "offline":
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ready",
+                "mode": "offline",
+                "read_only": public_demo,
+                "public_demo": public_demo,
+                "services": {"projection_api": "ready"},
+                "source": "offline_recordings",
+            },
+        )
+
     def probe(url: str) -> bool:
         try:
             with urllib.request.urlopen(url, timeout=2) as response:
@@ -272,6 +417,9 @@ async def health() -> JSONResponse:
         status_code=200 if ready else 503,
         content={
             "status": "ready" if ready else "starting",
+            "mode": "streaming",
+            "read_only": public_demo,
+            "public_demo": public_demo,
             "services": services,
             "source": "recorded_replay",
         },
@@ -280,12 +428,17 @@ async def health() -> JSONResponse:
 
 @app.get("/api/runs/current/snapshot")
 async def snapshot(run_id: str | None = Query(default=None)) -> dict[str, Any]:
+    if public_demo_mode() or (workbench_mode() == "offline" and not STORE.database_path.exists()):
+        return STORE.empty_snapshot()
     return await asyncio.to_thread(STORE.snapshot, run_id)
 
 
 @app.get("/api/runs/current")
 async def current_run() -> dict[str, Any]:
-    current = await asyncio.to_thread(STORE.snapshot)
+    if public_demo_mode() or (workbench_mode() == "offline" and not STORE.database_path.exists()):
+        current = STORE.empty_snapshot()
+    else:
+        current = await asyncio.to_thread(STORE.snapshot)
     return {
         "run_id": current["run_id"],
         "run": current["run"],
@@ -294,59 +447,261 @@ async def current_run() -> dict[str, Any]:
     }
 
 
+def _resolve_investigation_specs(
+    root: Path,
+    *,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+) -> dict[str, dict[str, Any]]:
+    resolver = getattr(recording_investigation.evidence, "resolve_specs", None)
+    if resolver is not None:
+        return resolver(root, upload_dir=upload_dir, local_roots=tuple(local_roots))
+    if (root / "configs/investigations.yaml").is_file():
+        return recording_investigation.evidence.specs(root)
+    return {}
+
+
+def _prepared_catalog(
+    root: Path,
+    output: Path,
+    *,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+    allow_frozen_bundle: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    specs = _resolve_investigation_specs(root, upload_dir=upload_dir, local_roots=local_roots)
+    records: list[dict[str, Any]] = []
+    for dataset_id, spec in specs.items():
+        row: dict[str, Any] = {
+            "dataset_id": dataset_id,
+            "name": spec.get("name", dataset_id),
+            "role": spec.get("role"),
+            "purpose": spec.get("purpose"),
+            "source_url": spec.get("source"),
+            "license": spec.get("license"),
+            "reference_topics": spec.get("reference_topics", []),
+            "_bundle_loaded": True,
+        }
+        try:
+            load_kwargs: dict[str, Any] = {
+                "upload_dir": upload_dir,
+                "local_roots": tuple(local_roots),
+                "spec": spec,
+            }
+            if allow_frozen_bundle:
+                load_kwargs["allow_frozen_bundle"] = True
+            _, metadata = recording_investigation.evidence.load_bundle(
+                root,
+                output,
+                dataset_id,
+                **load_kwargs,
+            )
+            for key in (
+                "status",
+                "analysis_id",
+                "duration_s",
+                "integrity",
+                "preview_count",
+                "coverage",
+                "created_at",
+                "interpretation",
+            ):
+                if key in metadata:
+                    row[key] = metadata[key]
+        except FileNotFoundError:
+            input_value = spec.get("input")
+            source_path = None
+            if input_value:
+                candidate = Path(input_value)
+                source_path = candidate if candidate.is_absolute() else root / candidate
+            row["status"] = (
+                "not_analyzed"
+                if (source_path is not None and source_path.exists())
+                else "not_installed"
+            )
+        except (OSError, ValueError, KeyError):
+            row["status"] = "stale"
+        records.append(row)
+    return records, specs
+
+
+def _is_synthetic_streaming_fixture(dataset: Any) -> bool:
+    return (
+        dataset.dataset_id == DEFAULT_DATASET_ID
+        or dataset.role == "controlled_demo"
+        or dataset.source == "built_in"
+    )
+
+
+def _recordings_capability(dataset: Any, item: dict[str, Any]) -> str:
+    status = item.get("status")
+    if status is not None:
+        return str(status)
+    if _is_synthetic_streaming_fixture(dataset):
+        return "unsupported"
+    if dataset.dataset_id.startswith(("upload:", "local:")) or dataset.source in {
+        "user_upload",
+        "local_filesystem",
+    }:
+        if dataset.selectable:
+            return "not_analyzed"
+        return "not_installed" if dataset.status == "not_installed" else "unsupported"
+    if dataset.status == "not_installed":
+        return "not_installed"
+    return "unsupported"
+
+
+def _select_default_dataset_id(rows: Sequence[dict[str, Any]], *, mode: str) -> str:
+    preferred = os.environ.get("WORKBENCH_DEFAULT_DATASET", "").strip()
+    if preferred:
+        preferred_match = next(
+            (
+                row["dataset_id"]
+                for row in rows
+                if row.get("dataset_id") == preferred
+                and row.get("catalog_visible") is not False
+                and (
+                    (row.get("capabilities") or {}).get("recordings") in {"ready", "limited"}
+                    or (row.get("capabilities") or {}).get("localization") == "ready"
+                )
+            ),
+            None,
+        )
+        if preferred_match is not None:
+            return str(preferred_match)
+    if mode == "offline":
+        visible = [row for row in rows if row.get("catalog_visible") is not False]
+        for capability_status in ("ready", "limited", "not_analyzed", "stale"):
+            match = next(
+                (
+                    row["dataset_id"]
+                    for row in visible
+                    if (row.get("capabilities") or {}).get("recordings") == capability_status
+                ),
+                None,
+            )
+            if match is not None:
+                return str(match)
+        localization_match = next(
+            (
+                row["dataset_id"]
+                for row in visible
+                if str(row.get("dataset_id", "")).startswith("localization:")
+                and (row.get("capabilities") or {}).get("localization") == "ready"
+            ),
+            None,
+        )
+        if localization_match is not None:
+            return str(localization_match)
+        return DEFAULT_DATASET_ID
+    return str(
+        next(
+            (
+                row["dataset_id"]
+                for row in rows
+                if row.get("selectable")
+                and (row.get("capabilities") or {}).get("recordings") == "ready"
+            ),
+            DEFAULT_DATASET_ID,
+        )
+    )
+
+
 @app.get("/api/datasets")
 async def datasets() -> dict[str, Any]:
+    mode = workbench_mode()
+    public_demo = public_demo_mode()
+    roots = () if public_demo else local_bag_roots()
+    effective_upload_dir = None if public_demo else UPLOAD_DIR
     catalog = await asyncio.to_thread(
         dataset_catalog,
         root=ROOT,
         fixture_path=FIXTURE,
-        upload_dir=UPLOAD_DIR,
+        upload_dir=(
+            effective_upload_dir
+            if effective_upload_dir is not None
+            else ROOT / ".public-demo-uploads-disabled"
+        ),
+        local_roots=roots,
     )
-    prepared = (
-        await asyncio.to_thread(
-            recording_investigation.evidence.collection,
-            ROOT,
-            Path(os.environ.get("INVESTIGATIONS_DIR", ROOT / "data/investigations")),
-        )
-        if (ROOT / "configs/investigations.yaml").exists()
-        else {"datasets": []}
+    if public_demo:
+        catalog = [
+            item for item in catalog if item.source not in {"user_upload", "local_filesystem"}
+        ]
+    output = _investigations_dir()
+    prepared, specs = await asyncio.to_thread(
+        _prepared_catalog,
+        ROOT,
+        output,
+        upload_dir=effective_upload_dir,
+        local_roots=roots,
+        allow_frozen_bundle=public_demo,
     )
-    admitted = {d["dataset_id"] for d in prepared["datasets"] if d["status"] == "ready"}
-    default = next(
-        (d.dataset_id for d in catalog if d.selectable and d.dataset_id in admitted),
-        DEFAULT_DATASET_ID,
+    rows = await asyncio.to_thread(
+        workbench_catalog,
+        catalog,
+        prepared,
+        specs=specs,
+        upload_dir=effective_upload_dir,
+        local_roots=roots,
+        allow_frozen_bundle=public_demo,
     )
     return {
-        "default_dataset_id": default,
-        "datasets": await asyncio.to_thread(workbench_catalog, catalog, prepared["datasets"]),
+        "default_dataset_id": _select_default_dataset_id(rows, mode=mode),
+        "datasets": rows,
     }
 
 
-def workbench_catalog(catalog, prepared):
+def workbench_catalog(
+    catalog,
+    prepared,
+    *,
+    specs: dict[str, dict[str, Any]] | None = None,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+    allow_frozen_bundle: bool | None = None,
+):
     """Join inspectable sources without conflating replay admission with evidence readiness."""
     evidence = {row["dataset_id"]: row for row in prepared}
-    specs = (
-        recording_investigation.evidence.specs(ROOT)
-        if (ROOT / "configs/investigations.yaml").exists()
-        else {}
+    resolved_specs = (
+        specs
+        if specs is not None
+        else _resolve_investigation_specs(ROOT, upload_dir=upload_dir, local_roots=local_roots)
     )
-    output = Path(os.environ.get("INVESTIGATIONS_DIR", ROOT / "data/investigations"))
+    output = _investigations_dir()
+    public_demo = public_demo_mode()
+    frozen_allowed = public_demo if allow_frozen_bundle is None else allow_frozen_bundle
+    offline = workbench_mode() == "offline"
     result = []
     for dataset in catalog:
+        if public_demo and dataset.source in {"user_upload", "local_filesystem"}:
+            continue
         row = dataset.public_dict()
+        if offline and _is_synthetic_streaming_fixture(dataset):
+            row["catalog_visible"] = False
         item = dict(evidence.get(dataset.dataset_id, {}))
-        spec = specs.get(dataset.dataset_id, {})
-        item.update(
-            {
-                "source_url": spec.get("source"),
-                "license": spec.get("license"),
-                "reference_topics": spec.get("reference_topics", []),
-            }
-        )
-        if item.get("status") in {"ready", "limited"}:
+        bundle_loaded = bool(item.pop("_bundle_loaded", False))
+        spec = resolved_specs.get(dataset.dataset_id, {})
+        item.setdefault("source_url", spec.get("source"))
+        item.setdefault("license", spec.get("license"))
+        item.setdefault("reference_topics", spec.get("reference_topics", []))
+        if (
+            item.get("status") in {"ready", "limited"}
+            and not bundle_loaded
+            and "coverage" not in item
+        ):
             try:
+                load_kwargs: dict[str, Any] = {}
+                if upload_dir is not None:
+                    load_kwargs["upload_dir"] = upload_dir
+                if local_roots:
+                    load_kwargs["local_roots"] = tuple(local_roots)
+                if frozen_allowed:
+                    load_kwargs["allow_frozen_bundle"] = True
+                if dataset.dataset_id in resolved_specs:
+                    load_kwargs["spec"] = resolved_specs[dataset.dataset_id]
                 _, metadata = recording_investigation.evidence.load_bundle(
-                    ROOT, output, dataset.dataset_id
+                    ROOT, output, dataset.dataset_id, **load_kwargs
                 )
                 item.update(
                     {key: metadata.get(key) for key in ("coverage", "created_at", "interpretation")}
@@ -371,11 +726,28 @@ def workbench_catalog(catalog, prepared):
         )
         if item.get("duration_s") is not None:
             row["mission_duration_ms"] = item["duration_s"] * 1000
+        is_local = dataset.source == "local_filesystem" or dataset.dataset_id.startswith("local:")
+        if is_local:
+            row["selectable"] = False
         row["capabilities"] = {
-            "health": "ready" if dataset.selectable else dataset.status,
-            "recordings": item.get("status", "not_prepared"),
+            "health": (
+                "unsupported" if is_local else ("ready" if dataset.selectable else dataset.status)
+            ),
+            "recordings": _recordings_capability(dataset, item),
             "localization": "unsupported",
         }
+        if public_demo:
+            if item.get("status") in {"ready", "limited"}:
+                row["status"] = item["status"]
+            if _is_synthetic_streaming_fixture(dataset):
+                row["catalog_visible"] = False
+            elif (
+                row["capabilities"]["recordings"] in {"ready", "limited"}
+                or row["capabilities"]["localization"] == "ready"
+            ):
+                row["catalog_visible"] = True
+            else:
+                row["catalog_visible"] = False
         result.append(row)
     meta = localization_investigation.metadata(LOCALIZATION_EVAL_DIR)
     if meta.get("status") == "available":
@@ -435,6 +807,11 @@ async def upload_dataset(
     request: Request,
     filename: str = Query(min_length=1, max_length=255),
 ) -> dict[str, Any]:
+    if public_demo_mode():
+        raise HTTPException(
+            status_code=403,
+            detail="Uploads are disabled in public demo mode.",
+        )
     try:
         safe_name = safe_upload_name(filename)
     except ValueError as exc:
@@ -495,9 +872,30 @@ async def upload_dataset(
         root=ROOT,
         fixture_path=FIXTURE,
         upload_dir=UPLOAD_DIR,
+        local_roots=local_bag_roots(),
     )
-    dataset = next(item for item in catalog if item.path == destination)
-    return dataset.public_dict()
+    resolved_destination = destination.resolve()
+    dataset = next(
+        (
+            item
+            for item in catalog
+            if item.path == destination
+            or (item.path is not None and item.path.resolve() == resolved_destination)
+        ),
+        None,
+    )
+    if dataset is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Uploaded recording could not be indexed in the catalog",
+        )
+    payload = dataset.public_dict()
+    payload["capabilities"] = {
+        "health": "ready" if dataset.selectable else dataset.status,
+        "recordings": "not_analyzed" if dataset.selectable else "unsupported",
+        "localization": "unsupported",
+    }
+    return payload
 
 
 @app.get("/api/localization/evaluation")
@@ -592,6 +990,8 @@ async def localization_interval(case_id: str, evaluation_id: str) -> dict[str, A
 @app.get("/api/events")
 @app.get("/api/runs/current/events")
 async def events(request: Request) -> StreamingResponse:
+    _require_streaming_mode()
+
     async def stream() -> AsyncIterator[str]:
         initial = await asyncio.to_thread(STORE.snapshot)
         yield f"event: snapshot\ndata: {json.dumps(initial, separators=(',', ':'))}\n\n"
@@ -610,6 +1010,7 @@ async def events(request: Request) -> StreamingResponse:
 
 @app.post("/api/replay/start")
 async def start_run(request: StartRequest) -> dict[str, Any]:
+    _require_streaming_mode()
     if request.rate not in CONFIG.demo.supported_rates:
         raise HTTPException(status_code=422, detail="Replay rate must be 1 or 5")
     if request.scenario and request.rate != 1:
@@ -627,26 +1028,49 @@ async def start_run(request: StartRequest) -> dict[str, Any]:
 
 @app.post("/api/replay/pause")
 async def pause_run() -> dict[str, Any]:
+    _require_streaming_mode()
     return await _replayer_post("/pause")
 
 
 @app.post("/api/replay/resume")
 async def resume_run() -> dict[str, Any]:
+    _require_streaming_mode()
     return await _replayer_post("/resume")
 
 
 @app.post("/api/replay/restart")
 async def restart_run() -> dict[str, Any]:
+    _require_streaming_mode()
     return await _replayer_post("/restart")
 
 
 @app.post("/api/scenarios/camera-dropout")
 async def camera_dropout() -> dict[str, Any]:
+    _require_streaming_mode()
     return await _replayer_post("/scenarios/camera-dropout")
 
 
 @app.get("/api/flink/summary")
 async def flink_summary() -> dict[str, Any]:
+    def unknown_summary() -> dict[str, Any]:
+        return {
+            "status": "unknown",
+            "job": None,
+            "consumer_lag": None,
+            "watermark_ms": None,
+            "checkpoints": None,
+            "restarts": None,
+            "records_in": None,
+            "records_out": None,
+            "events_processed": None,
+            "accepted_late_events": None,
+            "duplicate_events": None,
+            "too_late_events": None,
+        }
+
+    if workbench_mode() == "offline":
+        return {**unknown_summary(), "projection_lag": None}
+
     def fetch() -> dict[str, Any]:
         def get_json(path: str) -> dict[str, Any] | list[dict[str, Any]]:
             with urllib.request.urlopen(f"{FLINK_URL}{path}", timeout=3) as response:
@@ -656,37 +1080,11 @@ async def flink_summary() -> dict[str, Any]:
             overview = get_json("/jobs/overview")
             assert isinstance(overview, dict)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-            return {
-                "status": "unknown",
-                "job": None,
-                "consumer_lag": None,
-                "watermark_ms": None,
-                "checkpoints": None,
-                "restarts": None,
-                "records_in": None,
-                "records_out": None,
-                "events_processed": None,
-                "accepted_late_events": None,
-                "duplicate_events": None,
-                "too_late_events": None,
-            }
+            return unknown_summary()
         jobs = overview.get("jobs", [])
         job = jobs[0] if jobs else None
         if job is None:
-            return {
-                "status": "unknown",
-                "job": None,
-                "consumer_lag": None,
-                "watermark_ms": None,
-                "checkpoints": None,
-                "restarts": None,
-                "records_in": None,
-                "records_out": None,
-                "events_processed": None,
-                "accepted_late_events": None,
-                "duplicate_events": None,
-                "too_late_events": None,
-            }
+            return unknown_summary()
         job_id = str(job["jid"])
         checkpoint_summary = None
         records_in = None
@@ -699,10 +1097,10 @@ async def flink_summary() -> dict[str, Any]:
         too_late_events = None
         restart_count = None
 
-        def aggregated_metric(values: Any, aggregate: str) -> int | None:
-            if not isinstance(values, list) or not values or not isinstance(values[0], dict):
+        def parse_metric_int(item: Any, aggregate: str) -> int | None:
+            if not isinstance(item, dict):
                 return None
-            value = values[0].get("value", values[0].get(aggregate))
+            value = item.get("value", item.get(aggregate))
             if value is None:
                 return None
             try:
@@ -710,21 +1108,56 @@ async def flink_summary() -> dict[str, Any]:
             except (TypeError, ValueError, OverflowError):
                 return None
 
-        def metric_value(vertex_id: str, suffix: str, aggregate: str) -> int | None:
+        def aggregated_metric(values: Any, aggregate: str) -> int | None:
+            if not isinstance(values, list) or not values:
+                return None
+            return parse_metric_int(values[0], aggregate)
+
+        def vertex_metrics(
+            vertex_id: str,
+            requests: Sequence[tuple[str, str]],
+        ) -> dict[str, int | None]:
+            results: dict[str, int | None] = {suffix: None for suffix, _ in requests}
             available = get_json(f"/jobs/{job_id}/vertices/{vertex_id}/subtasks/metrics")
             if not isinstance(available, list):
-                return None
-            metric_id = next(
-                (str(item["id"]) for item in available if str(item.get("id", "")).endswith(suffix)),
-                None,
-            )
-            if metric_id is None:
-                return None
-            values = get_json(
-                f"/jobs/{job_id}/vertices/{vertex_id}/subtasks/metrics"
-                f"?get={urllib.parse.quote(metric_id)}&agg={aggregate}"
-            )
-            return aggregated_metric(values, aggregate)
+                return results
+            available_ids = [
+                str(item["id"])
+                for item in available
+                if isinstance(item, dict) and item.get("id") is not None
+            ]
+            grouped: dict[str, list[tuple[str, str]]] = {}
+            for suffix, aggregate in requests:
+                metric_id = next(
+                    (candidate for candidate in available_ids if candidate.endswith(suffix)),
+                    None,
+                )
+                if metric_id is not None:
+                    grouped.setdefault(aggregate, []).append((suffix, metric_id))
+            for aggregate, pairs in grouped.items():
+                unique_ids = list(dict.fromkeys(metric_id for _, metric_id in pairs))
+                encoded = ",".join(urllib.parse.quote(metric_id) for metric_id in unique_ids)
+                values = get_json(
+                    f"/jobs/{job_id}/vertices/{vertex_id}/subtasks/metrics"
+                    f"?get={encoded}&agg={aggregate}"
+                )
+                if not isinstance(values, list):
+                    continue
+                by_id = {
+                    str(item["id"]): parse_metric_int(item, aggregate)
+                    for item in values
+                    if isinstance(item, dict) and item.get("id") is not None
+                }
+                if (
+                    not by_id
+                    and len(unique_ids) == 1
+                    and len(values) == 1
+                    and isinstance(values[0], dict)
+                ):
+                    by_id[unique_ids[0]] = parse_metric_int(values[0], aggregate)
+                for suffix, metric_id in pairs:
+                    results[suffix] = by_id.get(metric_id)
+            return results
 
         def job_metric_value(suffix: str, aggregate: str) -> int | None:
             available = get_json(f"/jobs/{job_id}/metrics")
@@ -780,19 +1213,21 @@ async def flink_summary() -> dict[str, Any]:
                 None,
             )
             if topic_vertex:
-                watermark = metric_value(topic_vertex["id"], "currentInputWatermark", "min")
-                events_processed = metric_value(
-                    topic_vertex["id"], "robot_telemetry.events_processed", "sum"
+                topic_values = vertex_metrics(
+                    topic_vertex["id"],
+                    (
+                        ("currentInputWatermark", "min"),
+                        ("robot_telemetry.events_processed", "sum"),
+                        ("robot_telemetry.accepted_late_events", "sum"),
+                        ("robot_telemetry.duplicate_events", "sum"),
+                        ("robot_telemetry.too_late_events", "sum"),
+                    ),
                 )
-                accepted_late_events = metric_value(
-                    topic_vertex["id"], "robot_telemetry.accepted_late_events", "sum"
-                )
-                duplicate_events = metric_value(
-                    topic_vertex["id"], "robot_telemetry.duplicate_events", "sum"
-                )
-                too_late_events = metric_value(
-                    topic_vertex["id"], "robot_telemetry.too_late_events", "sum"
-                )
+                watermark = topic_values["currentInputWatermark"]
+                events_processed = topic_values["robot_telemetry.events_processed"]
+                accepted_late_events = topic_values["robot_telemetry.accepted_late_events"]
+                duplicate_events = topic_values["robot_telemetry.duplicate_events"]
+                too_late_events = topic_values["robot_telemetry.too_late_events"]
             source_vertex = next(
                 (
                     vertex
@@ -802,7 +1237,10 @@ async def flink_summary() -> dict[str, Any]:
                 None,
             )
             if source_vertex:
-                source_lag = metric_value(source_vertex["id"], "records-lag-max", "max")
+                source_lag = vertex_metrics(
+                    source_vertex["id"],
+                    (("records-lag-max", "max"),),
+                )["records-lag-max"]
             restart_count = job_metric_value("numRestarts", "max")
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
             pass
@@ -824,3 +1262,30 @@ async def flink_summary() -> dict[str, Any]:
     result = await asyncio.to_thread(fetch)
     result["projection_lag"] = CONSUMER.projection_lag()
     return result
+
+
+def mount_static_ui(target_app: FastAPI, static_dir: Path | None = None) -> bool:
+    """Serve a built frontend bundle and SPA fallback without shadowing API routes."""
+    directory = (
+        static_dir.resolve()
+        if static_dir is not None and static_dir.is_dir() and (static_dir / "index.html").is_file()
+        else _static_ui_dir()
+    )
+    if directory is None:
+        return False
+    index_file = directory / "index.html"
+
+    @target_app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str) -> FileResponse:
+        if full_path == "api" or full_path.startswith("api/") or full_path == "healthz":
+            raise HTTPException(status_code=404, detail="Not Found")
+        if full_path:
+            candidate = (directory / full_path).resolve()
+            if candidate.is_relative_to(directory) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_file)
+
+    return True
+
+
+mount_static_ui(app)

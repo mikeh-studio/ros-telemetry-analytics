@@ -14,7 +14,7 @@ import {
 } from "./workbenchConfig";
 
 // Owns replay connection, catalog selection, upload and authority state.
-export default function useWorkbenchState() {
+export default function useWorkbenchState({ onUploaded } = {}) {
   const [snapshot, setSnapshot] = useState(EMPTY);
   const [scenario, setScenario] = useState("clean");
   const [rate, setRate] = useState(1);
@@ -25,6 +25,7 @@ export default function useWorkbenchState() {
   const [flink, setFlink] = useState({ status: "unknown" });
   const [readiness, setReadiness] = useState(EMPTY_READINESS);
   const [readinessLoaded, setReadinessLoaded] = useState(false);
+  const [datasetsLoaded, setDatasetsLoaded] = useState(false);
   const [localization, setLocalization] = useState(EMPTY_LOCALIZATION);
   const [datasetCatalog, setDatasetCatalog] = useState(EMPTY_DATASETS);
   const [selectedDatasetId, setSelectedDatasetId] = useState(() =>
@@ -62,38 +63,45 @@ export default function useWorkbenchState() {
   }, [applySnapshot]);
 
   const loadDatasets = useCallback(async () => {
-    const response = await fetch(`${API_URL}/api/datasets`);
-    if (!response.ok) throw new Error("Dataset catalog is unavailable");
-    const payload = await response.json();
-    const entries = payload.datasets || EMPTY_DATASETS.datasets;
-    setSelectedDatasetId((current) => {
+    try {
+      const response = await fetch(`${API_URL}/api/datasets`);
+      if (!response.ok) throw new Error("Dataset catalog is unavailable");
+      const payload = await response.json();
+      const entries = payload.datasets || EMPTY_DATASETS.datasets;
+      setSelectedDatasetId((current) => {
+        if (
+          entries.some(
+            (d) => d.dataset_id === current && d.catalog_visible !== false,
+          ) ||
+          current === currentLiveId.current
+        )
+          return current;
+        const next =
+          payload.default_dataset_id ||
+          entries.find((d) => d.catalog_visible !== false)?.dataset_id ||
+          entries[0]?.dataset_id ||
+          EMPTY_DATASETS.default_dataset_id;
+        if (datasetSelectionTouched.current)
+          setCatalogNotice(
+            "The previous dataset is no longer available. Selected the catalog default.",
+          );
+        remember("workbench.dataset", next);
+        return next;
+      });
+      setDatasetCatalog({
+        default_dataset_id:
+          payload.default_dataset_id || EMPTY_DATASETS.default_dataset_id,
+        datasets: payload.datasets || EMPTY_DATASETS.datasets,
+      });
       if (
-        entries.some((d) => d.dataset_id === current) ||
-        current === currentLiveId.current
+        !datasetSelectionTouched.current &&
+        !currentRunId.current &&
+        payload.default_dataset_id
       )
-        return current;
-      const next =
-        payload.default_dataset_id ||
-        entries[0]?.dataset_id ||
-        EMPTY_DATASETS.default_dataset_id;
-      if (datasetSelectionTouched.current)
-        setCatalogNotice(
-          "The previous dataset is no longer available. Selected the catalog default.",
-        );
-      remember("workbench.dataset", next);
-      return next;
-    });
-    setDatasetCatalog({
-      default_dataset_id:
-        payload.default_dataset_id || EMPTY_DATASETS.default_dataset_id,
-      datasets: payload.datasets || EMPTY_DATASETS.datasets,
-    });
-    if (
-      !datasetSelectionTouched.current &&
-      !currentRunId.current &&
-      payload.default_dataset_id
-    )
-      setSelectedDatasetId(payload.default_dataset_id);
+        setSelectedDatasetId(payload.default_dataset_id);
+    } finally {
+      setDatasetsLoaded(true);
+    }
   }, []);
 
   useEffect(() => {
@@ -104,12 +112,33 @@ export default function useWorkbenchState() {
     loadDatasets().catch((reason) => setCatalogNotice(reason.message));
   }, [loadDatasets]);
 
+  const isOffline = readinessLoaded && readiness.mode === "offline";
+  const isPublicDemo =
+    readinessLoaded && Boolean(readiness.public_demo || readiness.read_only);
+  const streamingEnabled = readinessLoaded && !isOffline && !isPublicDemo;
+
   useEffect(() => {
+    if (!streamingEnabled) return;
     refresh().catch((reason) => setError(reason.message));
+    const SSE_REFRESH_THROTTLE_MS = 250;
     let events;
     let reconnectTimer;
+    let refreshTimer;
     let stopped = false;
     let retryMs = 500;
+    const clearRefreshTimer = () => {
+      if (refreshTimer !== undefined) {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+      }
+    };
+    const scheduleRefresh = () => {
+      if (stopped || refreshTimer !== undefined) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        if (!stopped) refresh().catch(() => {});
+      }, SSE_REFRESH_THROTTLE_MS);
+    };
     const connect = () => {
       const source = new EventSource(`${API_URL}/api/runs/current/events`);
       events = source;
@@ -120,6 +149,7 @@ export default function useWorkbenchState() {
       };
       source.onerror = () => {
         if (stopped || events !== source) return;
+        clearRefreshTimer();
         setConnected(false);
         setAwaitingSnapshot(true);
         setError(CONNECTION_ERROR);
@@ -131,16 +161,27 @@ export default function useWorkbenchState() {
       };
       source.addEventListener("snapshot", (event) => {
         if (stopped || events !== source) return;
+        clearRefreshTimer();
         applySnapshot(JSON.parse(event.data));
         setAwaitingSnapshot(false);
         setError((current) => (current === CONNECTION_ERROR ? "" : current));
       });
-      ["metric", "anomaly", "completed"].forEach((type) =>
-        events.addEventListener(type, () => refresh().catch(() => {})),
+      ["metric", "anomaly"].forEach((type) =>
+        source.addEventListener(type, () => {
+          if (stopped || events !== source) return;
+          scheduleRefresh();
+        }),
       );
-      events.addEventListener("completion_failed", (event) => {
+      source.addEventListener("completed", () => {
+        if (stopped || events !== source) return;
+        clearRefreshTimer();
+        refresh().catch(() => {});
+      });
+      source.addEventListener("completion_failed", (event) => {
+        if (stopped || events !== source) return;
         const payload = JSON.parse(event.data);
         if (payload.run_id !== currentRunId.current) return;
+        clearRefreshTimer();
         setError(
           `${payload.detail}. Inspect the Flink checkpoint and summary-file diagnostics.`,
         );
@@ -150,12 +191,14 @@ export default function useWorkbenchState() {
     connect();
     return () => {
       stopped = true;
+      clearRefreshTimer();
       window.clearTimeout(reconnectTimer);
       events?.close();
     };
-  }, [applySnapshot, refresh]);
+  }, [applySnapshot, refresh, streamingEnabled]);
 
   useEffect(() => {
+    if (!streamingEnabled) return;
     const load = () =>
       fetch(`${API_URL}/api/flink/summary`)
         .then((response) =>
@@ -166,7 +209,7 @@ export default function useWorkbenchState() {
     load();
     const interval = window.setInterval(load, 5000);
     return () => window.clearInterval(interval);
-  }, []);
+  }, [streamingEnabled]);
 
   useEffect(() => {
     setLocalization(EMPTY_LOCALIZATION);
@@ -189,29 +232,50 @@ export default function useWorkbenchState() {
       }
     };
     load();
-    const interval = window.setInterval(load, 10_000);
+    const interval = isOffline ? null : window.setInterval(load, 10_000);
     return () => {
       controller.abort();
-      window.clearInterval(interval);
+      if (interval !== null) window.clearInterval(interval);
     };
-  }, [selectedDatasetId]);
+  }, [selectedDatasetId, isOffline]);
 
   useEffect(() => {
-    const load = () =>
+    let cancelled = false;
+    fetch(`${API_URL}/api/health`)
+      .then((response) => response.json())
+      .then((result) => {
+        if (cancelled) return;
+        setReadiness(result);
+        setReadinessLoaded(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setReadiness(EMPTY_READINESS);
+        setReadinessLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!streamingEnabled) return;
+    let cancelled = false;
+    const poll = () =>
       fetch(`${API_URL}/api/health`)
         .then((response) => response.json())
         .then((result) => {
-          setReadiness(result);
-          setReadinessLoaded(true);
+          if (!cancelled) setReadiness(result);
         })
         .catch(() => {
-          setReadiness(EMPTY_READINESS);
-          setReadinessLoaded(true);
+          if (!cancelled) setReadiness(EMPTY_READINESS);
         });
-    load();
-    const interval = window.setInterval(load, 2000);
-    return () => window.clearInterval(interval);
-  }, []);
+    const interval = window.setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [streamingEnabled]);
 
   useEffect(() => {
     if (scenario === "camera-dropout" && rate !== 1) setRate(1);
@@ -361,6 +425,7 @@ export default function useWorkbenchState() {
         ready: "Ready",
         limited: "Limited coverage",
         stale: "Needs refresh",
+        not_analyzed: "Not analyzed",
         not_installed: "Not installed",
       }[state] || "Analysis not prepared"
     );
@@ -418,6 +483,7 @@ export default function useWorkbenchState() {
       chooseDataset(payload.dataset_id);
       setScenario("clean");
       uploadDialog.current.close();
+      onUploaded?.(payload);
     } catch (reason) {
       setUploadError(reason.message);
       setError(reason.message);
@@ -437,6 +503,10 @@ export default function useWorkbenchState() {
     connected,
     flink,
     readiness,
+    readinessLoaded,
+    datasetsLoaded,
+    isOffline,
+    isPublicDemo,
     localization,
     selectedDatasetId,
     uploading,

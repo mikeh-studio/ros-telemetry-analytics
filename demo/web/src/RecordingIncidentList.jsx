@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { explanationStatusLabel } from "./recordingCopy";
 
 export default function RecordingIncidentList({
@@ -7,10 +7,31 @@ export default function RecordingIncidentList({
   analysisId,
   selectedId,
   onSelect,
+  onFirstIncident,
 }) {
-  const [offset, setOffset] = useState(0);
+  const listKey = `${datasetId}:${analysisId}`;
+  const [offsetState, setOffsetState] = useState({ key: listKey, offset: 0 });
+  const offset = offsetState.key === listKey ? offsetState.offset : 0;
+  const setOffset = (nextOffset) =>
+    setOffsetState({ key: listKey, offset: nextOffset });
+
   const [page, setPage] = useState(null);
   const [error, setError] = useState("");
+  const autoSelectedFor = useRef(null);
+
+  const handleAutoSelect = useEffectEvent((body) => {
+    const key = `${datasetId}:${analysisId}`;
+    if (
+      offset === 0 &&
+      body.incidents?.length > 0 &&
+      !selectedId &&
+      autoSelectedFor.current !== key
+    ) {
+      autoSelectedFor.current = key;
+      onFirstIncident?.(body.incidents[0].incident_id);
+    }
+  });
+
   useEffect(() => {
     const controller = new AbortController();
     setPage(null);
@@ -28,8 +49,10 @@ export default function RecordingIncidentList({
         const body = await response.json();
         if (!response.ok)
           throw new Error(body.detail || "Incident list unavailable");
-        if (!controller.signal.aborted && body.analysis_id === analysisId)
+        if (!controller.signal.aborted && body.analysis_id === analysisId) {
           setPage(body);
+          handleAutoSelect(body);
+        }
       })
       .catch((reason) => {
         if (!controller.signal.aborted) setError(reason.message);
@@ -76,12 +99,18 @@ export default function RecordingIncidentList({
             onClick={() => onSelect(incident.incident_id)}
           >
             <strong>{incident.title}</strong>
-            <span>
-              {incident.start_s.toFixed(3)}–{incident.end_s.toFixed(3)} s ·{" "}
-              {incident.member_count}{" "}
-              {incident.member_count === 1 ? "warning" : "warnings"}
+            <span className="recording-incident-card-meta">
+              <span>
+                {incident.start_s.toFixed(3)}–{incident.end_s.toFixed(3)} s
+              </span>
+              <span className="recording-incident-warnings">
+                {incident.member_count}{" "}
+                {incident.member_count === 1 ? "warning" : "warnings"}
+              </span>
             </span>
-            <span>{incident.topics.join(" · ")}</span>
+            <span className="recording-incident-topics">
+              {incident.topics.join(" · ")}
+            </span>
             <small>{explanationStatusLabel(incident.explanation_status)}</small>
           </button>
         ))}

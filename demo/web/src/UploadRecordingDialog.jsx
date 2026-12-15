@@ -3,6 +3,7 @@ export default function UploadRecordingDialog({
   uploading,
   error,
   onUpload,
+  offlineMode = false,
 }) {
   return (
     <dialog
@@ -36,7 +37,9 @@ export default function UploadRecordingDialog({
       <p role="status">
         {uploading
           ? "Uploading and validating your recording…"
-          : "After validation, your recording will be selected for replay."}
+          : offlineMode
+            ? "After validation, your recording will open for offline analysis."
+            : "After validation, your recording will be selected for replay."}
       </p>
       {error && (
         <p className="upload-error" role="alert">

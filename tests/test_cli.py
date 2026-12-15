@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -125,3 +128,365 @@ def test_cli_study_localization_uses_explicit_split(tmp_path, monkeypatch, capsy
         "manifest": Path("split.json"),
     }
     assert json.loads(capsys.readouterr().out)["evaluation"]["run_count"] == 6
+
+
+def test_cli_serve_defaults_and_wiring(tmp_path: Path, monkeypatch) -> None:
+    bag_a = tmp_path / "bags_a"
+    bag_b = tmp_path / "bags_b"
+    bag_a.mkdir()
+    bag_b.mkdir()
+    output_dir = tmp_path / "investigations"
+    upload_dir = tmp_path / "uploads"
+    static_dir = tmp_path / "dist"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    uvicorn_calls: list[tuple[str, str, int]] = []
+    fake_uvicorn = SimpleNamespace(
+        run=lambda app_target, host, port: uvicorn_calls.append((app_target, host, port))
+    )
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "fastapi", SimpleNamespace())
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    for var in (
+        "WORKBENCH_MODE",
+        "LOCAL_BAG_ROOTS",
+        "INVESTIGATIONS_DIR",
+        "DATASET_UPLOAD_DIR",
+        "WORKBENCH_STATIC_DIR",
+    ):
+        os.environ.pop(var, None)
+
+    exit_code = cli.main(
+        [
+            "serve",
+            str(bag_a),
+            "--input",
+            str(bag_b),
+            "--output",
+            str(output_dir),
+            "--upload-dir",
+            str(upload_dir),
+            "--static-dir",
+            str(static_dir),
+        ]
+    )
+
+    assert exit_code == 0
+    assert uvicorn_calls == [("demo.api.app:app", "127.0.0.1", 8000)]
+    assert os.environ["WORKBENCH_MODE"] == "offline"
+    assert os.environ["LOCAL_BAG_ROOTS"] == os.pathsep.join(
+        [str(bag_a.resolve()), str(bag_b.resolve())]
+    )
+    assert os.environ["INVESTIGATIONS_DIR"] == str(output_dir.resolve())
+    assert os.environ["DATASET_UPLOAD_DIR"] == str(upload_dir.resolve())
+    assert os.environ["WORKBENCH_STATIC_DIR"] == str(static_dir.resolve())
+
+
+def test_cli_serve_auto_detects_static_dir_and_custom_host_port(
+    tmp_path: Path, monkeypatch
+) -> None:
+    uvicorn_calls: list[tuple[str, str, int]] = []
+    fake_uvicorn = SimpleNamespace(
+        run=lambda app_target, host, port: uvicorn_calls.append((app_target, host, port))
+    )
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "fastapi", SimpleNamespace())
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    os.environ.pop("WORKBENCH_STATIC_DIR", None)
+    os.environ.pop("LOCAL_BAG_ROOTS", None)
+
+    exit_code = cli.main(
+        [
+            "serve",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8123",
+            "--output",
+            str(tmp_path / "out"),
+        ]
+    )
+
+    assert exit_code == 0
+    assert uvicorn_calls == [("demo.api.app:app", "0.0.0.0", 8123)]
+    assert os.environ["WORKBENCH_MODE"] == "offline"
+    repo_dist = Path(cli.__file__).resolve().parents[2] / "demo/web/dist"
+    if (repo_dist / "index.html").is_file():
+        assert os.environ["WORKBENCH_STATIC_DIR"] == str(repo_dist.resolve())
+    else:
+        assert "WORKBENCH_STATIC_DIR" not in os.environ
+
+    # When demo/web/dist is absent in both repo_root and cwd, stale WORKBENCH_STATIC_DIR is cleared.
+    os.environ["WORKBENCH_STATIC_DIR"] = "/stale/dist"
+    fake_cli_path = tmp_path / "src" / "ros_telemetry_analytics" / "cli.py"
+    fake_cli_path.parent.mkdir(parents=True)
+    fake_cli_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "__file__", str(fake_cli_path))
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 0
+    assert "WORKBENCH_STATIC_DIR" not in os.environ
+
+
+def test_cli_serve_cwd_fallback_and_unimportable_demo_error(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import importlib.util
+
+    fake_cli_path = tmp_path / "site_packages" / "ros_telemetry_analytics" / "cli.py"
+    fake_cli_path.parent.mkdir(parents=True)
+    fake_cli_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "__file__", str(fake_cli_path))
+
+    # Build a fake cwd containing demo/ and demo/web/dist/index.html.
+    cwd_repo = tmp_path / "checkout"
+    dist = cwd_repo / "demo" / "web" / "dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("<html></html>", encoding="utf-8")
+
+    uvicorn_calls: list[tuple[str, str, int]] = []
+    fake_uvicorn = SimpleNamespace(
+        run=lambda app_target, host, port: uvicorn_calls.append((app_target, host, port))
+    )
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "fastapi", SimpleNamespace())
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.chdir(cwd_repo)
+
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 0
+    assert os.environ["WORKBENCH_STATIC_DIR"] == str(dist.resolve())
+    assert str(cwd_repo.resolve()) in sys.path
+    assert uvicorn_calls == [("demo.api.app:app", "127.0.0.1", 8000)]
+
+    # When demo.api.app cannot be imported, emit a clear error and return 2.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 2
+    assert "demo.api.app" in capsys.readouterr().err
+
+
+def test_cli_serve_public_demo_sets_env_var(tmp_path: Path, monkeypatch) -> None:
+    uvicorn_calls: list[tuple[str, str, int]] = []
+    fake_uvicorn = SimpleNamespace(
+        run=lambda app_target, host, port: uvicorn_calls.append((app_target, host, port))
+    )
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setitem(sys.modules, "fastapi", SimpleNamespace())
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    os.environ.pop("WORKBENCH_PUBLIC_DEMO", None)
+
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 0
+    assert "WORKBENCH_PUBLIC_DEMO" not in os.environ
+
+    assert cli.main(["serve", "--public-demo", "--output", str(tmp_path / "out")]) == 0
+    assert os.environ["WORKBENCH_PUBLIC_DEMO"] == "1"
+    assert os.environ["WORKBENCH_MODE"] == "offline"
+    assert len(uvicorn_calls) == 2
+
+    # Without --public-demo, an existing WORKBENCH_PUBLIC_DEMO=1 is preserved.
+    assert cli.main(["serve", "--output", str(tmp_path / "out")]) == 0
+    assert os.environ["WORKBENCH_PUBLIC_DEMO"] == "1"
+
+
+def test_cli_serve_rejects_invalid_port_and_missing_static_index(tmp_path: Path) -> None:
+    assert cli.main(["serve", "--port", "0"]) == 2
+    assert cli.main(["serve", "--port", "70000"]) == 2
+    assert cli.main(["serve", "--static-dir", str(tmp_path)]) == 2
+
+
+def test_cli_serve_reports_missing_demo_dependencies(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setitem(sys.modules, "uvicorn", None)
+    monkeypatch.delenv("WORKBENCH_STATIC_DIR", raising=False)
+    # Point cli.__file__ to a temp location without demo/web/dist to cover the no-dist branch too.
+    fake_cli_path = tmp_path / "src" / "ros_telemetry_analytics" / "cli.py"
+    fake_cli_path.parent.mkdir(parents=True)
+    fake_cli_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr(cli, "__file__", str(fake_cli_path))
+
+    assert cli.main(["serve"]) == 2
+    assert "pip install 'ros-telemetry-analytics[demo]'" in capsys.readouterr().err
+
+
+def test_cli_diff_exit_codes_and_flag_forwarding(tmp_path: Path, monkeypatch, capsys) -> None:
+    import yaml
+
+    captured: dict = {}
+
+    def fake_compare(
+        baseline: Path,
+        candidate: Path,
+        *,
+        config_path: Path | None = None,
+        output_dir: Path | None = None,
+        rate_drop_ratio_warn: float = 0.2,
+        gap_increase_ratio_warn: float = 1.5,
+        min_gap_increase_ms: float = 25.0,
+    ) -> dict:
+        captured.update(
+            {
+                "baseline": baseline,
+                "candidate": candidate,
+                "config_path": config_path,
+                "output_dir": output_dir,
+                "rate_drop_ratio_warn": rate_drop_ratio_warn,
+                "gap_increase_ratio_warn": gap_increase_ratio_warn,
+                "min_gap_increase_ms": min_gap_increase_ms,
+            }
+        )
+        return {
+            "status": "PASS",
+            "reasons": [],
+            "counts": {"regressed_topics": 0},
+        }
+
+    monkeypatch.setattr(cli, "compare_recordings", fake_compare)
+    code = cli.main(
+        [
+            "diff",
+            "--baseline",
+            str(tmp_path / "base"),
+            "--candidate",
+            str(tmp_path / "cand"),
+            "--output",
+            str(tmp_path / "out"),
+            "--config",
+            str(tmp_path / "cfg.yaml"),
+            "--rate-drop-ratio",
+            "0.15",
+            "--gap-increase-ratio",
+            "2.0",
+            "--min-gap-increase-ms",
+            "12.5",
+        ]
+    )
+    assert code == 0
+    assert captured == {
+        "baseline": tmp_path / "base",
+        "candidate": tmp_path / "cand",
+        "config_path": tmp_path / "cfg.yaml",
+        "output_dir": tmp_path / "out",
+        "rate_drop_ratio_warn": 0.15,
+        "gap_increase_ratio_warn": 2.0,
+        "min_gap_increase_ms": 12.5,
+    }
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"status": "PASS", "reasons": [], "counts": {"regressed_topics": 0}}
+
+    monkeypatch.setattr(
+        cli,
+        "compare_recordings",
+        lambda *_args, **_kwargs: {
+            "status": "REGRESSION",
+            "reasons": ["Topic /odom: rate dropped 40.0%"],
+            "counts": {"regressed_topics": 1},
+        },
+    )
+    assert cli.main(["diff", "--baseline", "a", "--candidate", "b"]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "REGRESSION"
+
+    def fail_compare(*_args, **_kwargs):
+        raise ValueError("baseline path does not exist")
+
+    monkeypatch.setattr(cli, "compare_recordings", fail_compare)
+    assert cli.main(["diff", "--baseline", "missing", "--candidate", "b"]) == 2
+    invalid_payload = json.loads(capsys.readouterr().out)
+    assert invalid_payload["status"] == "INVALID"
+    assert "does not exist" in invalid_payload["reasons"][0]
+
+    def fail_yaml(*_args, **_kwargs):
+        raise yaml.YAMLError("malformed config yaml")
+
+    monkeypatch.setattr(cli, "compare_recordings", fail_yaml)
+    assert cli.main(["diff", "--baseline", "a", "--candidate", "b"]) == 2
+    yaml_payload = json.loads(capsys.readouterr().out)
+    assert yaml_payload["status"] == "INVALID"
+    assert "malformed config yaml" in yaml_payload["reasons"][0]
+
+
+def test_cli_diff_returns_invalid_for_malformed_config_files(
+    tmp_path: Path, write_serialized_bag, capsys
+) -> None:
+    from rosbags.rosbag2 import StoragePlugin
+    from rosbags.typesys import Stores, get_typestore
+
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    StringMsg = typestore.types["std_msgs/msg/String"]
+    bag_a = write_serialized_bag(
+        tmp_path / "bag_a",
+        [("/chatter", StringMsg(data="hi"), 1_000_000_000)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    bag_b = write_serialized_bag(
+        tmp_path / "bag_b",
+        [("/chatter", StringMsg(data="hi"), 1_000_000_000)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+
+    missing_rate_cfg = tmp_path / "missing_rate.yaml"
+    missing_rate_cfg.write_text(
+        "analytics:\n  expected_rates:\n    - pattern: ^/chatter$\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "diff",
+                "--baseline",
+                str(bag_a),
+                "--candidate",
+                str(bag_b),
+                "--config",
+                str(missing_rate_cfg),
+            ]
+        )
+        == 2
+    )
+    payload_missing = json.loads(capsys.readouterr().out)
+    assert payload_missing["status"] == "INVALID"
+    assert "expected_rate_hz" in payload_missing["reasons"][0]
+
+    bad_regex_cfg = tmp_path / "bad_regex.yaml"
+    bad_regex_cfg.write_text(
+        "analytics:\n  expected_rates:\n    - pattern: '[unclosed'\n      expected_rate_hz: 10\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "diff",
+                "--baseline",
+                str(bag_a),
+                "--candidate",
+                str(bag_b),
+                "--config",
+                str(bad_regex_cfg),
+            ]
+        )
+        == 2
+    )
+    payload_regex = json.loads(capsys.readouterr().out)
+    assert payload_regex["status"] == "INVALID"
+    assert "expected_rates pattern" in payload_regex["reasons"][0]
+
+    null_threshold_cfg = tmp_path / "null_threshold.yaml"
+    null_threshold_cfg.write_text(
+        "analytics:\n  gap_threshold_multiplier: null\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "diff",
+                "--baseline",
+                str(bag_a),
+                "--candidate",
+                str(bag_b),
+                "--config",
+                str(null_threshold_cfg),
+            ]
+        )
+        == 2
+    )
+    payload_null = json.loads(capsys.readouterr().out)
+    assert payload_null["status"] == "INVALID"
+    assert "gap_threshold_multiplier" in payload_null["reasons"][0]
