@@ -833,3 +833,164 @@ def test_export_incident_clip_bounds_chunks_concatenated_zstd_truncated_frames_a
         tracemalloc.stop()
     assert clip.message_count == 1
     assert peak < 1_000_000  # must not eagerly decompress all 16 segments (8 MiB)
+
+
+def test_export_incident_clip_rejects_truncated_data_chunks_multi_zstd_and_bounds_schemas_and_fds(
+    tmp_path: Path,
+) -> None:
+    import resource
+    import struct
+    import tracemalloc
+
+    import yaml
+    import zstandard
+    from mcap.records import Opcode
+    from mcap.writer import CompressionType
+    from mcap.writer import Writer as McapWriter
+
+    comp = zstandard.ZstdCompressor()
+
+    # 1. Truncated unindexed MCAP (missing DATA_END) must raise ValueError.
+    trunc_mcap = tmp_path / "truncated_data.mcap"
+    buf = io.BytesIO()
+    buf.write(b"\x89MCAP0\r\n")
+    hdr_body = struct.pack("<I", 4) + b"ros2" + struct.pack("<I", 0)
+    buf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+    topic_b, enc_b = b"/ch", b"cdr"
+    ch_body = (
+        struct.pack("<HH", 1, 0)
+        + struct.pack("<I", len(topic_b))
+        + topic_b
+        + struct.pack("<I", len(enc_b))
+        + enc_b
+        + struct.pack("<I", 0)
+    )
+    buf.write(struct.pack("<BQ", Opcode.CHANNEL, len(ch_body)) + ch_body)
+    msg_body = struct.pack("<HIQQ", 1, 1, 100, 100) + b"first"
+    buf.write(struct.pack("<BQ", Opcode.MESSAGE, len(msg_body)) + msg_body)
+    trunc_mcap.write_bytes(buf.getvalue())
+    with pytest.raises(ValueError, match="missing DATA_END"):
+        export_incident_clip(trunc_mcap, 100, 100, pad_s=0.0)
+
+    # 2. Truncated zstd MCAP chunk (declared uncompressed_size > actual bytes) must raise.
+    trunc_chunk_mcap = tmp_path / "truncated_chunk.mcap"
+    cbuf = io.BytesIO()
+    cbuf.write(b"\x89MCAP0\r\n")
+    cbuf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+    # Chunk declares 106 uncompressed bytes, but compressed payload is an empty zstd frame (0 bytes)
+    empty_zstd = comp.compress(b"")
+    comp_name = b"zstd"
+    chunk_body = (
+        struct.pack("<QQQII", 100, 100, 106, 0, len(comp_name))
+        + comp_name
+        + struct.pack("<Q", len(empty_zstd))
+        + empty_zstd
+    )
+    cbuf.write(struct.pack("<BQ", Opcode.CHUNK, len(chunk_body)) + chunk_body)
+    cbuf.write(struct.pack("<BQ", Opcode.DATA_END, 4) + struct.pack("<I", 0))
+    cbuf.write(struct.pack("<BQ", Opcode.FOOTER, 20) + struct.pack("<QQI", 0, 0, 0))
+    cbuf.write(b"\x89MCAP0\r\n")
+    trunc_chunk_mcap.write_bytes(cbuf.getvalue())
+    with pytest.raises(ValueError, match="Truncated or mismatched zstd MCAP chunk"):
+        export_incident_clip(trunc_chunk_mcap, 100, 100, pad_s=0.0)
+
+    # 3. Concatenated zstd message frame where second frame is truncated must be rejected
+    concat_trunc_dir = tmp_path / "concat_trunc_msg"
+    concat_trunc_dir.mkdir()
+    concat_seg = concat_trunc_dir / "seg_0.mcap"
+    bad_concat = comp.compress(b"abc") + comp.compress(b"def")[:-1]
+    with concat_seg.open("wb") as stream:
+        writer = McapWriter(stream)
+        writer.start(profile="ros2")
+        cid = writer.register_channel("/ch", "cdr", 0)
+        writer.add_message(cid, 100, bad_concat, 100, 1)
+        writer.finish()
+    (concat_trunc_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "message",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [concat_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="incomplete zstd frame|Failed to decompress"):
+        export_incident_clip(concat_trunc_dir, 100, 100, pad_s=0.0)
+
+    # 4. Twelve 1 MiB unrelated schemas in a file-compressed MCAP must not allocate 12 MiB
+    many_schemas_dir = tmp_path / "many_schemas"
+    many_schemas_dir.mkdir()
+    many_seg = many_schemas_dir / "seg.mcap.zstd"
+    sbuf = io.BytesIO()
+    sw = McapWriter(sbuf, use_chunking=False, compression=CompressionType.ZSTD)
+    sw.start(profile="ros2")
+    big_schema = b"A" * (1024 * 1024)
+    for idx in range(12):
+        sw.register_schema(f"pkg/msg/Big{idx}", "ros2msg", big_schema)
+    cid = sw.register_channel("/tiny", "cdr", 0)
+    sw.add_message(cid, 100, b"hello", 100, 1)
+    sw.finish()
+    many_seg.write_bytes(comp.compress(sbuf.getvalue()))
+    (many_schemas_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [many_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracemalloc.start()
+    try:
+        clip = export_incident_clip(many_schemas_dir, 100, 100, max_bytes=8192, pad_s=0.0)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert clip.message_count == 1
+    assert peak < 1_000_000
+
+    # 5. Closing file-compressed segments immediately avoids FD exhaustion across 40 segments
+    fd_dir = tmp_path / "many_zstd_segments"
+    fd_dir.mkdir()
+    tiny_buf = io.BytesIO()
+    tw = McapWriter(tiny_buf, use_chunking=False)
+    tw.start(profile="ros2")
+    tcid = tw.register_channel("/hello", "cdr", 0)
+    tw.add_message(tcid, 100, b"hi", 100, 1)
+    tw.finish()
+    compressed_tiny = comp.compress(tiny_buf.getvalue())
+    seg_names = [f"seg_{i:02d}.mcap.zstd" for i in range(40)]
+    for name in seg_names:
+        (fd_dir / name).write_bytes(compressed_tiny)
+    (fd_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": seg_names,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    soft_fd, hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        if soft_fd > 32:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard_fd))
+        fd_clip = export_incident_clip(fd_dir, 100, 101, pad_s=0.0)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft_fd, hard_fd))
+    assert fd_clip.message_count == 40
