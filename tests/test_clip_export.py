@@ -1250,3 +1250,26 @@ def test_export_incident_clip_interns_schemas_separates_channel_budget_and_check
     assert (
         export_incident_clip(dup_ids_mcap, 100, 100, max_bytes=8192, pad_s=0.0).message_count == 1
     )
+
+    # 8. 60 identical 500 KB schemas under distinct IDs stay bounded in memory (canonical key reuse)
+    many_dup_ids_mcap = tmp_path / "many_identical_large_schemas.mcap"
+    mbuf = io.BytesIO()
+    mw = McapWriter(mbuf, use_chunking=False, repeat_schemas=False, repeat_channels=False)
+    mw.start(profile="ros2")
+    for _ in range(60):
+        mw.register_schema("pkg/msg/SameLarge", "ros2msg", b"D" * (512 * 1024))
+    mcid = mw.register_channel("/used", "cdr", 1)
+    mw.add_message(mcid, 100, b"hi", 100, 1)
+    mw.finish()
+    many_dup_ids_mcap.write_bytes(mbuf.getvalue())
+
+    tracemalloc.start()
+    try:
+        dup_large_clip = export_incident_clip(
+            many_dup_ids_mcap, 100, 100, max_bytes=1024 * 1024, pad_s=0.0
+        )
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert dup_large_clip.message_count == 1
+    assert peak < 6 * 1024 * 1024  # nowhere near 60 * 512 KB = 30 MB

@@ -424,14 +424,15 @@ def _scan_mcap_records_stream(
     schemas: dict[int, McapSchema],
     schema_sizes: dict[int, int],
     schema_keys: dict[int, tuple[str, str, bytes]],
-    local_schemas_by_key: dict[tuple[str, str, bytes], McapSchema],
+    local_schemas_by_key: dict[tuple[str, str, bytes], tuple[McapSchema, tuple[str, str, bytes]]],
     promoted_schema_ids: set[int],
     oversized_schemas: set[int],
     channels: dict[int, McapChannel],
     channel_sizes: dict[int, int],
     channel_keys: dict[int, tuple[int, str, int, str, tuple[tuple[str, str], ...]]],
     local_channels_by_key: dict[
-        tuple[int, str, int, str, tuple[tuple[str, str], ...]], McapChannel
+        tuple[int, str, int, str, tuple[tuple[str, str], ...]],
+        tuple[McapChannel, tuple[int, str, int, str, tuple[tuple[str, str], ...]]],
     ],
     promoted_channel_ids: set[int],
     retained_schemas: dict[tuple[str, str, bytes], McapSchema],
@@ -490,18 +491,17 @@ def _scan_mcap_records_stream(
             cached_schema = retained_schemas.get(schema_key)
             if cached_schema is not None:
                 schemas[schema.id] = cached_schema
-                schema_keys[schema.id] = schema_key
-                schema_sizes[schema.id] = length
                 promoted_schema_ids.add(schema.id)
             elif schema_key in local_schemas_by_key:
-                schemas[schema.id] = local_schemas_by_key[schema_key]
-                schema_keys[schema.id] = schema_key
+                local_schema, canonical_key = local_schemas_by_key[schema_key]
+                schemas[schema.id] = local_schema
+                schema_keys[schema.id] = canonical_key
                 schema_sizes[schema.id] = length
             elif retained_schema_budget[0] + local_schema_budget[0] + length > max_schema_bytes:
                 oversized_schemas.add(schema.id)
             else:
                 local_schema_budget[0] += length
-                local_schemas_by_key[schema_key] = schema
+                local_schemas_by_key[schema_key] = (schema, schema_key)
                 schemas[schema.id] = schema
                 schema_keys[schema.id] = schema_key
                 schema_sizes[schema.id] = length
@@ -532,12 +532,11 @@ def _scan_mcap_records_stream(
             cached_channel = retained_channels.get(ch_key)
             if cached_channel is not None:
                 channels[channel.id] = cached_channel
-                channel_keys[channel.id] = ch_key
-                channel_sizes[channel.id] = length
                 promoted_channel_ids.add(channel.id)
             elif ch_key in local_channels_by_key:
-                channels[channel.id] = local_channels_by_key[ch_key]
-                channel_keys[channel.id] = ch_key
+                local_channel, canonical_ch_key = local_channels_by_key[ch_key]
+                channels[channel.id] = local_channel
+                channel_keys[channel.id] = canonical_ch_key
                 channel_sizes[channel.id] = length
             else:
                 if (
@@ -549,7 +548,7 @@ def _scan_mcap_records_stream(
                         f"({max_channel_bytes} bytes)"
                     )
                 local_channel_budget[0] += length
-                local_channels_by_key[ch_key] = channel
+                local_channels_by_key[ch_key] = (channel, ch_key)
                 channels[channel.id] = channel
                 channel_keys[channel.id] = ch_key
                 channel_sizes[channel.id] = length
@@ -833,14 +832,17 @@ def _scan_mcap_stream_bounded(
     schemas: dict[int, McapSchema] = {}
     schema_sizes: dict[int, int] = {}
     schema_keys: dict[int, tuple[str, str, bytes]] = {}
-    local_schemas_by_key: dict[tuple[str, str, bytes], McapSchema] = {}
+    local_schemas_by_key: dict[
+        tuple[str, str, bytes], tuple[McapSchema, tuple[str, str, bytes]]
+    ] = {}
     promoted_schema_ids: set[int] = set()
     oversized_schemas: set[int] = set()
     channels: dict[int, McapChannel] = {}
     channel_sizes: dict[int, int] = {}
     channel_keys: dict[int, tuple[int, str, int, str, tuple[tuple[str, str], ...]]] = {}
     local_channels_by_key: dict[
-        tuple[int, str, int, str, tuple[tuple[str, str], ...]], McapChannel
+        tuple[int, str, int, str, tuple[tuple[str, str], ...]],
+        tuple[McapChannel, tuple[int, str, int, str, tuple[tuple[str, str], ...]]],
     ] = {}
     promoted_channel_ids: set[int] = set()
     local_schema_budget = [0]
