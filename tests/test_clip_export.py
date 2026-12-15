@@ -986,10 +986,16 @@ def test_export_incident_clip_rejects_truncated_data_chunks_multi_zstd_and_bound
         ),
         encoding="utf-8",
     )
+    import gc
+
+    gc.collect()
+    probe_fd = os.open(os.devnull, os.O_RDONLY)
+    os.close(probe_fd)
     soft_fd, hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target_limit = min(soft_fd, probe_fd + 16)
     try:
-        if soft_fd > 32:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard_fd))
+        if soft_fd > target_limit:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target_limit, hard_fd))
         fd_clip = export_incident_clip(fd_dir, 100, 101, pad_s=0.0)
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft_fd, hard_fd))
