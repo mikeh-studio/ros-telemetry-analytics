@@ -994,3 +994,122 @@ def test_export_incident_clip_rejects_truncated_data_chunks_multi_zstd_and_bound
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft_fd, hard_fd))
     assert fd_clip.message_count == 40
+
+
+def test_export_incident_clip_interns_schemas_separates_channel_budget_and_checks_data_end(
+    tmp_path: Path,
+) -> None:
+    import struct
+    import tracemalloc
+
+    import yaml
+    import zstandard
+    from mcap.records import Opcode
+    from mcap.writer import Writer as McapWriter
+
+    comp = zstandard.ZstdCompressor()
+
+    # 1. Cross-segment identical 500 KB schemas are interned across 20 file-compressed segments
+    shared_dir = tmp_path / "shared_schemas"
+    shared_dir.mkdir()
+    big_schema = b"X" * (500 * 1024)
+    seg_names: list[str] = []
+    for idx in range(20):
+        buf = io.BytesIO()
+        w = McapWriter(buf, use_chunking=False)
+        w.start(profile="ros2")
+        sid = w.register_schema("pkg/msg/Shared", "ros2msg", big_schema)
+        cid = w.register_channel("/shared", "cdr", sid)
+        w.add_message(cid, 100 + idx, b"ok", 100 + idx, idx)
+        w.finish()
+        name = f"seg_{idx:02d}.mcap.zstd"
+        seg_names.append(name)
+        (shared_dir / name).write_bytes(comp.compress(buf.getvalue()))
+    (shared_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": seg_names,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracemalloc.start()
+    try:
+        shared_clip = export_incident_clip(shared_dir, 100, 120, max_bytes=1024 * 1024, pad_s=0.0)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert shared_clip.message_count == 20
+    assert peak < 3 * 1024 * 1024  # nowhere near 20 * 500 KB = 10 MB
+
+    # 2. Unrelated schemas preceding channel & repeated schema IDs do not block valid clip
+    ordered_mcap = tmp_path / "schemas_before_channel.mcap"
+    obuf = io.BytesIO()
+    obuf.write(b"\x89MCAP0\r\n")
+    hdr_body = struct.pack("<I", 4) + b"ros2" + struct.pack("<I", 0)
+    obuf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+
+    def _schema_rec(sid: int, name: bytes, data: bytes) -> bytes:
+        enc = b"ros2msg"
+        body = (
+            struct.pack("<H", sid)
+            + struct.pack("<I", len(name))
+            + name
+            + struct.pack("<I", len(enc))
+            + enc
+            + struct.pack("<I", len(data))
+            + data
+        )
+        return struct.pack("<BQ", Opcode.SCHEMA, len(body)) + body
+
+    for i in range(1, 35):
+        obuf.write(_schema_rec(i, f"pkg/msg/Unrelated{i}".encode(), b"Z" * 10_000))
+    # Valid schema id 99 repeated twice (must not evict itself or charge twice)
+    s99 = _schema_rec(99, b"pkg/msg/Used", b"A" * 4000)
+    obuf.write(s99)
+    obuf.write(s99)
+    topic_b, enc_b = b"/used", b"cdr"
+    ch_body = (
+        struct.pack("<HH", 1, 99)
+        + struct.pack("<I", len(topic_b))
+        + topic_b
+        + struct.pack("<I", len(enc_b))
+        + enc_b
+        + struct.pack("<I", 0)
+    )
+    obuf.write(struct.pack("<BQ", Opcode.CHANNEL, len(ch_body)) + ch_body)
+    msg_body = struct.pack("<HIQQ", 1, 1, 100, 100) + b"hi"
+    obuf.write(struct.pack("<BQ", Opcode.MESSAGE, len(msg_body)) + msg_body)
+    obuf.write(struct.pack("<BQ", Opcode.DATA_END, 4) + struct.pack("<I", 0))
+    obuf.write(struct.pack("<BQ", Opcode.FOOTER, 20) + struct.pack("<QQI", 0, 0, 0))
+    obuf.write(b"\x89MCAP0\r\n")
+    ordered_mcap.write_bytes(obuf.getvalue())
+
+    clip = export_incident_clip(ordered_mcap, 100, 100, max_bytes=8192, pad_s=0.0)
+    assert clip.message_count == 1
+
+    # 3. Truncated DATA_END (header present, 4-byte CRC missing) must be rejected
+    trunc_de_mcap = tmp_path / "trunc_data_end.mcap"
+    tbuf = io.BytesIO()
+    tbuf.write(b"\x89MCAP0\r\n")
+    tbuf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+    ch0 = (
+        struct.pack("<HH", 1, 0)
+        + struct.pack("<I", len(topic_b))
+        + topic_b
+        + struct.pack("<I", len(enc_b))
+        + enc_b
+        + struct.pack("<I", 0)
+    )
+    tbuf.write(struct.pack("<BQ", Opcode.CHANNEL, len(ch0)) + ch0)
+    tbuf.write(struct.pack("<BQ", Opcode.MESSAGE, len(msg_body)) + msg_body)
+    tbuf.write(struct.pack("<BQ", Opcode.DATA_END, 4))  # missing 4-byte CRC!
+    trunc_de_mcap.write_bytes(tbuf.getvalue())
+    with pytest.raises(ValueError, match="Unexpected EOF"):
+        export_incident_clip(trunc_de_mcap, 100, 100, pad_s=0.0)

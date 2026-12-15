@@ -308,20 +308,30 @@ def _decompress_zstd_bounded(
         raise ValueError(f"Failed to decompress ROS 2 message payload: {exc}") from exc
     if len(output) > max_bytes:
         raise ClipLimitError(f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes")
-    # Verify every frame in the payload terminated cleanly (no truncated EOF).
-    remaining = payload
+    # Verify every frame in the payload terminated cleanly in O(N) time using bounded slices.
+    view = memoryview(payload)
+    pos = 0
+    total = len(view)
     try:
-        while remaining:
+        while pos < total:
             dobj = decompressor.decompressobj()
-            dobj.decompress(remaining)
+            while pos < total and not dobj.eof:
+                end = min(pos + 4096, total)
+                chunk = bytes(view[pos:end])
+                dobj.decompress(chunk)
+                if dobj.eof:
+                    consumed = len(chunk) - len(dobj.unused_data)
+                    if consumed <= 0:
+                        raise ValueError(
+                            "Failed to decompress ROS 2 message payload: stalled zstd frame"
+                        )
+                    pos += consumed
+                else:
+                    pos = end
             if not dobj.eof:
                 raise ValueError(
                     "Failed to decompress ROS 2 message payload: incomplete zstd frame"
                 )
-            next_remaining = dobj.unused_data
-            if len(next_remaining) >= len(remaining):
-                raise ValueError("Failed to decompress ROS 2 message payload: stalled zstd frame")
-            remaining = next_remaining
     except zstandard.ZstdError as exc:
         raise ValueError(f"Failed to decompress ROS 2 message payload: {exc}") from exc
     return output
@@ -414,14 +424,18 @@ def _scan_mcap_records_stream(
     schemas: dict[int, McapSchema],
     oversized_schemas: set[int],
     channels: dict[int, McapChannel],
-    metadata_budget_state: list[int],
+    interned_schemas: dict[tuple[str, str, bytes], McapSchema],
+    interned_channels: dict[tuple[int, str, int, str, tuple[tuple[str, str], ...]], McapChannel],
+    schema_budget_state: list[int],
+    channel_budget_state: list[int],
     items: list[tuple[int, int, int, Any, Any, bytes, int, int, bool]],
     msg_counter: list[int],
     profile_holder: list[str],
     in_chunk: bool = False,
 ) -> bool:
     """Stream-scan MCAP records without materializing out-of-window payloads or whole chunks."""
-    max_metadata_bytes = min(max(max_bytes * 4, 256 * 1024), _MAX_METADATA_RECORD_BYTES)
+    max_schema_bytes = min(max(max_bytes * 4, 256 * 1024), _MAX_METADATA_RECORD_BYTES)
+    max_channel_bytes = min(max(max_bytes * 4, 256 * 1024), _MAX_METADATA_RECORD_BYTES)
     while True:
         prefix = stream.read(9)
         if not prefix:
@@ -431,7 +445,9 @@ def _scan_mcap_records_stream(
         opcode, length = struct.unpack("<BQ", prefix)
 
         if opcode == McapOpcode.DATA_END:
-            _skip_exact(stream, length)
+            if length < 4 or length > _MAX_METADATA_RECORD_BYTES:
+                raise ValueError("Invalid MCAP DATA_END record length")
+            _read_exact(stream, length)
             return True
 
         if opcode == McapOpcode.HEADER:
@@ -446,34 +462,62 @@ def _scan_mcap_records_stream(
         if opcode == McapOpcode.SCHEMA:
             if length < 2:
                 raise ValueError("Invalid MCAP Schema record length")
-            if length > max_bytes or metadata_budget_state[0] + length > max_metadata_bytes:
-                # Skip oversized schemas without allocating; fail only if used by a selected msg.
-                sid = struct.unpack("<H", _read_exact(stream, 2))[0]
+            sid_bytes = _read_exact(stream, 2)
+            sid = struct.unpack("<H", sid_bytes)[0]
+            if sid in schemas or sid in oversized_schemas:
                 _skip_exact(stream, length - 2)
-                schemas.pop(sid, None)
+                continue
+            if length > max_bytes:
+                # Skip oversized schemas without allocating; fail only if used by a selected msg.
+                _skip_exact(stream, length - 2)
                 oversized_schemas.add(sid)
                 continue
-            body = _read_exact(stream, length)
-            schema = McapSchema.read(ReadDataStream(io.BytesIO(body)))
-            oversized_schemas.discard(schema.id)
-            if schema.id not in schemas:
-                metadata_budget_state[0] += length
-            schemas[schema.id] = schema
+            rest = _read_exact(stream, length - 2)
+            schema = McapSchema.read(ReadDataStream(io.BytesIO(sid_bytes + rest)))
+            schema_key = (schema.name, schema.encoding, bytes(schema.data))
+            cached_schema = interned_schemas.get(schema_key)
+            if cached_schema is not None:
+                schemas[schema.id] = cached_schema
+            elif schema_budget_state[0] + length > max_schema_bytes:
+                oversized_schemas.add(schema.id)
+            else:
+                schema_budget_state[0] += length
+                interned_schemas[schema_key] = schema
+                schemas[schema.id] = schema
             continue
 
         if opcode == McapOpcode.CHANNEL:
+            if length < 2:
+                raise ValueError("Invalid MCAP Channel record length")
+            cid_bytes = _read_exact(stream, 2)
+            cid = struct.unpack("<H", cid_bytes)[0]
+            if cid in channels:
+                _skip_exact(stream, length - 2)
+                continue
             if (
                 length > _MAX_METADATA_RECORD_BYTES
-                or metadata_budget_state[0] + length > max_metadata_bytes
+                or channel_budget_state[0] + length > max_channel_bytes
             ):
                 raise ClipLimitError(
-                    f"MCAP channel metadata exceeds bounded scan limit ({max_metadata_bytes} bytes)"
+                    f"MCAP channel metadata exceeds bounded scan limit ({max_channel_bytes} bytes)"
                 )
-            body = _read_exact(stream, length)
-            channel = McapChannel.read(ReadDataStream(io.BytesIO(body)))
-            if channel.id not in channels:
-                metadata_budget_state[0] += length
-            channels[channel.id] = channel
+            rest = _read_exact(stream, length - 2)
+            channel = McapChannel.read(ReadDataStream(io.BytesIO(cid_bytes + rest)))
+            ch_meta = tuple(sorted((str(k), str(v)) for k, v in (channel.metadata or {}).items()))
+            ch_key = (
+                int(channel.id),
+                channel.topic,
+                int(channel.schema_id),
+                channel.message_encoding,
+                ch_meta,
+            )
+            cached_channel = interned_channels.get(ch_key)
+            if cached_channel is not None:
+                channels[channel.id] = cached_channel
+            else:
+                channel_budget_state[0] += length
+                interned_channels[ch_key] = channel
+                channels[channel.id] = channel
             continue
 
         if opcode == McapOpcode.MESSAGE:
@@ -580,7 +624,10 @@ def _scan_mcap_records_stream(
                     schemas=schemas,
                     oversized_schemas=oversized_schemas,
                     channels=channels,
-                    metadata_budget_state=metadata_budget_state,
+                    interned_schemas=interned_schemas,
+                    interned_channels=interned_channels,
+                    schema_budget_state=schema_budget_state,
+                    channel_budget_state=channel_budget_state,
                     items=items,
                     msg_counter=msg_counter,
                     profile_holder=profile_holder,
@@ -610,7 +657,10 @@ def _scan_mcap_records_stream(
                         schemas=schemas,
                         oversized_schemas=oversized_schemas,
                         channels=channels,
-                        metadata_budget_state=metadata_budget_state,
+                        interned_schemas=interned_schemas,
+                        interned_channels=interned_channels,
+                        schema_budget_state=schema_budget_state,
+                        channel_budget_state=channel_budget_state,
                         items=items,
                         msg_counter=msg_counter,
                         profile_holder=profile_holder,
@@ -637,7 +687,10 @@ def _scan_mcap_records_stream(
                         schemas=schemas,
                         oversized_schemas=oversized_schemas,
                         channels=channels,
-                        metadata_budget_state=metadata_budget_state,
+                        interned_schemas=interned_schemas,
+                        interned_channels=interned_channels,
+                        schema_budget_state=schema_budget_state,
+                        channel_budget_state=channel_budget_state,
                         items=items,
                         msg_counter=msg_counter,
                         profile_holder=profile_holder,
@@ -672,13 +725,16 @@ def _scan_mcap_stream_bounded(
     decompressor: zstandard.ZstdDecompressor | None,
     max_bytes: int,
     budget_state: list[int],
+    interned_schemas: dict[tuple[str, str, bytes], McapSchema],
+    interned_channels: dict[tuple[int, str, int, str, tuple[tuple[str, str], ...]], McapChannel],
+    schema_budget_state: list[int],
+    channel_budget_state: list[int],
 ) -> tuple[str, list[tuple[int, int, int, Any, Any, bytes, int, int, bool]]]:
     """Single-pass bounded scan for unindexed, non-repeated-schema, or .mcap.zstd streams."""
     wrapped = _FullReadStream(stream)
     schemas: dict[int, McapSchema] = {}
     oversized_schemas: set[int] = set()
     channels: dict[int, McapChannel] = {}
-    metadata_budget_state = [0]
     items: list[tuple[int, int, int, Any, Any, bytes, int, int, bool]] = []
     msg_counter = [0]
     profile_holder = [""]
@@ -700,7 +756,10 @@ def _scan_mcap_stream_bounded(
             schemas=schemas,
             oversized_schemas=oversized_schemas,
             channels=channels,
-            metadata_budget_state=metadata_budget_state,
+            interned_schemas=interned_schemas,
+            interned_channels=interned_channels,
+            schema_budget_state=schema_budget_state,
+            channel_budget_state=channel_budget_state,
             items=items,
             msg_counter=msg_counter,
             profile_holder=profile_holder,
@@ -736,6 +795,12 @@ def _export_mcap_direct(
         segment_sources: list[tuple[str, Any]] = []
         profile = ""
         budget_state = [0]
+        interned_schemas: dict[tuple[str, str, bytes], McapSchema] = {}
+        interned_channels: dict[
+            tuple[int, str, int, str, tuple[tuple[str, str], ...]], McapChannel
+        ] = {}
+        schema_budget_state = [0]
+        channel_budget_state = [0]
 
         for file_idx, path in enumerate(mcap_files):
             if compression_mode == "file" and path.name.lower().endswith(".zstd"):
@@ -754,6 +819,10 @@ def _export_mcap_direct(
                         decompressor=None,
                         max_bytes=max_bytes,
                         budget_state=budget_state,
+                        interned_schemas=interned_schemas,
+                        interned_channels=interned_channels,
+                        schema_budget_state=schema_budget_state,
+                        channel_budget_state=channel_budget_state,
                     )
                 if not profile and seg_profile:
                     profile = seg_profile
@@ -783,6 +852,10 @@ def _export_mcap_direct(
                         decompressor=decompressor,
                         max_bytes=max_bytes,
                         budget_state=budget_state,
+                        interned_schemas=interned_schemas,
+                        interned_channels=interned_channels,
+                        schema_budget_state=schema_budget_state,
+                        channel_budget_state=channel_budget_state,
                     )
                     if not profile and seg_profile:
                         profile = seg_profile
