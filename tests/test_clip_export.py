@@ -465,3 +465,215 @@ def test_export_incident_clip_preserves_mcap_publish_time_and_sequence(tmp_path:
     part_b.rename(bag_dir / "unrelated.mcap")
     with pytest.raises(ValueError, match="Missing or duplicate MCAP segment"):
         export_incident_clip(bag_dir, base_ns, base_ns + 10_000, pad_s=0.0)
+
+
+def test_export_incident_clip_decompresses_message_and_file_compressed_ros2_mcap(
+    tmp_path: Path,
+) -> None:
+    import yaml
+    import zstandard
+    from mcap.writer import Writer as McapWriter
+
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    string_type = typestore.types["std_msgs/msg/String"]
+    base_ns = 1_700_000_000_000_000_000
+    msg_payload = bytes(
+        typestore.serialize_cdr(string_type(data="hello-compressed"), "std_msgs/msg/String")
+    )
+    compressed_payload = zstandard.ZstdCompressor().compress(msg_payload)
+
+    # 1. ROS 2 MCAP directory with compression_mode: message (zstd)
+    msg_dir = tmp_path / "msg_compressed_bag"
+    msg_dir.mkdir()
+    msg_seg = msg_dir / "msg_compressed_bag_0.mcap"
+    with msg_seg.open("wb") as stream:
+        writer = McapWriter(stream)
+        writer.start(profile="ros2", library="test-writer")
+        sid = writer.register_schema(
+            name="std_msgs/msg/String",
+            encoding="ros2msg",
+            data=b"string data\n",
+        )
+        cid = writer.register_channel(
+            topic="/chatter",
+            message_encoding="cdr",
+            schema_id=sid,
+        )
+        writer.add_message(
+            channel_id=cid,
+            log_time=base_ns,
+            data=compressed_payload,
+            publish_time=base_ns - 2500,
+            sequence=77,
+        )
+        writer.finish()
+
+    (msg_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "message",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [msg_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    msg_clip = export_incident_clip(msg_dir, base_ns, base_ns, pad_s=0.0)
+    assert msg_clip.message_count == 1
+    msg_records = list(make_reader(io.BytesIO(msg_clip.data)).iter_messages())
+    assert len(msg_records) == 1
+    _, _, exported_msg = msg_records[0]
+    assert exported_msg.publish_time == base_ns - 2500
+    assert exported_msg.sequence == 77
+    decoded = typestore.deserialize_cdr(exported_msg.data, "std_msgs/msg/String")
+    assert decoded.data == "hello-compressed"
+
+    # 2. ROS 2 MCAP directory with compression_mode: file (zstd -> .mcap.zstd)
+    file_dir = tmp_path / "file_compressed_bag"
+    file_dir.mkdir()
+    raw_buf = io.BytesIO()
+    writer = McapWriter(raw_buf)
+    writer.start(profile="ros2", library="test-writer")
+    sid = writer.register_schema(
+        name="std_msgs/msg/String",
+        encoding="ros2msg",
+        data=b"string data\n",
+    )
+    cid = writer.register_channel(
+        topic="/chatter",
+        message_encoding="cdr",
+        schema_id=sid,
+    )
+    file_payload = bytes(
+        typestore.serialize_cdr(string_type(data="hello-file-compressed"), "std_msgs/msg/String")
+    )
+    writer.add_message(
+        channel_id=cid,
+        log_time=base_ns + 1_000,
+        data=file_payload,
+        publish_time=base_ns - 500,
+        sequence=88,
+    )
+    writer.finish()
+
+    zstd_seg = file_dir / "file_compressed_bag_0.mcap.zstd"
+    zstd_seg.write_bytes(zstandard.ZstdCompressor().compress(raw_buf.getvalue()))
+    (file_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [zstd_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    file_clip = export_incident_clip(file_dir, base_ns, base_ns + 5_000, pad_s=0.0)
+    assert file_clip.message_count == 1
+    file_records = list(make_reader(io.BytesIO(file_clip.data)).iter_messages())
+    assert len(file_records) == 1
+    _, _, exported_file_msg = file_records[0]
+    assert exported_file_msg.publish_time == base_ns - 500
+    assert exported_file_msg.sequence == 88
+    decoded_file = typestore.deserialize_cdr(exported_file_msg.data, "std_msgs/msg/String")
+    assert decoded_file.data == "hello-file-compressed"
+
+
+def test_export_incident_clip_handles_unindexed_and_non_repeated_schema_mcaps_bounded(
+    tmp_path: Path,
+) -> None:
+    import tracemalloc
+
+    from mcap.writer import Writer as McapWriter
+
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    string_type = typestore.types["std_msgs/msg/String"]
+    base_ns = 1_700_000_000_000_000_000
+    payload = bytes(
+        typestore.serialize_cdr(string_type(data="no-repeat-schema"), "std_msgs/msg/String")
+    )
+
+    # 1. MCAP written with repeat_schemas=False (summary omits schemas)
+    no_repeat_mcap = tmp_path / "no_repeat_schemas.mcap"
+    with no_repeat_mcap.open("wb") as stream:
+        writer = McapWriter(stream, repeat_schemas=False)
+        writer.start(profile="ros2", library="test-writer")
+        sid = writer.register_schema(
+            name="std_msgs/msg/String",
+            encoding="ros2msg",
+            data=b"string data\n",
+        )
+        cid = writer.register_channel(
+            topic="/chatter",
+            message_encoding="cdr",
+            schema_id=sid,
+        )
+        writer.add_message(
+            channel_id=cid,
+            log_time=base_ns,
+            data=payload,
+            publish_time=base_ns - 1234,
+            sequence=55,
+        )
+        writer.finish()
+
+    clip = export_incident_clip(no_repeat_mcap, base_ns, base_ns, pad_s=0.0)
+    assert clip.message_count == 1
+    records = list(make_reader(io.BytesIO(clip.data)).iter_messages())
+    assert len(records) == 1
+    schema, _, message = records[0]
+    assert schema is not None and schema.name == "std_msgs/msg/String"
+    assert message.publish_time == base_ns - 1234
+    assert message.sequence == 55
+    assert typestore.deserialize_cdr(message.data, "std_msgs/msg/String").data == "no-repeat-schema"
+
+    # 2. Unindexed (unchunked) large MCAP must fail fast on max_bytes without buffering the file
+    unindexed_mcap = tmp_path / "unindexed_large.mcap"
+    chunk_payload = b"X" * 16_384
+    with unindexed_mcap.open("wb") as stream:
+        writer = McapWriter(stream, use_chunking=False)
+        writer.start(profile="ros2", library="test-writer")
+        sid = writer.register_schema(
+            name="std_msgs/msg/String",
+            encoding="ros2msg",
+            data=b"string data\n",
+        )
+        cid = writer.register_channel(
+            topic="/big",
+            message_encoding="cdr",
+            schema_id=sid,
+        )
+        for i in range(256):  # ~4 MiB total
+            writer.add_message(
+                channel_id=cid,
+                log_time=base_ns + i * 1_000_000,
+                data=chunk_payload,
+                publish_time=base_ns + i * 1_000_000,
+                sequence=i,
+            )
+        writer.finish()
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ClipLimitError, match="maximum size budget"):
+            export_incident_clip(
+                unindexed_mcap,
+                base_ns,
+                base_ns + 500_000_000,
+                pad_s=0.0,
+                max_bytes=8192,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000  # strictly bounded well below the 4 MiB file size

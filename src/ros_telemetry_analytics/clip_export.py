@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+import inspect
 import io
 import math
 import re
@@ -12,7 +13,15 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+import zstandard
+from mcap.reader import SeekingReader
 from mcap.reader import make_reader as make_mcap_reader
+from mcap.records import Channel as McapChannel
+from mcap.records import DataEnd as McapDataEnd
+from mcap.records import Header as McapHeader
+from mcap.records import Message as McapMessage
+from mcap.records import Schema as McapSchema
+from mcap.stream_reader import StreamReader as McapStreamReader
 from mcap.writer import Writer as McapWriter
 
 from ros_telemetry_analytics.discovery import discover_bags
@@ -130,30 +139,181 @@ def _safe_filename(stem: str, clip_start_ns: int, clip_end_ns: int) -> str:
     return f"{safe_stem}_clip_{clip_start_ns}_{clip_end_ns}.mcap"
 
 
-def _mcap_source_files(source_path: Path) -> list[Path]:
+def _mcap_source_metadata(source_path: Path) -> tuple[list[Path], str | None]:
     if source_path.is_file():
-        return [source_path]
+        return [source_path], None
     resolved_dir = source_path.resolve()
     # Use only the files declared by rosbag2. A partial list would silently
     # drop messages and a directory scan could mix in unrelated recordings.
     try:
         payload = yaml.safe_load((resolved_dir / "metadata.yaml").read_text(encoding="utf-8"))
-        paths = payload["rosbag2_bagfile_information"]["relative_file_paths"]
+        info = payload["rosbag2_bagfile_information"]
+        paths = info["relative_file_paths"]
     except (yaml.YAMLError, KeyError, TypeError) as exc:
         raise ValueError("Invalid MCAP directory metadata") from exc
     if not isinstance(paths, list) or not paths:
         raise ValueError("Missing MCAP segment list")
+
+    raw_mode = str(info.get("compression_mode") or "").strip().lower()
+    compression_mode = raw_mode if raw_mode and raw_mode != "none" else None
+    raw_format = str(info.get("compression_format") or "").strip().lower()
+    compression_format = raw_format or None
+    if compression_mode is not None:
+        if compression_mode not in {"file", "message"}:
+            raise ValueError(f"Unsupported rosbag2 compression mode: {compression_mode!r}")
+        if compression_format != "zstd":
+            raise ValueError(f"Unsupported rosbag2 compression format: {compression_format!r}")
+
     segments: dict[Path, None] = {}
     for relative in paths:
         if not isinstance(relative, str) or Path(relative).is_absolute():
             raise ValueError("Invalid relative MCAP segment path")
         segment = (resolved_dir / relative).resolve()
-        if not segment.is_relative_to(resolved_dir) or segment.suffix.lower() != ".mcap":
+        lower_name = segment.name.lower()
+        valid_suffix = (
+            lower_name.endswith(".mcap.zstd") or lower_name.endswith(".mcap")
+            if compression_mode == "file"
+            else lower_name.endswith(".mcap")
+        )
+        if not segment.is_relative_to(resolved_dir) or not valid_suffix:
             raise ValueError("Invalid MCAP segment location or format")
         if not segment.is_file() or segment in segments:
             raise ValueError("Missing or duplicate MCAP segment")
         segments[segment] = None
-    return list(segments)
+    return list(segments), compression_mode
+
+
+def _decompress_zstd_bounded(
+    payload: bytes,
+    *,
+    decompressor: zstandard.ZstdDecompressor,
+    max_bytes: int,
+) -> bytes:
+    try:
+        with decompressor.stream_reader(io.BytesIO(payload)) as reader:
+            output = reader.read(max_bytes + 1)
+    except zstandard.ZstdError as exc:
+        raise ValueError(f"Failed to decompress ROS 2 message payload: {exc}") from exc
+    if len(output) > max_bytes:
+        raise ClipLimitError(f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes")
+    return output
+
+
+def _summary_supports_seeking(reader: Any) -> bool:
+    if not isinstance(reader, SeekingReader):
+        return False
+    summary = reader.get_summary()
+    if summary is None or not summary.chunk_indexes:
+        return False
+    schemas = summary.schemas or {}
+    channels = summary.channels or {}
+    for channel in channels.values():
+        if channel.schema_id != 0 and channel.schema_id not in schemas:
+            return False
+    return True
+
+
+def _iter_seeking_messages(
+    reader: SeekingReader,
+    *,
+    topics: set[str] | None,
+    clip_start_ns: int,
+    clip_end_ns: int,
+):
+    params = inspect.signature(reader.iter_messages).parameters
+    if "starting_at" in params and "ending_before" in params:
+        return reader.iter_messages(
+            topics=topics,
+            starting_at=clip_start_ns,
+            ending_before=clip_end_ns + 1,
+            log_time_order=True,
+        )
+    return reader.iter_messages(
+        topics=topics,
+        start_time=clip_start_ns,
+        end_time=clip_end_ns + 1,
+        log_time_order=True,
+    )
+
+
+def _scan_mcap_stream_bounded(
+    stream: Any,
+    *,
+    file_idx: int,
+    clip_start_ns: int,
+    clip_end_ns: int,
+    topics: set[str] | None,
+    compression_mode: str | None,
+    decompressor: zstandard.ZstdDecompressor | None,
+    max_bytes: int,
+    budget_state: list[int],
+) -> tuple[str, list[tuple[int, int, int, Any, Any, bytes, int, int]]]:
+    """Single-pass bounded scan for unindexed, non-repeated-schema, or .mcap.zstd streams."""
+    profile = ""
+    schemas: dict[int, McapSchema] = {}
+    channels: dict[int, McapChannel] = {}
+    items: list[tuple[int, int, int, Any, Any, bytes, int, int]] = []
+    msg_idx = 0
+
+    try:
+        for record in McapStreamReader(stream).records:
+            if isinstance(record, McapHeader):
+                profile = record.profile or ""
+            elif isinstance(record, McapSchema):
+                schemas[record.id] = record
+            elif isinstance(record, McapChannel):
+                channels[record.id] = record
+            elif isinstance(record, McapMessage):
+                log_time = int(record.log_time)
+                if log_time < clip_start_ns or log_time > clip_end_ns:
+                    continue
+                channel = channels.get(record.channel_id)
+                if channel is None:
+                    raise ValueError(
+                        f"MCAP message references unknown channel id {record.channel_id}"
+                    )
+                if topics is not None and channel.topic not in topics:
+                    continue
+                schema = schemas.get(channel.schema_id) if channel.schema_id != 0 else None
+                raw_payload = bytes(record.data)
+                remaining = max_bytes - budget_state[0]
+                if remaining < 0:
+                    raise ClipLimitError(
+                        f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes"
+                    )
+                if compression_mode == "message" and decompressor is not None:
+                    payload = _decompress_zstd_bounded(
+                        raw_payload,
+                        decompressor=decompressor,
+                        max_bytes=remaining,
+                    )
+                else:
+                    payload = raw_payload
+                budget_state[0] += len(payload) + 32
+                if budget_state[0] > max_bytes:
+                    raise ClipLimitError(
+                        f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes"
+                    )
+                items.append(
+                    (
+                        log_time,
+                        file_idx,
+                        msg_idx,
+                        schema,
+                        channel,
+                        payload,
+                        int(record.publish_time),
+                        int(record.sequence),
+                    )
+                )
+                msg_idx += 1
+            elif isinstance(record, McapDataEnd):
+                break
+    except zstandard.ZstdError as exc:
+        raise ValueError(f"Failed to decompress MCAP segment: {exc}") from exc
+
+    items.sort(key=lambda item: (item[0], item[1], item[2]))
+    return profile, items
 
 
 def _export_mcap_direct(
@@ -162,9 +322,11 @@ def _export_mcap_direct(
     *,
     clip_start_ns: int,
     clip_end_ns: int,
+    max_bytes: int,
     topics: set[str] | None,
 ) -> tuple[int, set[str]]:
-    mcap_files = _mcap_source_files(source_path)
+    mcap_files, compression_mode = _mcap_source_metadata(source_path)
+    decompressor = zstandard.ZstdDecompressor() if compression_mode is not None else None
 
     schema_ids: dict[tuple[str, str, bytes], int] = {}
     channel_ids: dict[tuple[int, str, int, str, tuple[tuple[str, str], ...]], int] = {}
@@ -172,41 +334,112 @@ def _export_mcap_direct(
     message_count = 0
 
     with ExitStack() as stack:
-        readers = []
+        segment_sources: list[tuple[str, Any]] = []
         profile = ""
-        for path in mcap_files:
-            stream = stack.enter_context(path.open("rb"))
-            reader = make_mcap_reader(stream)
-            if not profile:
-                header = reader.get_header()
-                profile = header.profile or ""
-            readers.append(reader)
+        budget_state = [0]
+
+        for file_idx, path in enumerate(mcap_files):
+            raw_stream = stack.enter_context(path.open("rb"))
+            if compression_mode == "file" and path.name.lower().endswith(".zstd"):
+                assert decompressor is not None
+                zstd_stream = stack.enter_context(decompressor.stream_reader(raw_stream))
+                seg_profile, buffered = _scan_mcap_stream_bounded(
+                    zstd_stream,
+                    file_idx=file_idx,
+                    clip_start_ns=clip_start_ns,
+                    clip_end_ns=clip_end_ns,
+                    topics=topics,
+                    compression_mode=None,
+                    decompressor=None,
+                    max_bytes=max_bytes,
+                    budget_state=budget_state,
+                )
+                if not profile and seg_profile:
+                    profile = seg_profile
+                segment_sources.append(("buffered", buffered))
+                continue
+
+            reader = make_mcap_reader(raw_stream)
+            if _summary_supports_seeking(reader):
+                if not profile:
+                    header = reader.get_header()
+                    profile = header.profile or ""
+                segment_sources.append(("seeking", reader))
+            else:
+                raw_stream.seek(0)
+                seg_profile, buffered = _scan_mcap_stream_bounded(
+                    raw_stream,
+                    file_idx=file_idx,
+                    clip_start_ns=clip_start_ns,
+                    clip_end_ns=clip_end_ns,
+                    topics=topics,
+                    compression_mode=compression_mode,
+                    decompressor=decompressor,
+                    max_bytes=max_bytes,
+                    budget_state=budget_state,
+                )
+                if not profile and seg_profile:
+                    profile = seg_profile
+                segment_sources.append(("buffered", buffered))
 
         writer.start(profile=profile or "ros2", library="ros-telemetry-analytics")
 
         if topics is not None and len(topics) == 0:
             return 0, set()
 
-        def _file_stream(file_idx: int, reader: Any):
+        def _seeking_stream(file_idx: int, reader: SeekingReader):
             for msg_idx, (schema, channel, message) in enumerate(
-                reader.iter_messages(
+                _iter_seeking_messages(
+                    reader,
                     topics=topics,
-                    start_time=clip_start_ns,
-                    end_time=clip_end_ns + 1,
-                    log_time_order=True,
+                    clip_start_ns=clip_start_ns,
+                    clip_end_ns=clip_end_ns,
                 )
             ):
-                yield (int(message.log_time), file_idx, msg_idx, schema, channel, message)
+                raw_payload = bytes(message.data)
+                payload = (
+                    _decompress_zstd_bounded(
+                        raw_payload,
+                        decompressor=decompressor,
+                        max_bytes=max_bytes,
+                    )
+                    if compression_mode == "message" and decompressor is not None
+                    else raw_payload
+                )
+                yield (
+                    int(message.log_time),
+                    file_idx,
+                    msg_idx,
+                    schema,
+                    channel,
+                    payload,
+                    int(message.publish_time),
+                    int(message.sequence),
+                )
 
-        if len(readers) == 1:
-            merged = _file_stream(0, readers[0])
+        iterators = [
+            _seeking_stream(idx, src) if kind == "seeking" else iter(src)
+            for idx, (kind, src) in enumerate(segment_sources)
+        ]
+
+        if len(iterators) == 1:
+            merged = iterators[0]
         else:
             merged = heapq.merge(
-                *(_file_stream(idx, reader) for idx, reader in enumerate(readers)),
+                *iterators,
                 key=lambda item: (item[0], item[1], item[2]),
             )
 
-        for log_time, _file_idx, _msg_idx, schema, channel, message in merged:
+        for (
+            log_time,
+            _file_idx,
+            _msg_idx,
+            schema,
+            channel,
+            payload,
+            publish_time,
+            sequence,
+        ) in merged:
             if log_time < clip_start_ns or log_time > clip_end_ns:
                 continue
             if topics is not None and channel.topic not in topics:
@@ -246,9 +479,9 @@ def _export_mcap_direct(
             writer.add_message(
                 channel_id=channel_id,
                 log_time=log_time,
-                data=bytes(message.data),
-                publish_time=int(message.publish_time),
-                sequence=int(message.sequence),
+                data=payload,
+                publish_time=publish_time,
+                sequence=sequence,
             )
             exported_topics.add(channel.topic)
             message_count += 1
@@ -318,6 +551,7 @@ def export_incident_clip(
             writer,
             clip_start_ns=clip_start_ns,
             clip_end_ns=clip_end_ns,
+            max_bytes=max_bytes,
             topics=topics,
         )
     else:

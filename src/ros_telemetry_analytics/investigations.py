@@ -224,16 +224,37 @@ def resolve_specs(
                 "reference_topics": [],
             }
     if local_roots:
+        valid_roots: list[Path] = []
         for item in local_roots:
             root_path = Path(item).expanduser()
             if not root_path.exists():
                 continue
             if root_path.is_file() and root_path.suffix.lower() not in BAG_SUFFIXES:
                 continue
+            valid_roots.append(root_path)
+        if valid_roots:
+            seen_paths: set[Path] = set()
             try:
-                sources = discover_bags([root_path], on_error=lambda _path, _exc: None)
+                sources = discover_bags(valid_roots, on_error=lambda _path, _exc: None)
             except (ValueError, OSError):
-                continue
+                sources = []
+                for root_path in valid_roots:
+                    try:
+                        for source in discover_bags([root_path], on_error=lambda _path, _exc: None):
+                            canonical = source.path.resolve()
+                            if canonical not in seen_paths:
+                                seen_paths.add(canonical)
+                                sources.append(source)
+                    except (ValueError, OSError):
+                        continue
+            else:
+                deduped = []
+                for source in sources:
+                    canonical = source.path.resolve()
+                    if canonical not in seen_paths:
+                        seen_paths.add(canonical)
+                        deduped.append(source)
+                sources = deduped
             for source in sources:
                 dataset_id = f"local:{source.bag_id}"
                 try:
