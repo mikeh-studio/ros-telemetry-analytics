@@ -1223,3 +1223,30 @@ def test_export_incident_clip_interns_schemas_separates_channel_budget_and_check
     )
     two_clip = export_incident_clip(two_seg_dir, 200, 200, max_bytes=8192, pad_s=0.0)
     assert two_clip.message_count == 1
+
+    # 7. Identical 7 KB schemas under 40 distinct IDs within one segment share one budget charge
+    dup_ids_mcap = tmp_path / "identical_schemas_distinct_ids.mcap"
+    ibuf = io.BytesIO()
+    ibuf.write(b"\x89MCAP0\r\n")
+    ibuf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+    same_body = b"D" * 7000
+    for sid in range(1, 41):
+        ibuf.write(_schema_rec(sid, b"pkg/msg/Same", same_body))
+    ch40 = (
+        struct.pack("<HH", 1, 40)
+        + struct.pack("<I", len(topic_b))
+        + topic_b
+        + struct.pack("<I", len(enc_b))
+        + enc_b
+        + struct.pack("<I", 0)
+    )
+    ibuf.write(struct.pack("<BQ", Opcode.CHANNEL, len(ch40)) + ch40)
+    ibuf.write(struct.pack("<BQ", Opcode.MESSAGE, len(msg_body)) + msg_body)
+    ibuf.write(struct.pack("<BQ", Opcode.DATA_END, 4) + struct.pack("<I", 0))
+    ibuf.write(struct.pack("<BQ", Opcode.FOOTER, 20) + struct.pack("<QQI", 0, 0, 0))
+    ibuf.write(b"\x89MCAP0\r\n")
+    dup_ids_mcap.write_bytes(ibuf.getvalue())
+
+    assert (
+        export_incident_clip(dup_ids_mcap, 100, 100, max_bytes=8192, pad_s=0.0).message_count == 1
+    )
