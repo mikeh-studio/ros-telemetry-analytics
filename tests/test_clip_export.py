@@ -1113,3 +1113,113 @@ def test_export_incident_clip_interns_schemas_separates_channel_budget_and_check
     trunc_de_mcap.write_bytes(tbuf.getvalue())
     with pytest.raises(ValueError, match="Unexpected EOF"):
         export_incident_clip(trunc_de_mcap, 100, 100, pad_s=0.0)
+
+    # 4. Unrelated 20 MiB schema under default 64 MiB limit is skipped before allocation
+    huge_schema_dir = tmp_path / "huge_unrelated_schema"
+    huge_schema_dir.mkdir()
+    huge_seg = huge_schema_dir / "seg.mcap.zstd"
+    hbuf = io.BytesIO()
+    hw = McapWriter(hbuf, use_chunking=False)
+    hw.start(profile="ros2")
+    hw.register_schema("pkg/msg/Huge", "ros2msg", b"H" * (20 * 1024 * 1024))
+    hcid = hw.register_channel("/small", "cdr", 0)
+    hw.add_message(hcid, 100, b"ok", 100, 1)
+    hw.finish()
+    huge_seg.write_bytes(comp.compress(hbuf.getvalue()))
+    (huge_schema_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [huge_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracemalloc.start()
+    try:
+        huge_clip = export_incident_clip(huge_schema_dir, 100, 100, pad_s=0.0)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert huge_clip.message_count == 1
+    assert peak < 2 * 1024 * 1024  # skipped before reading 20 MiB body
+
+    # 5. Identical 140 KB channel across two segments succeeds under 8 KiB (unused) & 200 KB (used)
+    dup_ch_dir = tmp_path / "dup_big_channel"
+    dup_ch_dir.mkdir()
+    big_meta = {"blob": "M" * (140 * 1024)}
+    dup_names: list[str] = []
+    for idx in range(2):
+        dbuf = io.BytesIO()
+        dw = McapWriter(dbuf, use_chunking=False)
+        dw.start(profile="ros2")
+        dcid = dw.register_channel("/meta", "cdr", 0, metadata=big_meta)
+        ocid = dw.register_channel("/other", "cdr", 0)
+        dw.add_message(dcid, 100 + idx, b"hi", 100 + idx, idx)
+        dw.add_message(ocid, 200 + idx, b"ok", 200 + idx, idx)
+        dw.finish()
+        name = f"seg_{idx}.mcap.zstd"
+        dup_names.append(name)
+        (dup_ch_dir / name).write_bytes(comp.compress(dbuf.getvalue()))
+    (dup_ch_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": dup_names,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert export_incident_clip(dup_ch_dir, 200, 200, max_bytes=8192, pad_s=0.0).message_count == 1
+    assert (
+        export_incident_clip(dup_ch_dir, 100, 101, max_bytes=200_000, pad_s=0.0).message_count == 2
+    )
+
+    # 6. Unused schemas from segment 1 are freed before scanning segment 2
+    two_seg_dir = tmp_path / "release_unused_schemas"
+    two_seg_dir.mkdir()
+    two_names: list[str] = []
+    for seg_idx in range(2):
+        sbuf = io.BytesIO()
+        sw = McapWriter(sbuf, use_chunking=False)
+        sw.start(profile="ros2")
+        for i in range(19):
+            sw.register_schema(
+                f"pkg/msg/Unused_{seg_idx}_{i}",
+                "ros2msg",
+                f"{seg_idx}-{i}-".encode() + b"U" * 7000,
+            )
+        if seg_idx == 1:
+            used_sid = sw.register_schema("pkg/msg/Selected", "ros2msg", b"S" * 4000)
+            used_cid = sw.register_channel("/selected", "cdr", used_sid)
+            sw.add_message(used_cid, 200, b"ok", 200, 1)
+        sw.finish()
+        name = f"seg_{seg_idx}.mcap.zstd"
+        two_names.append(name)
+        (two_seg_dir / name).write_bytes(comp.compress(sbuf.getvalue()))
+    (two_seg_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": two_names,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    two_clip = export_incident_clip(two_seg_dir, 200, 200, max_bytes=8192, pad_s=0.0)
+    assert two_clip.message_count == 1

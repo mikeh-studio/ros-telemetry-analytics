@@ -422,12 +422,16 @@ def _scan_mcap_records_stream(
     max_bytes: int,
     budget_state: list[int],
     schemas: dict[int, McapSchema],
+    schema_sizes: dict[int, int],
     oversized_schemas: set[int],
     channels: dict[int, McapChannel],
-    interned_schemas: dict[tuple[str, str, bytes], McapSchema],
-    interned_channels: dict[tuple[int, str, int, str, tuple[tuple[str, str], ...]], McapChannel],
-    schema_budget_state: list[int],
-    channel_budget_state: list[int],
+    channel_sizes: dict[int, int],
+    retained_schemas: dict[tuple[str, str, bytes], McapSchema],
+    retained_channels: dict[tuple[int, str, int, str, tuple[tuple[str, str], ...]], McapChannel],
+    retained_schema_budget: list[int],
+    retained_channel_budget: list[int],
+    local_schema_budget: list[int],
+    local_channel_budget: list[int],
     items: list[tuple[int, int, int, Any, Any, bytes, int, int, bool]],
     msg_counter: list[int],
     profile_holder: list[str],
@@ -467,23 +471,24 @@ def _scan_mcap_records_stream(
             if sid in schemas or sid in oversized_schemas:
                 _skip_exact(stream, length - 2)
                 continue
-            if length > max_bytes:
-                # Skip oversized schemas without allocating; fail only if used by a selected msg.
+            if length > min(max_bytes, max_schema_bytes):
+                # Skip oversized schemas before allocating; fail only if used by a selected msg.
                 _skip_exact(stream, length - 2)
                 oversized_schemas.add(sid)
                 continue
             rest = _read_exact(stream, length - 2)
             schema = McapSchema.read(ReadDataStream(io.BytesIO(sid_bytes + rest)))
             schema_key = (schema.name, schema.encoding, bytes(schema.data))
-            cached_schema = interned_schemas.get(schema_key)
+            cached_schema = retained_schemas.get(schema_key)
             if cached_schema is not None:
                 schemas[schema.id] = cached_schema
-            elif schema_budget_state[0] + length > max_schema_bytes:
+                schema_sizes[schema.id] = length
+            elif retained_schema_budget[0] + local_schema_budget[0] + length > max_schema_bytes:
                 oversized_schemas.add(schema.id)
             else:
-                schema_budget_state[0] += length
-                interned_schemas[schema_key] = schema
+                local_schema_budget[0] += length
                 schemas[schema.id] = schema
+                schema_sizes[schema.id] = length
             continue
 
         if opcode == McapOpcode.CHANNEL:
@@ -494,10 +499,7 @@ def _scan_mcap_records_stream(
             if cid in channels:
                 _skip_exact(stream, length - 2)
                 continue
-            if (
-                length > _MAX_METADATA_RECORD_BYTES
-                or channel_budget_state[0] + length > max_channel_bytes
-            ):
+            if length > max_channel_bytes:
                 raise ClipLimitError(
                     f"MCAP channel metadata exceeds bounded scan limit ({max_channel_bytes} bytes)"
                 )
@@ -511,13 +513,22 @@ def _scan_mcap_records_stream(
                 channel.message_encoding,
                 ch_meta,
             )
-            cached_channel = interned_channels.get(ch_key)
+            cached_channel = retained_channels.get(ch_key)
             if cached_channel is not None:
                 channels[channel.id] = cached_channel
+                channel_sizes[channel.id] = length
             else:
-                channel_budget_state[0] += length
-                interned_channels[ch_key] = channel
+                if (
+                    retained_channel_budget[0] + local_channel_budget[0] + length
+                    > max_channel_bytes
+                ):
+                    raise ClipLimitError(
+                        "MCAP channel metadata exceeds bounded scan limit "
+                        f"({max_channel_bytes} bytes)"
+                    )
+                local_channel_budget[0] += length
                 channels[channel.id] = channel
+                channel_sizes[channel.id] = length
             continue
 
         if opcode == McapOpcode.MESSAGE:
@@ -550,8 +561,41 @@ def _scan_mcap_records_stream(
                         f"MCAP channel {channel.topic!r} references missing schema id "
                         f"{channel.schema_id}"
                     )
+                schema_key = (schema.name, schema.encoding, bytes(schema.data))
+                if schema_key in retained_schemas:
+                    schema = retained_schemas[schema_key]
+                else:
+                    s_len = schema_sizes.get(channel.schema_id, len(schema.data))
+                    if retained_schema_budget[0] + s_len > max_schema_bytes:
+                        raise ClipLimitError(
+                            f"Exported MCAP clip exceeds maximum size budget of {max_bytes} bytes"
+                        )
+                    retained_schemas[schema_key] = schema
+                    retained_schema_budget[0] += s_len
+                    local_schema_budget[0] = max(0, local_schema_budget[0] - s_len)
             else:
                 schema = None
+
+            ch_meta = tuple(sorted((str(k), str(v)) for k, v in (channel.metadata or {}).items()))
+            ch_key = (
+                int(channel.id),
+                channel.topic,
+                int(channel.schema_id),
+                channel.message_encoding,
+                ch_meta,
+            )
+            if ch_key in retained_channels:
+                channel = retained_channels[ch_key]
+            else:
+                c_len = channel_sizes.get(channel.id, 64)
+                if retained_channel_budget[0] + c_len > max_channel_bytes:
+                    raise ClipLimitError(
+                        "MCAP channel metadata exceeds bounded scan limit "
+                        f"({max_channel_bytes} bytes)"
+                    )
+                retained_channels[ch_key] = channel
+                retained_channel_budget[0] += c_len
+                local_channel_budget[0] = max(0, local_channel_budget[0] - c_len)
 
             remaining = max_bytes - budget_state[0]
             if remaining < 0:
@@ -622,12 +666,16 @@ def _scan_mcap_records_stream(
                     max_bytes=max_bytes,
                     budget_state=budget_state,
                     schemas=schemas,
+                    schema_sizes=schema_sizes,
                     oversized_schemas=oversized_schemas,
                     channels=channels,
-                    interned_schemas=interned_schemas,
-                    interned_channels=interned_channels,
-                    schema_budget_state=schema_budget_state,
-                    channel_budget_state=channel_budget_state,
+                    channel_sizes=channel_sizes,
+                    retained_schemas=retained_schemas,
+                    retained_channels=retained_channels,
+                    retained_schema_budget=retained_schema_budget,
+                    retained_channel_budget=retained_channel_budget,
+                    local_schema_budget=local_schema_budget,
+                    local_channel_budget=local_channel_budget,
                     items=items,
                     msg_counter=msg_counter,
                     profile_holder=profile_holder,
@@ -655,12 +703,16 @@ def _scan_mcap_records_stream(
                         max_bytes=max_bytes,
                         budget_state=budget_state,
                         schemas=schemas,
+                        schema_sizes=schema_sizes,
                         oversized_schemas=oversized_schemas,
                         channels=channels,
-                        interned_schemas=interned_schemas,
-                        interned_channels=interned_channels,
-                        schema_budget_state=schema_budget_state,
-                        channel_budget_state=channel_budget_state,
+                        channel_sizes=channel_sizes,
+                        retained_schemas=retained_schemas,
+                        retained_channels=retained_channels,
+                        retained_schema_budget=retained_schema_budget,
+                        retained_channel_budget=retained_channel_budget,
+                        local_schema_budget=local_schema_budget,
+                        local_channel_budget=local_channel_budget,
                         items=items,
                         msg_counter=msg_counter,
                         profile_holder=profile_holder,
@@ -685,12 +737,16 @@ def _scan_mcap_records_stream(
                         max_bytes=max_bytes,
                         budget_state=budget_state,
                         schemas=schemas,
+                        schema_sizes=schema_sizes,
                         oversized_schemas=oversized_schemas,
                         channels=channels,
-                        interned_schemas=interned_schemas,
-                        interned_channels=interned_channels,
-                        schema_budget_state=schema_budget_state,
-                        channel_budget_state=channel_budget_state,
+                        channel_sizes=channel_sizes,
+                        retained_schemas=retained_schemas,
+                        retained_channels=retained_channels,
+                        retained_schema_budget=retained_schema_budget,
+                        retained_channel_budget=retained_channel_budget,
+                        local_schema_budget=local_schema_budget,
+                        local_channel_budget=local_channel_budget,
                         items=items,
                         msg_counter=msg_counter,
                         profile_holder=profile_holder,
@@ -733,8 +789,12 @@ def _scan_mcap_stream_bounded(
     """Single-pass bounded scan for unindexed, non-repeated-schema, or .mcap.zstd streams."""
     wrapped = _FullReadStream(stream)
     schemas: dict[int, McapSchema] = {}
+    schema_sizes: dict[int, int] = {}
     oversized_schemas: set[int] = set()
     channels: dict[int, McapChannel] = {}
+    channel_sizes: dict[int, int] = {}
+    local_schema_budget = [0]
+    local_channel_budget = [0]
     items: list[tuple[int, int, int, Any, Any, bytes, int, int, bool]] = []
     msg_counter = [0]
     profile_holder = [""]
@@ -754,12 +814,16 @@ def _scan_mcap_stream_bounded(
             max_bytes=max_bytes,
             budget_state=budget_state,
             schemas=schemas,
+            schema_sizes=schema_sizes,
             oversized_schemas=oversized_schemas,
             channels=channels,
-            interned_schemas=interned_schemas,
-            interned_channels=interned_channels,
-            schema_budget_state=schema_budget_state,
-            channel_budget_state=channel_budget_state,
+            channel_sizes=channel_sizes,
+            retained_schemas=interned_schemas,
+            retained_channels=interned_channels,
+            retained_schema_budget=schema_budget_state,
+            retained_channel_budget=channel_budget_state,
+            local_schema_budget=local_schema_budget,
+            local_channel_budget=local_channel_budget,
             items=items,
             msg_counter=msg_counter,
             profile_holder=profile_holder,
