@@ -1474,7 +1474,11 @@ def test_prepared_catalog_resolves_specs_once_across_multiple_local_bags(
 
 
 def _asgi_get(
-    target_app: FastAPI, path: str, headers: dict[str, str] | None = None
+    target_app: FastAPI,
+    path: str,
+    headers: dict[str, str] | None = None,
+    *,
+    root_path: str = "",
 ) -> tuple[int, dict[str, str], bytes]:
     async def call() -> list[dict]:
         messages: list[dict] = []
@@ -1507,7 +1511,7 @@ def _asgi_get(
                 ],
                 "client": ("test", 123),
                 "server": ("test", 80),
-                "root_path": "",
+                "root_path": root_path,
             },
             receive,
             send,
@@ -1535,6 +1539,26 @@ def test_public_demo_hides_interactive_api_docs(monkeypatch, path) -> None:
     monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "0")
     status, _, _ = _asgi_get(app, path)
     assert status == 200
+
+
+@pytest.mark.parametrize("path", ["/docs/", "/openapi.json/", "/redoc/"])
+def test_public_demo_docs_gate_ignores_trailing_slashes(monkeypatch, path) -> None:
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "1")
+    status, _, body = _asgi_get(app, path)
+    assert status == 404
+    assert b"swagger" not in body.lower() and b"openapi" not in body.lower()
+
+
+def test_public_demo_docs_gate_applies_under_a_root_path(monkeypatch) -> None:
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "1")
+    for path in ("/workbench/docs", "/workbench/openapi.json"):
+        status, _, _ = _asgi_get(app, path, root_path="/workbench")
+        assert status == 404
+
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "0")
+    status, headers, _ = _asgi_get(app, "/workbench/docs", root_path="/workbench")
+    assert status == 200
+    assert "https://cdn.jsdelivr.net" in headers["content-security-policy"]
 
 
 def test_api_compresses_large_json_when_client_accepts_gzip(monkeypatch) -> None:
@@ -1568,3 +1592,39 @@ def test_static_ui_marks_fingerprinted_assets_immutable_and_revalidates_shell(tm
         _, shell_headers, body = _asgi_get(test_app, shell_path)
         assert shell_headers["cache-control"] == "no-cache"
         assert b"Workbench UI" in body
+
+
+def test_gzip_leaves_binary_clip_downloads_uncompressed() -> None:
+    from fastapi.middleware.gzip import GZipMiddleware
+    from fastapi.responses import Response
+
+    test_app = FastAPI()
+    test_app.add_middleware(
+        GZipMiddleware,
+        minimum_size=api_module.GZIP_MINIMUM_BYTES,
+        compresslevel=api_module.GZIP_COMPRESS_LEVEL,
+        exclude_content_types=api_module.GZIP_EXCLUDED_CONTENT_TYPES,
+    )
+    payload = b"\x89MCAP0\r\n" + bytes(64 * 1024)
+
+    @test_app.get("/clip")
+    async def clip():
+        return Response(
+            content=payload,
+            media_type="application/octet-stream",
+            headers={"X-Clip-Message-Count": "3"},
+        )
+
+    @test_app.get("/json")
+    async def large_json():
+        return {"values": list(range(2000))}
+
+    status, headers, body = _asgi_get(test_app, "/clip", {"Accept-Encoding": "gzip"})
+    assert status == 200
+    assert "content-encoding" not in headers
+    assert headers["x-clip-message-count"] == "3"
+    assert body == payload
+
+    _, headers, _ = _asgi_get(test_app, "/json", {"Accept-Encoding": "gzip"})
+    assert headers["content-encoding"] == "gzip"
+    assert "Accept-Encoding" in headers["vary"]

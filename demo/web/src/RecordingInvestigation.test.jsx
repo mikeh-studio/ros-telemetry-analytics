@@ -437,6 +437,45 @@ it("does not refetch the outgoing window while the first incident loads", async 
   expect(windows.filter((w) => w === "0-4")).toHaveLength(2);
 });
 
+it("recovers when the first incident fails to load and retries on click", async () => {
+  const { fetch } = mockPagedRecording();
+  const succeed = fetch.getMockImplementation();
+  let failures = 1;
+  fetch.mockImplementation(async (url, ...args) => {
+    if (url.includes("/incidents/paged?") && failures > 0) {
+      failures -= 1;
+      return { ok: false, status: 503, json: async () => ({ detail: "Busy" }) };
+    }
+    return succeed(url, ...args);
+  });
+  const fullWindowRequests = () =>
+    fetch.mock.calls.filter(
+      ([url]) =>
+        url.includes("/interval?") &&
+        url.includes("start_s=0&") &&
+        url.includes("end_s=10"),
+    ).length;
+  render(<RecordingInvestigation apiUrl="" active datasetId="a" />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Busy.");
+  // Signals for the current window load again instead of waiting on the incident.
+  await waitFor(() => expect(fullWindowRequests()).toBe(2));
+  await waitFor(() =>
+    expect(screen.queryByText("Loading recorded signals…")).not.toBeInTheDocument(),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: /Paged image warning/ }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "4"),
+  );
+  expect(screen.queryByText(/Busy/)).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("article", { name: "Incident explanation" }),
+  ).toBeInTheDocument();
+});
+
 it("resets retained context when the analysis changes while away", async () => {
   const { m } = mockPagedRecording();
   const { rerender } = render(

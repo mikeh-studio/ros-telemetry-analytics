@@ -462,19 +462,28 @@ export default function RecordingInvestigation({
       analysis_id: detail.analysis_id,
       member_offset: memberOffset,
     });
+    const identity = `${detail.analysis_id}:${incidentId}`;
+    // If the incident never opened, drop the selection so the signals effect
+    // loads the current window again and clicking the incident retries.
+    // A failed warnings page keeps the incident that is already open.
+    const abandon = (message) => {
+      setError(message);
+      if (focusedIncident.current !== identity) setIncidentId("");
+    };
     get(
       `${apiUrl}/api/investigations/${encodeURIComponent(selected)}/incidents/${encodeURIComponent(incidentId)}?${query}`,
       controller.signal,
     )
       .then((body) => {
+        if (controller.signal.aborted) return;
         if (
-          controller.signal.aborted ||
           body.analysis_id !== detail.analysis_id ||
           body.incident_id !== incidentId
-        )
+        ) {
+          abandon("Analysis changed; refresh the recording");
           return;
+        }
         setIncident(body);
-        const identity = `${detail.analysis_id}:${incidentId}`;
         // Warning pages change the explanation, not the selected time or plots.
         if (focusedIncident.current !== identity) {
           focusedIncident.current = identity;
@@ -485,7 +494,7 @@ export default function RecordingInvestigation({
         }
       })
       .catch((reason) => {
-        if (!controller.signal.aborted) setError(reason.message);
+        if (!controller.signal.aborted) abandon(reason.message);
       });
     return () => controller.abort();
   }, [incidentId, memberOffset, detail, selected, apiUrl]);
@@ -495,15 +504,18 @@ export default function RecordingInvestigation({
     : "";
 
   useEffect(() => {
-    setData(null);
-    if (!detail || detail.dataset_id !== selected || !window) return;
-    // A newly selected incident replaces the window once its detail loads;
-    // fetching the outgoing window now would only be thrown away.
+    if (!detail || detail.dataset_id !== selected || !window) {
+      setData(null);
+      return;
+    }
+    // A newly selected incident replaces the window once its detail loads.
+    // Keep the current plots on screen until then instead of refetching them.
     if (
       incidentId &&
       focusedIncident.current !== `${detail.analysis_id}:${incidentId}`
     )
       return;
+    setData(null);
     const controller = new AbortController();
     const [targetTopic, targetField] = targetSignalKey
       ? targetSignalKey.split("\0")

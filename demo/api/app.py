@@ -21,6 +21,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.datastructures import MutableHeaders
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
+from starlette.routing import get_route_path
 
 from demo.api import localization_investigation, recording_investigation
 from demo.api.consumer import ProjectionConsumer
@@ -64,6 +66,10 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
 DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
 PUBLIC_DEMO_HIDDEN_PATHS = DOCS_PATHS | {"/openapi.json"}
 GZIP_MINIMUM_BYTES = 1024
+# Level 6 is close to level 9 on JSON at a fraction of the CPU. MCAP clip downloads
+# (application/octet-stream) are already compressed, so leave them alone.
+GZIP_COMPRESS_LEVEL = 6
+GZIP_EXCLUDED_CONTENT_TYPES = (*DEFAULT_EXCLUDED_CONTENT_TYPES, "application/octet-stream")
 IMMUTABLE_ASSET_CACHE = "public, max-age=31536000, immutable"
 STATIC_FILE_CACHE = "public, max-age=3600"
 DOCS_CSP = (
@@ -298,7 +304,9 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
-        path = scope.get("path")
+        # Match the way the router sees the path: without any root_path prefix,
+        # and with a trailing slash ignored.
+        path = get_route_path(scope).rstrip("/") or "/"
         if path in PUBLIC_DEMO_HIDDEN_PATHS and public_demo_mode():
             # Interactive API docs load third-party scripts; keep them off the hosted demo.
             response = JSONResponse({"detail": "Not Found"}, status_code=404)
@@ -324,8 +332,13 @@ class SecurityHeadersMiddleware:
 
 
 app = FastAPI(title="ROS Workbench API", lifespan=lifespan)
-# Server-sent events (text/event-stream) are excluded from compression by default.
-app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_BYTES)
+# Server-sent events, fonts and images stay uncompressed (Starlette's defaults).
+app.add_middleware(
+    GZipMiddleware,
+    minimum_size=GZIP_MINIMUM_BYTES,
+    compresslevel=GZIP_COMPRESS_LEVEL,
+    exclude_content_types=GZIP_EXCLUDED_CONTENT_TYPES,
+)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
