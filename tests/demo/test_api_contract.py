@@ -1588,7 +1588,7 @@ def test_static_ui_marks_fingerprinted_assets_immutable_and_revalidates_shell(tm
     assert asset_headers["cache-control"] == "public, max-age=31536000, immutable"
     _, favicon_headers, _ = _asgi_get(test_app, "/favicon.svg")
     assert favicon_headers["cache-control"] == "public, max-age=3600"
-    for shell_path in ("/", "/recordings/deep-link", "/assets/missing.js"):
+    for shell_path in ("/", "/index.html", "/recordings/deep-link", "/assets/missing.js"):
         _, shell_headers, body = _asgi_get(test_app, shell_path)
         assert shell_headers["cache-control"] == "no-cache"
         assert b"Workbench UI" in body
@@ -1598,13 +1598,14 @@ def test_gzip_leaves_binary_clip_downloads_uncompressed() -> None:
     from fastapi.middleware.gzip import GZipMiddleware
     from fastapi.responses import Response
 
+    # Guard the production registration, then exercise the same settings.
+    (registered,) = [m for m in app.user_middleware if m.cls is GZipMiddleware]
+    assert "application/octet-stream" in registered.kwargs["exclude_content_types"]
+    assert "text/event-stream" in registered.kwargs["exclude_content_types"]
+    assert registered.kwargs["compresslevel"] == 6
+
     test_app = FastAPI()
-    test_app.add_middleware(
-        GZipMiddleware,
-        minimum_size=api_module.GZIP_MINIMUM_BYTES,
-        compresslevel=api_module.GZIP_COMPRESS_LEVEL,
-        exclude_content_types=api_module.GZIP_EXCLUDED_CONTENT_TYPES,
-    )
+    test_app.add_middleware(GZipMiddleware, *registered.args, **registered.kwargs)
     payload = b"\x89MCAP0\r\n" + bytes(64 * 1024)
 
     @test_app.get("/clip")

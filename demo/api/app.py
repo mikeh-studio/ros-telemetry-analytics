@@ -1310,7 +1310,11 @@ def mount_static_ui(target_app: FastAPI, static_dir: Path | None = None) -> bool
             raise HTTPException(status_code=404, detail="Not Found")
         if full_path:
             candidate = (directory / full_path).resolve()
-            if candidate.is_relative_to(directory) and candidate.is_file():
+            if (
+                candidate.is_relative_to(directory)
+                and candidate.is_file()
+                and candidate != index_file
+            ):
                 # Vite fingerprints everything under assets/, so those never change in place.
                 fingerprinted = candidate.is_relative_to(directory / "assets")
                 cache = IMMUTABLE_ASSET_CACHE if fingerprinted else STATIC_FILE_CACHE

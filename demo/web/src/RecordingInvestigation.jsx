@@ -487,6 +487,9 @@ export default function RecordingInvestigation({
         // Warning pages change the explanation, not the selected time or plots.
         if (focusedIncident.current !== identity) {
           focusedIncident.current = identity;
+          // The outgoing plots stay up while the incident loads, but never
+          // render them against the new incident's window and cursor.
+          setData(null);
           setIncidentPlotHints(body.plot_hints || NO_PLOT_HINTS);
           setWindow([body.display_start_s, body.display_end_s]);
           setDraft([body.display_start_s, body.display_end_s]);

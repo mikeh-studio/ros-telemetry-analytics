@@ -429,12 +429,14 @@ it("does not refetch the outgoing window while the first incident loads", async 
     .filter((url) => url.includes("/interval?"))
     .map((url) => {
       const query = new URL(url, "http://test").searchParams;
-      return `${query.get("start_s")}-${query.get("end_s")}`;
+      const signal = query.get("field")
+        ? ` ${query.get("topic")}:${query.get("field")}`
+        : "";
+      return `${query.get("start_s")}-${query.get("end_s")}${signal}`;
     });
   // One request for the full recording before the incident is chosen, then
   // the incident window (unfiltered plus its plot hint) and nothing else.
-  expect(windows.filter((w) => w === "0-10")).toHaveLength(1);
-  expect(windows.filter((w) => w === "0-4")).toHaveLength(2);
+  expect(windows.sort()).toEqual(["0-10", "0-4", "0-4 /a:mean_intensity"]);
 });
 
 it("recovers when the first incident fails to load and retries on click", async () => {
@@ -459,8 +461,11 @@ it("recovers when the first incident fails to load and retries on click", async 
   expect(await screen.findByRole("alert")).toHaveTextContent("Busy.");
   // Signals for the current window load again instead of waiting on the incident.
   await waitFor(() => expect(fullWindowRequests()).toBe(2));
+  // The full recording's plot comes back before any retry.
   await waitFor(() =>
-    expect(screen.queryByText("Loading recorded signals…")).not.toBeInTheDocument(),
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "10"),
   );
   fireEvent.click(
     await screen.findByRole("button", { name: /Paged image warning/ }),
@@ -532,9 +537,12 @@ it("clears displayed evidence and shows the stale callout when recordingStatus b
       recordingStatus="ready"
     />,
   );
-  expect(
-    await screen.findByRole("slider", { name: "Recorded time cursor" }),
-  ).toBeVisible();
+  // Wait for the auto-selected incident's window, not the full recording's.
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "4"),
+  );
   expect(
     await screen.findByRole("article", { name: "Incident explanation" }),
   ).toBeVisible();
@@ -576,9 +584,12 @@ it("clears displayed evidence and shows Analyze recording CTA when recordingStat
       recordingStatus="ready"
     />,
   );
-  expect(
-    await screen.findByRole("slider", { name: "Recorded time cursor" }),
-  ).toBeVisible();
+  // Wait for the auto-selected incident's window, not the full recording's.
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "4"),
+  );
   expect(
     await screen.findByRole("article", { name: "Incident explanation" }),
   ).toBeVisible();
