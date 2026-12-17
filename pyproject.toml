@@ -37,6 +37,8 @@ demo = [
   "aiokafka==0.14.0",
   "fastapi==0.141.1",
   "jsonschema==4.26.0",
+  # GZipMiddleware(exclude_content_types=...) needs a newer Starlette than FastAPI requires.
+  "starlette==1.6.0",
   "uvicorn[standard]==0.52.1",
 ]
 dev = [

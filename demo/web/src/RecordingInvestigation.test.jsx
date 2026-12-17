@@ -416,6 +416,71 @@ it("preserves incident, cursor, draft and signal across warning pages and tab sw
   expect(intervalRequests()).toBe(before);
 });
 
+it("does not refetch the outgoing window while the first incident loads", async () => {
+  const { fetch } = mockPagedRecording();
+  render(<RecordingInvestigation apiUrl="" active datasetId="a" />);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "4"),
+  );
+  const windows = fetch.mock.calls
+    .map(([url]) => url)
+    .filter((url) => url.includes("/interval?"))
+    .map((url) => {
+      const query = new URL(url, "http://test").searchParams;
+      const signal = query.get("field")
+        ? ` ${query.get("topic")}:${query.get("field")}`
+        : "";
+      return `${query.get("start_s")}-${query.get("end_s")}${signal}`;
+    });
+  // One request for the full recording before the incident is chosen, then
+  // the incident window (unfiltered plus its plot hint) and nothing else.
+  expect(windows.sort()).toEqual(["0-10", "0-4", "0-4 /a:mean_intensity"]);
+});
+
+it("recovers when the first incident fails to load and retries on click", async () => {
+  const { fetch } = mockPagedRecording();
+  const succeed = fetch.getMockImplementation();
+  let failures = 1;
+  fetch.mockImplementation(async (url, ...args) => {
+    if (url.includes("/incidents/paged?") && failures > 0) {
+      failures -= 1;
+      return { ok: false, status: 503, json: async () => ({ detail: "Busy" }) };
+    }
+    return succeed(url, ...args);
+  });
+  const fullWindowRequests = () =>
+    fetch.mock.calls.filter(
+      ([url]) =>
+        url.includes("/interval?") &&
+        url.includes("start_s=0&") &&
+        url.includes("end_s=10"),
+    ).length;
+  render(<RecordingInvestigation apiUrl="" active datasetId="a" />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Busy.");
+  // Signals for the current window load again instead of waiting on the incident.
+  await waitFor(() => expect(fullWindowRequests()).toBe(2));
+  // The full recording's plot comes back before any retry.
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "10"),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: /Paged image warning/ }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "4"),
+  );
+  expect(screen.queryByText(/Busy/)).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("article", { name: "Incident explanation" }),
+  ).toBeInTheDocument();
+});
+
 it("resets retained context when the analysis changes while away", async () => {
   const { m } = mockPagedRecording();
   const { rerender } = render(
@@ -472,9 +537,12 @@ it("clears displayed evidence and shows the stale callout when recordingStatus b
       recordingStatus="ready"
     />,
   );
-  expect(
-    await screen.findByRole("slider", { name: "Recorded time cursor" }),
-  ).toBeVisible();
+  // Wait for the auto-selected incident's window, not the full recording's.
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "4"),
+  );
   expect(
     await screen.findByRole("article", { name: "Incident explanation" }),
   ).toBeVisible();
@@ -516,9 +584,12 @@ it("clears displayed evidence and shows Analyze recording CTA when recordingStat
       recordingStatus="ready"
     />,
   );
-  expect(
-    await screen.findByRole("slider", { name: "Recorded time cursor" }),
-  ).toBeVisible();
+  // Wait for the auto-selected incident's window, not the full recording's.
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "4"),
+  );
   expect(
     await screen.findByRole("article", { name: "Incident explanation" }),
   ).toBeVisible();

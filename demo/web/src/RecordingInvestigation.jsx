@@ -310,6 +310,9 @@ function Preview({ item, incident, isClosest = false, onSelectTime }) {
   );
 }
 
+// Shared empty value so clearing hints does not change effect dependencies.
+const NO_PLOT_HINTS = [];
+
 export default function RecordingInvestigation({
   apiUrl,
   active,
@@ -341,7 +344,7 @@ export default function RecordingInvestigation({
   const [incident, setIncident] = useState(null);
   const [memberOffset, setMemberOffset] = useState(0);
   const [evidenceTarget, setEvidenceTarget] = useState(null);
-  const [incidentPlotHints, setIncidentPlotHints] = useState([]);
+  const [incidentPlotHints, setIncidentPlotHints] = useState(NO_PLOT_HINTS);
   const loadedAnalysis = useRef(null);
   const focusedIncident = useRef(null);
   const userDismissedIncident = useRef(false);
@@ -350,7 +353,7 @@ export default function RecordingInvestigation({
   function clearIncident(dismissed = false) {
     userDismissedIncident.current = dismissed;
     focusedIncident.current = null;
-    setIncidentPlotHints([]);
+    setIncidentPlotHints(NO_PLOT_HINTS);
     setIncidentId("");
     setIncident(null);
     setMemberOffset(0);
@@ -365,7 +368,7 @@ export default function RecordingInvestigation({
       return;
     }
     focusedIncident.current = null;
-    setIncidentPlotHints([]);
+    setIncidentPlotHints(NO_PLOT_HINTS);
     setError("");
     setCaseId("");
     setIncident(null);
@@ -459,30 +462,42 @@ export default function RecordingInvestigation({
       analysis_id: detail.analysis_id,
       member_offset: memberOffset,
     });
+    const identity = `${detail.analysis_id}:${incidentId}`;
+    // If the incident never opened, drop the selection so the signals effect
+    // loads the current window again and clicking the incident retries.
+    // A failed warnings page keeps the incident that is already open.
+    const abandon = (message) => {
+      setError(message);
+      if (focusedIncident.current !== identity) setIncidentId("");
+    };
     get(
       `${apiUrl}/api/investigations/${encodeURIComponent(selected)}/incidents/${encodeURIComponent(incidentId)}?${query}`,
       controller.signal,
     )
       .then((body) => {
+        if (controller.signal.aborted) return;
         if (
-          controller.signal.aborted ||
           body.analysis_id !== detail.analysis_id ||
           body.incident_id !== incidentId
-        )
+        ) {
+          abandon("Analysis changed; refresh the recording");
           return;
+        }
         setIncident(body);
-        const identity = `${detail.analysis_id}:${incidentId}`;
         // Warning pages change the explanation, not the selected time or plots.
         if (focusedIncident.current !== identity) {
           focusedIncident.current = identity;
-          setIncidentPlotHints(body.plot_hints || []);
+          // The outgoing plots stay up while the incident loads, but never
+          // render them against the new incident's window and cursor.
+          setData(null);
+          setIncidentPlotHints(body.plot_hints || NO_PLOT_HINTS);
           setWindow([body.display_start_s, body.display_end_s]);
           setDraft([body.display_start_s, body.display_end_s]);
           setCursor(body.focus_s);
         }
       })
       .catch((reason) => {
-        if (!controller.signal.aborted) setError(reason.message);
+        if (!controller.signal.aborted) abandon(reason.message);
       });
     return () => controller.abort();
   }, [incidentId, memberOffset, detail, selected, apiUrl]);
@@ -492,8 +507,18 @@ export default function RecordingInvestigation({
     : "";
 
   useEffect(() => {
+    if (!detail || detail.dataset_id !== selected || !window) {
+      setData(null);
+      return;
+    }
+    // A newly selected incident replaces the window once its detail loads.
+    // Keep the current plots on screen until then instead of refetching them.
+    if (
+      incidentId &&
+      focusedIncident.current !== `${detail.analysis_id}:${incidentId}`
+    )
+      return;
     setData(null);
-    if (!detail || detail.dataset_id !== selected || !window) return;
     const controller = new AbortController();
     const [targetTopic, targetField] = targetSignalKey
       ? targetSignalKey.split("\0")
@@ -578,6 +603,7 @@ export default function RecordingInvestigation({
     selected,
     apiUrl,
     caseId,
+    incidentId,
     incidentPlotHints,
     targetSignalKey,
   ]);
