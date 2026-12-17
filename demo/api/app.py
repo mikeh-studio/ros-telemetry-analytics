@@ -17,6 +17,7 @@ import polars as pl
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.datastructures import MutableHeaders
@@ -61,6 +62,10 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ),
 )
 DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
+PUBLIC_DEMO_HIDDEN_PATHS = DOCS_PATHS | {"/openapi.json"}
+GZIP_MINIMUM_BYTES = 1024
+IMMUTABLE_ASSET_CACHE = "public, max-age=31536000, immutable"
+STATIC_FILE_CACHE = "public, max-age=3600"
 DOCS_CSP = (
     "default-src 'self'; img-src 'self' data: https://fastapi.tiangolo.com; "
     "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
@@ -294,8 +299,17 @@ class SecurityHeadersMiddleware:
             return
 
         path = scope.get("path")
+        if path in PUBLIC_DEMO_HIDDEN_PATHS and public_demo_mode():
+            # Interactive API docs load third-party scripts; keep them off the hosted demo.
+            response = JSONResponse({"detail": "Not Found"}, status_code=404)
+            await response(scope, receive, self._send_with_headers(send, None))
+            return
         csp_override = DOCS_CSP if path in DOCS_PATHS else None
 
+        await self.app(scope, receive, self._send_with_headers(send, csp_override))
+
+    @staticmethod
+    def _send_with_headers(send: Any, csp_override: str | None) -> Any:
         async def send_with_headers(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
                 headers = MutableHeaders(scope=message)
@@ -306,10 +320,12 @@ class SecurityHeadersMiddleware:
                         headers.setdefault(name, value)
             await send(message)
 
-        await self.app(scope, receive, send_with_headers)
+        return send_with_headers
 
 
 app = FastAPI(title="ROS Workbench API", lifespan=lifespan)
+# Server-sent events (text/event-stream) are excluded from compression by default.
+app.add_middleware(GZipMiddleware, minimum_size=GZIP_MINIMUM_BYTES)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -1282,8 +1298,12 @@ def mount_static_ui(target_app: FastAPI, static_dir: Path | None = None) -> bool
         if full_path:
             candidate = (directory / full_path).resolve()
             if candidate.is_relative_to(directory) and candidate.is_file():
-                return FileResponse(candidate)
-        return FileResponse(index_file)
+                # Vite fingerprints everything under assets/, so those never change in place.
+                fingerprinted = candidate.is_relative_to(directory / "assets")
+                cache = IMMUTABLE_ASSET_CACHE if fingerprinted else STATIC_FILE_CACHE
+                return FileResponse(candidate, headers={"Cache-Control": cache})
+        # The SPA shell names the current asset hashes, so always revalidate it.
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
     return True
 

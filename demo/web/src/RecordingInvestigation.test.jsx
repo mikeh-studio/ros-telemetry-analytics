@@ -416,6 +416,27 @@ it("preserves incident, cursor, draft and signal across warning pages and tab sw
   expect(intervalRequests()).toBe(before);
 });
 
+it("does not refetch the outgoing window while the first incident loads", async () => {
+  const { fetch } = mockPagedRecording();
+  render(<RecordingInvestigation apiUrl="" active datasetId="a" />);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveAttribute("max", "4"),
+  );
+  const windows = fetch.mock.calls
+    .map(([url]) => url)
+    .filter((url) => url.includes("/interval?"))
+    .map((url) => {
+      const query = new URL(url, "http://test").searchParams;
+      return `${query.get("start_s")}-${query.get("end_s")}`;
+    });
+  // One request for the full recording before the incident is chosen, then
+  // the incident window (unfiltered plus its plot hint) and nothing else.
+  expect(windows.filter((w) => w === "0-10")).toHaveLength(1);
+  expect(windows.filter((w) => w === "0-4")).toHaveLength(2);
+});
+
 it("resets retained context when the analysis changes while away", async () => {
   const { m } = mockPagedRecording();
   const { rerender } = render(

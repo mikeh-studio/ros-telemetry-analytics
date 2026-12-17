@@ -1471,3 +1471,100 @@ def test_prepared_catalog_resolves_specs_once_across_multiple_local_bags(
     assert len(records) == 3
     assert len(specs) == 3
     assert resolve_calls == 1
+
+
+def _asgi_get(
+    target_app: FastAPI, path: str, headers: dict[str, str] | None = None
+) -> tuple[int, dict[str, str], bytes]:
+    async def call() -> list[dict]:
+        messages: list[dict] = []
+        received = False
+        disconnected = asyncio.Event()
+
+        async def receive():
+            nonlocal received
+            if not received:
+                received = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            messages.append(message)
+
+        await target_app(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": [
+                    (key.lower().encode("latin1"), value.encode("latin1"))
+                    for key, value in (headers or {}).items()
+                ],
+                "client": ("test", 123),
+                "server": ("test", 80),
+                "root_path": "",
+            },
+            receive,
+            send,
+        )
+        return messages
+
+    messages = asyncio.run(call())
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    response_headers = {
+        key.decode("latin1").lower(): value.decode("latin1")
+        for key, value in start.get("headers", [])
+    }
+    body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+    return start["status"], response_headers, body
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"])
+def test_public_demo_hides_interactive_api_docs(monkeypatch, path) -> None:
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "1")
+    status, headers, _ = _asgi_get(app, path)
+    assert status == 404
+    assert "script-src 'self';" in headers["content-security-policy"]
+    assert headers["x-frame-options"] == "DENY"
+
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "0")
+    status, _, _ = _asgi_get(app, path)
+    assert status == 200
+
+
+def test_api_compresses_large_json_when_client_accepts_gzip(monkeypatch) -> None:
+    import gzip
+
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "0")
+    status, headers, body = _asgi_get(app, "/openapi.json", {"Accept-Encoding": "gzip"})
+    assert status == 200
+    assert headers["content-encoding"] == "gzip"
+    assert json.loads(gzip.decompress(body))["info"]["title"] == "ROS Workbench API"
+
+    status, headers, body = _asgi_get(app, "/openapi.json")
+    assert "content-encoding" not in headers
+    assert json.loads(body)["info"]["title"] == "ROS Workbench API"
+
+
+def test_static_ui_marks_fingerprinted_assets_immutable_and_revalidates_shell(tmp_path) -> None:
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html><body>Workbench UI</body></html>", encoding="utf-8")
+    (dist / "assets" / "index-abc123.js").write_text("console.log('ok');", encoding="utf-8")
+    (dist / "favicon.svg").write_text("<svg/>", encoding="utf-8")
+    test_app = FastAPI()
+    assert api_module.mount_static_ui(test_app, dist) is True
+
+    _, asset_headers, _ = _asgi_get(test_app, "/assets/index-abc123.js")
+    assert asset_headers["cache-control"] == "public, max-age=31536000, immutable"
+    _, favicon_headers, _ = _asgi_get(test_app, "/favicon.svg")
+    assert favicon_headers["cache-control"] == "public, max-age=3600"
+    for shell_path in ("/", "/recordings/deep-link", "/assets/missing.js"):
+        _, shell_headers, body = _asgi_get(test_app, shell_path)
+        assert shell_headers["cache-control"] == "no-cache"
+        assert b"Workbench UI" in body

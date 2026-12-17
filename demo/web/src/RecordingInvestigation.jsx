@@ -310,6 +310,9 @@ function Preview({ item, incident, isClosest = false, onSelectTime }) {
   );
 }
 
+// Shared empty value so clearing hints does not change effect dependencies.
+const NO_PLOT_HINTS = [];
+
 export default function RecordingInvestigation({
   apiUrl,
   active,
@@ -341,7 +344,7 @@ export default function RecordingInvestigation({
   const [incident, setIncident] = useState(null);
   const [memberOffset, setMemberOffset] = useState(0);
   const [evidenceTarget, setEvidenceTarget] = useState(null);
-  const [incidentPlotHints, setIncidentPlotHints] = useState([]);
+  const [incidentPlotHints, setIncidentPlotHints] = useState(NO_PLOT_HINTS);
   const loadedAnalysis = useRef(null);
   const focusedIncident = useRef(null);
   const userDismissedIncident = useRef(false);
@@ -350,7 +353,7 @@ export default function RecordingInvestigation({
   function clearIncident(dismissed = false) {
     userDismissedIncident.current = dismissed;
     focusedIncident.current = null;
-    setIncidentPlotHints([]);
+    setIncidentPlotHints(NO_PLOT_HINTS);
     setIncidentId("");
     setIncident(null);
     setMemberOffset(0);
@@ -365,7 +368,7 @@ export default function RecordingInvestigation({
       return;
     }
     focusedIncident.current = null;
-    setIncidentPlotHints([]);
+    setIncidentPlotHints(NO_PLOT_HINTS);
     setError("");
     setCaseId("");
     setIncident(null);
@@ -475,7 +478,7 @@ export default function RecordingInvestigation({
         // Warning pages change the explanation, not the selected time or plots.
         if (focusedIncident.current !== identity) {
           focusedIncident.current = identity;
-          setIncidentPlotHints(body.plot_hints || []);
+          setIncidentPlotHints(body.plot_hints || NO_PLOT_HINTS);
           setWindow([body.display_start_s, body.display_end_s]);
           setDraft([body.display_start_s, body.display_end_s]);
           setCursor(body.focus_s);
@@ -494,6 +497,13 @@ export default function RecordingInvestigation({
   useEffect(() => {
     setData(null);
     if (!detail || detail.dataset_id !== selected || !window) return;
+    // A newly selected incident replaces the window once its detail loads;
+    // fetching the outgoing window now would only be thrown away.
+    if (
+      incidentId &&
+      focusedIncident.current !== `${detail.analysis_id}:${incidentId}`
+    )
+      return;
     const controller = new AbortController();
     const [targetTopic, targetField] = targetSignalKey
       ? targetSignalKey.split("\0")
@@ -578,6 +588,7 @@ export default function RecordingInvestigation({
     selected,
     apiUrl,
     caseId,
+    incidentId,
     incidentPlotHints,
     targetSignalKey,
   ]);
