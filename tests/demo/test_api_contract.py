@@ -1629,3 +1629,32 @@ def test_gzip_leaves_binary_clip_downloads_uncompressed() -> None:
     _, headers, _ = _asgi_get(test_app, "/json", {"Accept-Encoding": "gzip"})
     assert headers["content-encoding"] == "gzip"
     assert "Accept-Encoding" in headers["vary"]
+
+
+def test_analytics_csp_only_for_hosted_public_shell(tmp_path, monkeypatch) -> None:
+    (tmp_path / "index.html").write_text("Workbench", encoding="utf-8")
+    (tmp_path / "main.js").write_text("/* js */", encoding="utf-8")
+    test_app = FastAPI()
+    test_app.add_middleware(api_module.SecurityHeadersMiddleware)
+    assert api_module.mount_static_ui(test_app, tmp_path)
+
+    def policy(path, host="ros.mikeyh.com"):
+        _, headers, _ = _asgi_get(test_app, path, {"host": host})
+        return headers["content-security-policy"]
+
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "0")
+    strict = policy("/")
+    assert "google" not in strict
+    monkeypatch.setenv("WORKBENCH_PUBLIC_DEMO", "1")
+    for path in ("/", "/index.html", "/recordings/deep-link"):
+        csp = policy(path)
+        assert "script-src 'self' https://www.googletagmanager.com;" in csp
+        assert (
+            "connect-src 'self' https://www.googletagmanager.com https://*.google-analytics.com;"
+            in csp
+        )
+        assert "frame-ancestors 'none'" in csp
+    assert policy("/", "localhost") == strict
+    assert policy("/", "preview.run.app") == strict
+    assert policy("/main.js") == strict
+    assert policy("/api/unknown") == strict

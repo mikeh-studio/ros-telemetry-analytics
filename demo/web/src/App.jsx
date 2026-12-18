@@ -6,6 +6,7 @@ import DatasetContext, {
   AnalysisUnavailable,
 } from "./DatasetContext";
 import WorkbenchShell from "./WorkbenchShell";
+import { startAnalytics } from "./analytics";
 import UploadRecordingDialog from "./UploadRecordingDialog";
 import TelemetryView from "./TelemetryView";
 import LocalizationInvestigation from "./LocalizationInvestigation";
@@ -23,6 +24,9 @@ export default function App() {
   const state = useWorkbenchState({
     onUploaded: () => onUploadedRef.current?.(),
   });
+  useEffect(() => {
+    if (state.readiness.public_demo) startAnalytics();
+  }, [state.readiness.public_demo]);
   const offlineLike = state.isOffline || state.isPublicDemo;
   const [activeView, setActiveView] = useWorkspaceView(
     offlineLike,

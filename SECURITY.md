@@ -44,3 +44,6 @@ and build the single-container image from `Dockerfile.hosted`:
   user (UID `10001`), disables cross-origin CORS by default when `WEB_ORIGIN` is unset,
   and attaches `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
   `Permissions-Policy`, and `Content-Security-Policy` headers on every response.
+- **Analytics**. Only the public demo at `https://ros.mikeyh.com` loads the Google
+  tag for the personal site's GA4 stream. The initial page location excludes query
+  strings and fragments. Local instances and other hosts keep the default policy.
