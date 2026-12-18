@@ -1060,3 +1060,478 @@ it("clamps zero-duration recordings to positive end_s, avoids refetching on orig
   });
   fireEvent.lostPointerCapture(plotSvg, { pointerId: 1 });
 });
+
+it("honors navigationTarget incidentId without letting auto-first-incident overwrite it and calls onNavigationHandled", async () => {
+  const m = {
+    ...metadata("a"),
+    origin_ns: "1000000000000000000",
+    incident_count: 2,
+  };
+  const inc1 = {
+    incident_id: "inc_1",
+    title: "First incident",
+    topics: ["/a"],
+    start_s: 1,
+    end_s: 2,
+    member_count: 1,
+    explanation_status: "supported",
+  };
+  const inc2 = {
+    incident_id: "inc_2",
+    title: "Second deep-linked incident",
+    topics: ["/a"],
+    start_s: 6,
+    end_s: 7,
+    member_count: 2,
+    explanation_status: "supported",
+  };
+  const detailFor = (entry, text, ds, de, focus) => ({
+    ...entry,
+    analysis_id: m.analysis_id,
+    display_start_s: ds,
+    display_end_s: de,
+    focus_s: focus,
+    plot_hints: [{ topic: "/a", field: "mean_intensity" }],
+    observations: [{ rule_id: "obs", text, evidence_refs: [] }],
+    evidence: [],
+    possibilities: [],
+    limits: [],
+    next_checks: [],
+    member_events: [],
+    member_offset: 0,
+  });
+
+  const fetch = vi.fn(async (url) => {
+    if (url.endsWith("/preparation")) return response({ status: "idle" });
+    if (url.includes("/incidents/inc_1?"))
+      return response(detailFor(inc1, "First incident detail", 0, 3, 1));
+    if (url.includes("/incidents/inc_2?"))
+      return response(detailFor(inc2, "Second incident detail", 5, 8, 6));
+    if (url.includes("/incidents?"))
+      return response({
+        analysis_id: m.analysis_id,
+        total_count: 2,
+        incidents: [inc1, inc2],
+      });
+    if (url.includes("/interval?")) return response(interval("a"));
+    return response(m);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  const onNavigationHandled = vi.fn();
+  render(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      navigationTarget={{ token: 1, datasetId: "a", incidentId: "inc_2" }}
+      onNavigationHandled={onNavigationHandled}
+    />,
+  );
+
+  expect(await screen.findByText("Second incident detail")).toBeInTheDocument();
+  expect(screen.queryByText("First incident detail")).not.toBeInTheDocument();
+  expect(onNavigationHandled).toHaveBeenCalledWith(1);
+  expect(
+    screen.getByRole("slider", { name: "Recorded time cursor" }),
+  ).toHaveAttribute("min", "5");
+  expect(
+    screen.getByRole("slider", { name: "Recorded time cursor" }),
+  ).toHaveAttribute("max", "8");
+  expect(
+    fetch.mock.calls.some(([url]) => url.includes("/incidents/inc_1?")),
+  ).toBe(false);
+});
+
+it("loads a deep-linked incident beyond page 1 of the paginated incident list", async () => {
+  const m = {
+    ...metadata("a"),
+    duration_s: 30,
+    incident_count: 25,
+  };
+  const inc1 = {
+    incident_id: "inc_1",
+    title: "Page 1 incident",
+    topics: ["/a"],
+    start_s: 1,
+    end_s: 2,
+    member_count: 1,
+    explanation_status: "supported",
+  };
+  const incPage2 = {
+    incident_id: "inc_page2",
+    analysis_id: m.analysis_id,
+    title: "Page 2 deep-linked incident",
+    topics: ["/a"],
+    start_s: 18,
+    end_s: 20,
+    display_start_s: 16,
+    display_end_s: 22,
+    focus_s: 18,
+    member_count: 1,
+    explanation_status: "supported",
+    plot_hints: [{ topic: "/a", field: "mean_intensity" }],
+    observations: [
+      { rule_id: "obs2", text: "Page 2 incident detail", evidence_refs: [] },
+    ],
+    evidence: [],
+    possibilities: [],
+    limits: [],
+    next_checks: [],
+    member_events: [],
+    member_offset: 0,
+  };
+
+  const fetch = vi.fn(async (url) => {
+    if (url.endsWith("/preparation")) return response({ status: "idle" });
+    if (url.includes("/incidents/inc_page2?")) return response(incPage2);
+    if (url.includes("/incidents?"))
+      return response({
+        analysis_id: m.analysis_id,
+        total_count: 25,
+        returned_count: 1,
+        next_offset: 20,
+        incidents: [inc1],
+      });
+    if (url.includes("/interval?")) return response(interval("a"));
+    return response(m);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  const onNavigationHandled = vi.fn();
+  render(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      navigationTarget={{ token: 9, datasetId: "a", incidentId: "inc_page2" }}
+      onNavigationHandled={onNavigationHandled}
+    />,
+  );
+
+  expect(await screen.findByText("Page 2 incident detail")).toBeInTheDocument();
+  expect(onNavigationHandled).toHaveBeenCalledWith(9);
+  expect(
+    fetch.mock.calls.some(([url]) => url.includes("/incidents/inc_1?")),
+  ).toBe(false);
+});
+
+it("shows non-blocking notice on re-analyzed navigationTarget and falls back to startS/endS", async () => {
+  const m = {
+    ...metadata("a"),
+    duration_s: 20,
+    incident_count: 1,
+  };
+  const inc1 = {
+    incident_id: "inc_1",
+    title: "First incident",
+    topics: ["/a"],
+    start_s: 1,
+    end_s: 2,
+    member_count: 1,
+    explanation_status: "supported",
+  };
+  const fetch = vi.fn(async (url) => {
+    if (url.endsWith("/preparation")) return response({ status: "idle" });
+    if (url.includes("/incidents?"))
+      return response({
+        analysis_id: m.analysis_id,
+        total_count: 1,
+        incidents: [inc1],
+      });
+    if (url.includes("/interval?")) return response(interval("a"));
+    return response(m);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  const onNavigationHandled = vi.fn();
+  render(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      navigationTarget={{
+        token: 7,
+        datasetId: "a",
+        analysisId: "b".repeat(32),
+        incidentId: "old_inc",
+        startS: 10,
+        endS: 12,
+      }}
+      onNavigationHandled={onNavigationHandled}
+    />,
+  );
+
+  expect(
+    await screen.findByText(/re-analyzed since the link was created/i),
+  ).toBeVisible();
+  expect(onNavigationHandled).toHaveBeenCalledWith(7);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveValue("10"),
+  );
+  // Auto-first-incident must not have selected inc_1 over the jumped window.
+  expect(
+    fetch.mock.calls.some(([url]) => url.includes("/incidents/inc_1?")),
+  ).toBe(false);
+});
+
+it("lazy-loads TfQosPanel on expand and jumps timeline window and cursor from a TF coverage gap", async () => {
+  const m = {
+    ...metadata("a"),
+    duration_s: 30,
+    qos_applicability: "not_applicable",
+    tf_qos_summary: {
+      tf_frame_count: 2,
+      tf_edge_count: 1,
+      tf_component_count: 1,
+      tf_warning_count: 1,
+      qos_warning_count: 0,
+      clock_warning_count: 0,
+      total_warning_count: 1,
+    },
+  };
+  const auditPayload = {
+    schema_version: 1,
+    audit_schema_version: 1,
+    dataset_id: "a",
+    analysis_id: m.analysis_id,
+    bag_id: "bag_a",
+    source_format: "rosbag1",
+    tf_graph: {
+      available: true,
+      nodes: [
+        {
+          frame_id: "odom",
+          is_root: true,
+          component_id: 0,
+          in_degree: 0,
+          out_degree: 1,
+        },
+        {
+          frame_id: "base_link",
+          is_root: false,
+          component_id: 0,
+          in_degree: 1,
+          out_degree: 0,
+        },
+      ],
+      edges: [
+        {
+          parent_frame: "odom",
+          child_frame: "base_link",
+          kind: "dynamic",
+          topics: ["/tf"],
+          message_types: ["tf2_msgs/msg/TFMessage"],
+          sample_count: 100,
+          rate_hz: 20,
+          p95_gap_ms: 52,
+          max_gap_ms: 1700,
+          header_skew_p95_ms: 2.1,
+          coverage_gap_count: 1,
+          coverage_gaps: [{ start_s: 12.4, end_s: 14.1, gap_ms: 1700 }],
+          has_parent_conflict: false,
+        },
+      ],
+      roots: ["odom"],
+      component_count: 1,
+      cycle_count: 0,
+      parent_conflicts: [],
+      reference_transform_topics: [],
+      static_edge_count: 0,
+      dynamic_edge_count: 1,
+    },
+    qos_audit: {
+      applicability: "not_applicable",
+      summary_label: "ROS 1 bag",
+      topics: [],
+    },
+    clock_audit: {
+      has_clock_topic: false,
+      clock_topic: null,
+      sample_count: 0,
+      epoch_count: 0,
+      backward_jump_count: 0,
+      rate_hz: null,
+      mixed_header_stamp_topics: [],
+    },
+    findings: [],
+    summary: m.tf_qos_summary,
+  };
+
+  const fetch = vi.fn(async (url) => {
+    if (url.endsWith("/preparation")) return response({ status: "idle" });
+    if (url.includes("/tf-qos?")) return response(auditPayload);
+    if (url.includes("/interval?"))
+      return response({
+        ...interval("a"),
+        series: [
+          ...interval("a").series,
+          {
+            topic: "/tf",
+            domain: "timing",
+            field: "inter_message_gap_ms",
+            frame: "",
+            unit: "ms",
+            points: [{ t: 13, min: 20, max: 1700, value: 50, count: 10 }],
+          },
+        ],
+      });
+    return response(m);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  render(<RecordingInvestigation apiUrl="" active datasetId="a" />);
+
+  // Collapsed header displays summary pills before /tf-qos is fetched.
+  const toggleBtn = await screen.findByRole("button", {
+    name: /TF tree, ROS 2 QoS & \/clock audit/i,
+  });
+  expect(toggleBtn).toHaveTextContent("2 frames · 1 edges");
+  expect(toggleBtn).toHaveTextContent("ROS 1 · DDS QoS not applicable");
+  expect(fetch.mock.calls.some(([url]) => url.includes("/tf-qos"))).toBe(false);
+
+  // Expand to lazy-fetch /tf-qos, inspect edge, and jump to coverage gap.
+  fireEvent.click(toggleBtn);
+  const edgeBtn = await screen.findByRole("button", {
+    name: /Inspect TF edge odom to base_link/,
+  });
+  fireEvent.click(edgeBtn);
+  fireEvent.click(
+    screen.getByRole("button", { name: /Jump to 12\.40s – 14\.10s/ }),
+  );
+
+  await waitFor(() =>
+    expect(
+      screen.getByRole("slider", { name: "Recorded time cursor" }),
+    ).toHaveValue("12.4"),
+  );
+  // Signal 1 selects the jumped /tf topic because it exists in plotted series.
+  expect(screen.getByLabelText("Signal 1")).toHaveValue("1");
+});
+
+it("handles cold-load deep links when navigationTarget.datasetId is null and clears evidenceTarget/memberOffset on re-jump", async () => {
+  const m = {
+    ...metadata("a"),
+    origin_ns: "1000000000000000000",
+    duration_s: 20,
+    incident_count: 2,
+  };
+  const inc1 = {
+    incident_id: "inc_1",
+    title: "First incident",
+    topics: ["/a"],
+    start_s: 1,
+    end_s: 2,
+    member_count: 1,
+    explanation_status: "supported",
+  };
+  const inc2 = {
+    incident_id: "inc_2",
+    title: "Second incident",
+    topics: ["/a"],
+    start_s: 6,
+    end_s: 7,
+    member_count: 51,
+    explanation_status: "supported",
+  };
+  const detailForInc2 = (offset = 0) => ({
+    ...inc2,
+    analysis_id: m.analysis_id,
+    display_start_s: 5,
+    display_end_s: 8,
+    focus_s: 6,
+    plot_hints: [{ topic: "/a", field: "mean_intensity" }],
+    observations: [
+      {
+        rule_id: "obs2",
+        text: "Cold-load null datasetId incident detail",
+        evidence_refs: ["ev-2"],
+      },
+    ],
+    evidence: [
+      {
+        id: "ev-2",
+        topic: "/a",
+        field: "mean_intensity",
+        start_timestamp_ns: "1000000006000000000",
+        parameters: {},
+      },
+    ],
+    possibilities: [],
+    limits: [],
+    next_checks: [],
+    member_events: [],
+    member_offset: offset,
+    next_member_offset: offset === 0 ? 50 : null,
+  });
+
+  const fetch = vi.fn(async (url) => {
+    if (url.endsWith("/preparation")) return response({ status: "idle" });
+    if (url.includes("/incidents/inc_2?")) {
+      const offset = Number(
+        new URL(url, "http://test").searchParams.get("member_offset") || 0,
+      );
+      return response(detailForInc2(offset));
+    }
+    if (url.includes("/incidents?"))
+      return response({
+        analysis_id: m.analysis_id,
+        total_count: 2,
+        incidents: [inc1, inc2],
+      });
+    if (url.includes("/interval?")) return response(interval("a"));
+    return response(m);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  const onNavigationHandled = vi.fn();
+  const { rerender } = render(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      navigationTarget={{ token: 1, datasetId: null, incidentId: "inc_2" }}
+      onNavigationHandled={onNavigationHandled}
+    />,
+  );
+
+  expect(
+    await screen.findByText("Cold-load null datasetId incident detail"),
+  ).toBeInTheDocument();
+  expect(onNavigationHandled).toHaveBeenCalledWith(1);
+  expect(
+    fetch.mock.calls.some(([url]) => url.includes("/incidents/inc_1?")),
+  ).toBe(false);
+
+  // Inspect a specific evidence signal and paginate warnings on inc_2.
+  fireEvent.click(screen.getByRole("button", { name: /Inspect \/a/ }));
+  expect(screen.getByText(/Inspecting \/a/i)).toBeVisible();
+  fireEvent.click(screen.getByText("Original warnings · 51"));
+  fireEvent.click(screen.getByRole("button", { name: "Next warnings" }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Previous warnings" }),
+    ).toBeEnabled(),
+  );
+
+  // Re-jump to the already-selected incident with a new navigation token -> clears evidenceTarget & resets memberOffset to 0.
+  rerender(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      navigationTarget={{ token: 2, datasetId: "a", incidentId: "inc_2" }}
+      onNavigationHandled={onNavigationHandled}
+    />,
+  );
+
+  await waitFor(() => {
+    expect(onNavigationHandled).toHaveBeenCalledWith(2);
+    expect(screen.queryByText(/Inspecting \/a/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Previous warnings" }),
+    ).toBeDisabled();
+  });
+});

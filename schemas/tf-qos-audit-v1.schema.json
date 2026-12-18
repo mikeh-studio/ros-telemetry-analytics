@@ -1,0 +1,264 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ROS Workbench TF Tree and ROS 2 QoS/Clock Audit v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "audit_schema_version",
+    "dataset_id",
+    "analysis_id",
+    "bag_id",
+    "source_format",
+    "tf_graph",
+    "qos_audit",
+    "clock_audit",
+    "findings",
+    "summary"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "audit_schema_version": { "const": 1 },
+    "dataset_id": { "type": "string", "minLength": 1 },
+    "analysis_id": { "type": "string", "minLength": 1 },
+    "bag_id": { "type": "string", "minLength": 1 },
+    "source_format": { "type": "string", "minLength": 1 },
+    "tf_graph": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "available",
+        "nodes",
+        "edges",
+        "roots",
+        "component_count",
+        "cycle_count",
+        "parent_conflicts",
+        "reference_transform_topics",
+        "static_edge_count",
+        "dynamic_edge_count"
+      ],
+      "properties": {
+        "available": { "type": "boolean" },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["frame_id", "is_root", "component_id", "in_degree", "out_degree"],
+            "properties": {
+              "frame_id": { "type": "string" },
+              "is_root": { "type": "boolean" },
+              "component_id": { "type": "integer", "minimum": 0 },
+              "in_degree": { "type": "integer", "minimum": 0 },
+              "out_degree": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "parent_frame",
+              "child_frame",
+              "kind",
+              "topics",
+              "message_types",
+              "sample_count",
+              "rate_hz",
+              "p95_gap_ms",
+              "max_gap_ms",
+              "header_skew_p95_ms",
+              "coverage_gap_count",
+              "coverage_gaps",
+              "has_parent_conflict"
+            ],
+            "properties": {
+              "parent_frame": { "type": "string" },
+              "child_frame": { "type": "string" },
+              "kind": { "enum": ["static", "dynamic"] },
+              "topics": { "type": "array", "items": { "type": "string" } },
+              "message_types": { "type": "array", "items": { "type": "string" } },
+              "sample_count": { "type": "integer", "minimum": 0 },
+              "rate_hz": { "type": ["number", "null"] },
+              "p95_gap_ms": { "type": ["number", "null"] },
+              "max_gap_ms": { "type": ["number", "null"] },
+              "header_skew_p95_ms": { "type": ["number", "null"] },
+              "coverage_gap_count": { "type": "integer", "minimum": 0 },
+              "coverage_gaps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["start_s", "end_s", "gap_ms"],
+                  "properties": {
+                    "start_s": { "type": "number" },
+                    "end_s": { "type": "number" },
+                    "gap_ms": { "type": "number" }
+                  }
+                }
+              },
+              "has_parent_conflict": { "type": "boolean" }
+            }
+          }
+        },
+        "roots": { "type": "array", "items": { "type": "string" } },
+        "component_count": { "type": "integer", "minimum": 0 },
+        "cycle_count": { "type": "integer", "minimum": 0 },
+        "parent_conflicts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["child_frame", "parents", "temporally_overlapping", "first_s", "last_s"],
+            "properties": {
+              "child_frame": { "type": "string" },
+              "parents": { "type": "array", "items": { "type": "string" } },
+              "temporally_overlapping": { "type": "boolean" },
+              "first_s": { "type": "number" },
+              "last_s": { "type": "number" }
+            }
+          }
+        },
+        "reference_transform_topics": { "type": "array", "items": { "type": "string" } },
+        "static_edge_count": { "type": "integer", "minimum": 0 },
+        "dynamic_edge_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "qos_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["applicability", "summary_label", "topics"],
+      "properties": {
+        "applicability": { "enum": ["applicable", "not_applicable", "unknown"] },
+        "summary_label": { "type": "string" },
+        "topics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "topic",
+              "message_types",
+              "connection_count",
+              "qos_parse_status",
+              "profiles",
+              "latching",
+              "warning_count"
+            ],
+            "properties": {
+              "topic": { "type": "string" },
+              "message_types": { "type": "array", "items": { "type": "string" } },
+              "connection_count": { "type": "integer", "minimum": 0 },
+              "qos_parse_status": {
+                "enum": ["parsed", "empty", "not_applicable", "unknown", "parse_error", "mixed"]
+              },
+              "profiles": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["reliability", "durability", "history", "depth", "liveliness"],
+                  "properties": {
+                    "reliability": { "type": "string" },
+                    "durability": { "type": "string" },
+                    "history": { "type": "string" },
+                    "depth": { "type": ["integer", "null"] },
+                    "liveliness": { "type": "string" }
+                  }
+                }
+              },
+              "latching": { "type": ["boolean", "null"] },
+              "warning_count": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "clock_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "has_clock_topic",
+        "clock_topic",
+        "sample_count",
+        "epoch_count",
+        "backward_jump_count",
+        "rate_hz",
+        "mixed_header_stamp_topics"
+      ],
+      "properties": {
+        "has_clock_topic": { "type": "boolean" },
+        "clock_topic": { "type": ["string", "null"] },
+        "sample_count": { "type": "integer", "minimum": 0 },
+        "epoch_count": { "type": "integer", "minimum": 0 },
+        "backward_jump_count": { "type": "integer", "minimum": 0 },
+        "rate_hz": { "type": ["number", "null"] },
+        "mixed_header_stamp_topics": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "rule_id",
+          "category",
+          "severity",
+          "applicability",
+          "evidence_status",
+          "topic",
+          "title",
+          "detail",
+          "observed_policy",
+          "expected_policy",
+          "limitations",
+          "recommended_check",
+          "start_s",
+          "end_s"
+        ],
+        "properties": {
+          "rule_id": { "type": "string" },
+          "category": { "enum": ["tf", "qos", "clock"] },
+          "severity": { "enum": ["info", "warn", "error"] },
+          "applicability": { "enum": ["applicable", "not_applicable", "unknown"] },
+          "evidence_status": { "enum": ["observed", "partial", "unknown"] },
+          "topic": { "type": ["string", "null"] },
+          "title": { "type": "string" },
+          "detail": { "type": "string" },
+          "observed_policy": { "type": ["string", "null"] },
+          "expected_policy": { "type": ["string", "null"] },
+          "limitations": { "type": "string" },
+          "recommended_check": { "type": "string" },
+          "start_s": { "type": ["number", "null"] },
+          "end_s": { "type": ["number", "null"] }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tf_frame_count",
+        "tf_edge_count",
+        "tf_component_count",
+        "tf_warning_count",
+        "qos_warning_count",
+        "clock_warning_count",
+        "total_warning_count"
+      ],
+      "properties": {
+        "tf_frame_count": { "type": "integer", "minimum": 0 },
+        "tf_edge_count": { "type": "integer", "minimum": 0 },
+        "tf_component_count": { "type": "integer", "minimum": 0 },
+        "tf_warning_count": { "type": "integer", "minimum": 0 },
+        "qos_warning_count": { "type": "integer", "minimum": 0 },
+        "clock_warning_count": { "type": "integer", "minimum": 0 },
+        "total_warning_count": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

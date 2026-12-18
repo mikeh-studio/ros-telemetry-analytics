@@ -6,13 +6,22 @@ ROS Workbench is an offline-first local interface for ROS bag triage, with an
 optional Kafka/Flink streaming stack for recorded mission replay and live ROS 2
 telemetry.
 
-Select a recording once, then use **Recording**, **Telemetry**, or
+Select a recording once, then use **Recording**, **Corpus**, **Compare**, **Telemetry**, or
 **Localization**:
 
 - **Recording (default in offline mode):** analyze local folders, browser
   uploads, or installed public datasets; inspect deterministic incident
-  explanations, synchronized plots, and source previews; and export bounded
-  `.mcap` incident clips.
+  explanations, synchronized plots, source previews, and the **TF Tree & QoS
+  Audit** panel (frame graph, static vs. dynamic edges, ROS 2 QoS/clock audit);
+  and export bounded `.mcap` incident clips.
+- **Corpus (workspace view):** search and filter across all prepared recordings
+  using a normalized Polars analytical index (free-text search, topic, warning
+  type, severity, and numeric domain metric thresholds) and jump directly to the
+  matching recording incident.
+- **Compare (workspace view):** compare any two prepared recordings side by side
+  for topic rate/gap deltas, semantic incident-group counts and per-minute rates,
+  comparability warnings, and domain metric shifts, with one-click Markdown
+  export for PRs and bug reports.
 - **Telemetry (optional streaming overlay):** replay a selectable recording
   through Kafka and Flink to inspect event-time topic delivery, gaps, and
   checkpoint recovery.

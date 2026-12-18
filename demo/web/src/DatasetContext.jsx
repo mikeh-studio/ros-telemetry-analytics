@@ -9,8 +9,12 @@ const SUPPORTED_RECORDING_STATES = new Set([
   "not_analyzed",
 ]);
 
+export const WORKSPACE_VIEWS = new Set(["corpus", "compare"]);
+
 const VIEW_LABELS = {
   recordings: "Recording",
+  corpus: "Corpus",
+  compare: "Compare",
   localization: "Localization",
   health: "Telemetry",
 };
@@ -27,6 +31,7 @@ export function capability(dataset, view) {
 }
 
 export function datasetSupportsView(dataset, view, offlineMode = false) {
+  if (WORKSPACE_VIEWS.has(view)) return true;
   if (!dataset) return false;
   const state = capability(dataset, view);
   if (state === "loading") return true;

@@ -754,3 +754,394 @@ def test_read_only_and_frozen_bundle_router_behavior(
     assert detail_status == 200
     assert detail_body["dataset_id"] == "frozen_demo"
     assert detail_body["clip_export_available"] is False
+
+
+def test_tier1_compare_search_and_tf_qos_routes(tmp_path: Path, write_serialized_bag):
+    import numpy as np
+    from rosbags.rosbag2 import StoragePlugin
+    from rosbags.typesys import Stores, get_typestore
+
+    types = get_typestore(Stores.ROS2_HUMBLE).types
+
+    def make_image(stamp: int, intensity: int):
+        return types["sensor_msgs/msg/Image"](
+            types["std_msgs/msg/Header"](types["builtin_interfaces/msg/Time"](stamp, 0), "camera"),
+            2,
+            2,
+            "mono8",
+            0,
+            2,
+            np.array([intensity, intensity + 5, intensity + 10, intensity + 20], dtype=np.uint8),
+        )
+
+    bag_a_dir = write_serialized_bag(
+        tmp_path / "run_a_dir",
+        [("/camera/image_raw", make_image(i, 80), i * 1_000_000_000) for i in range(6)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    bag_b_dir = write_serialized_bag(
+        tmp_path / "run_b_dir",
+        [("/camera/image_raw", make_image(i, 5), i * 1_000_000_000) for i in range(6)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    bag_a = next(bag_a_dir.glob("*.mcap"))
+    bag_b = next(bag_b_dir.glob("*.mcap"))
+
+    configs_dir = tmp_path / "configs"
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    default_pipeline = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "ros_telemetry_analytics"
+        / "default_pipeline.yaml"
+    )
+    (configs_dir / "pipeline.yaml").write_text(
+        default_pipeline.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (configs_dir / "investigations.yaml").write_text(
+        json.dumps(
+            {
+                "datasets": {
+                    "run_a": {
+                        "name": "Run A",
+                        "role": "Primary",
+                        "purpose": "Baseline test bag",
+                        "source": "synthetic",
+                        "license": "MIT",
+                        "profile": "configs/pipeline.yaml",
+                        "input": str(bag_a.relative_to(tmp_path)),
+                    },
+                    "run_b": {
+                        "name": "Run B",
+                        "role": "Candidate",
+                        "purpose": "Candidate test bag",
+                        "source": "synthetic",
+                        "license": "MIT",
+                        "profile": "configs/pipeline.yaml",
+                        "input": str(bag_b.relative_to(tmp_path)),
+                    },
+                    "unprepared_run": {
+                        "name": "Unprepared",
+                        "role": "Candidate",
+                        "purpose": "Registered but not yet analyzed",
+                        "source": "synthetic",
+                        "license": "MIT",
+                        "profile": "configs/pipeline.yaml",
+                        "input": str(bag_b.relative_to(tmp_path)),
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    output_dir = tmp_path / "investigations"
+    meta_a = evidence.build_bundle(tmp_path, "run_a", output_dir)
+    meta_b = evidence.build_bundle(tmp_path, "run_b", output_dir)
+
+    # Remove raw bags and verify everything works cleanly in read-only public demo mode.
+    bag_a.unlink()
+    bag_b.unlink()
+
+    app = FastAPI()
+    app.include_router(
+        router(
+            tmp_path,
+            output_dir,
+            read_only=True,
+            allow_frozen_bundle=True,
+        )
+    )
+
+    def request(method: str, path: str, params: dict | None = None):
+        async def call():
+            messages = []
+            received = False
+            disconnected = asyncio.Event()
+
+            async def receive():
+                nonlocal received
+                if not received:
+                    received = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                messages.append(message)
+
+            await app(
+                {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": method,
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode(),
+                    "query_string": urlencode(params or {}).encode(),
+                    "headers": [],
+                    "client": ("test", 123),
+                    "server": ("test", 80),
+                    "root_path": "",
+                },
+                receive,
+                send,
+            )
+            raw = b"".join(m.get("body", b"") for m in messages)
+            headers = dict(messages[0].get("headers", []))
+            return messages[0]["status"], raw, headers
+
+        return asyncio.run(call())
+
+    # 1. Literal /search route works and is not shadowed by /{dataset_id}.
+    status, raw, _ = request("GET", "/api/investigations/search")
+    assert status == 200
+    search_body = json.loads(raw)
+    assert search_body["summary"]["recording_count"] == 2
+    assert {r["dataset_id"] for r in search_body["recordings"]} == {"run_a", "run_b"}
+
+    # Invalid metric op returns 400.
+    bad_status, _, _ = request(
+        "GET",
+        "/api/investigations/search",
+        {"metric": "mean_intensity", "op": "eq", "threshold": 1},
+    )
+    assert bad_status == 400
+
+    # 2. Literal /compare and /compare/markdown routes work and stay strictly path-free.
+    cmp_status, cmp_raw, _ = request(
+        "GET", "/api/investigations/compare", {"baseline": "run_a", "candidate": "run_b"}
+    )
+    assert cmp_status == 200
+    cmp_body = json.loads(cmp_raw)
+    assert cmp_body["schema_version"] == 1
+    assert cmp_body["baseline"]["dataset_id"] == "run_a"
+    assert cmp_body["candidate"]["dataset_id"] == "run_b"
+    assert str(tmp_path) not in cmp_raw.decode("utf-8")
+
+    md_status, md_raw, md_headers = request(
+        "GET", "/api/investigations/compare/markdown", {"baseline": "run_a", "candidate": "run_b"}
+    )
+    assert md_status == 200
+    assert b"text/markdown" in md_headers.get(b"content-type", b"")
+    md_text = md_raw.decode("utf-8")
+    assert "Run A" in md_text and "Run B" in md_text
+    assert str(tmp_path) not in md_text
+
+    # Compare status codes: self -> 422, unknown -> 404, registered unprepared -> 409.
+    assert (
+        request("GET", "/api/investigations/compare", {"baseline": "run_a", "candidate": "run_a"})[
+            0
+        ]
+        == 422
+    )
+    assert (
+        request(
+            "GET",
+            "/api/investigations/compare",
+            {"baseline": "run_a", "candidate": "does_not_exist"},
+        )[0]
+        == 404
+    )
+    assert (
+        request(
+            "GET",
+            "/api/investigations/compare",
+            {"baseline": "run_a", "candidate": "unprepared_run"},
+        )[0]
+        == 409
+    )
+
+    # 3. /{dataset_id}/tf-qos returns v2 tf_qos_audit.json and validates analysis_id.
+    tf_status, tf_raw, _ = request(
+        "GET", "/api/investigations/run_a/tf-qos", {"analysis_id": meta_a["analysis_id"]}
+    )
+    assert tf_status == 200
+    tf_body = json.loads(tf_raw)
+    assert tf_body["dataset_id"] == "run_a"
+    assert tf_body["analysis_id"] == meta_a["analysis_id"]
+    assert tf_body["qos_audit"]["applicability"] in {"applicable", "unknown"}
+    assert (
+        request("GET", "/api/investigations/run_a/tf-qos", {"analysis_id": meta_b["analysis_id"]})[
+            0
+        ]
+        == 409
+    )
+    assert request("GET", "/api/investigations/unknown_ds/tf-qos")[0] == 404
+
+    # 4. Exact compare threshold preservation (no silent round(..., 6) truncation of 1e-7).
+    tiny_status, tiny_raw, _ = request(
+        "GET",
+        "/api/investigations/compare",
+        {"baseline": "run_a", "candidate": "run_b", "gap_increase_ratio": "1e-7"},
+    )
+    assert tiny_status == 200
+    tiny_body = json.loads(tiny_raw)
+    assert tiny_body["thresholds"]["gap_increase_ratio_warn"] == 1e-7
+
+
+def test_corrupt_bundle_errors_return_409_and_never_leak_filesystem_paths(
+    tmp_path: Path, monkeypatch, write_serialized_bag
+):
+    import numpy as np
+    from rosbags.rosbag2 import StoragePlugin
+    from rosbags.typesys import Stores, get_typestore
+
+    types = get_typestore(Stores.ROS2_HUMBLE).types
+
+    def make_image(stamp: int, intensity: int):
+        return types["sensor_msgs/msg/Image"](
+            types["std_msgs/msg/Header"](types["builtin_interfaces/msg/Time"](stamp, 0), "camera"),
+            2,
+            2,
+            "mono8",
+            0,
+            2,
+            np.array([intensity, intensity + 5, intensity + 10, intensity + 20], dtype=np.uint8),
+        )
+
+    bag_a_dir = write_serialized_bag(
+        tmp_path / "corrupt_a_dir",
+        [("/camera/image_raw", make_image(i, 80), i * 1_000_000_000) for i in range(4)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    bag_b_dir = write_serialized_bag(
+        tmp_path / "corrupt_b_dir",
+        [("/camera/image_raw", make_image(i, 60), i * 1_000_000_000) for i in range(4)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    bag_a = next(bag_a_dir.glob("*.mcap"))
+    bag_b = next(bag_b_dir.glob("*.mcap"))
+
+    configs_dir = tmp_path / "configs"
+    configs_dir.mkdir(parents=True, exist_ok=True)
+    default_pipeline = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "ros_telemetry_analytics"
+        / "default_pipeline.yaml"
+    )
+    (configs_dir / "pipeline.yaml").write_text(
+        default_pipeline.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (configs_dir / "investigations.yaml").write_text(
+        json.dumps(
+            {
+                "datasets": {
+                    "run_a": {
+                        "name": "Run A",
+                        "role": "Primary",
+                        "purpose": "Baseline",
+                        "source": "synthetic",
+                        "license": "MIT",
+                        "profile": "configs/pipeline.yaml",
+                        "input": str(bag_a.relative_to(tmp_path)),
+                    },
+                    "run_b": {
+                        "name": "Run B",
+                        "role": "Candidate",
+                        "purpose": "Candidate",
+                        "source": "synthetic",
+                        "license": "MIT",
+                        "profile": "configs/pipeline.yaml",
+                        "input": str(bag_b.relative_to(tmp_path)),
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    output_dir = tmp_path / "investigations"
+    meta_a = evidence.build_bundle(tmp_path, "run_a", output_dir)
+    meta_b = evidence.build_bundle(tmp_path, "run_b", output_dir)
+    dir_a = output_dir / "run_a" / meta_a["analysis_id"]
+    dir_b = output_dir / "run_b" / meta_b["analysis_id"]
+
+    # Corrupt topic_health.parquet inside run_b and force load_bundle to return the bundle
+    # so cached_compare hits the corrupt parquet directly and raises ValueError.
+    corrupt_health = dir_b / meta_b["analysis_path"] / "topic_health.parquet"
+    corrupt_health.write_bytes(b"not a parquet file")
+    # Corrupt tf_qos_audit.json in run_a to non-object JSON.
+    (dir_a / "tf_qos_audit.json").write_text("[]", encoding="utf-8")
+
+    monkeypatch.setattr(
+        evidence,
+        "load_bundle",
+        lambda _root, _out, dataset_id, _aid=None, **_kw: (
+            (dir_a, meta_a) if dataset_id == "run_a" else (dir_b, meta_b)
+        ),
+    )
+
+    app = FastAPI()
+    app.include_router(router(tmp_path, output_dir, read_only=True, allow_frozen_bundle=True))
+
+    def request_get(path: str, params: dict | None = None):
+        async def call():
+            messages = []
+            received = False
+            disconnected = asyncio.Event()
+
+            async def receive():
+                nonlocal received
+                if not received:
+                    received = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                messages.append(message)
+
+            await app(
+                {
+                    "type": "http",
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode(),
+                    "query_string": urlencode(params or {}).encode(),
+                    "headers": [],
+                    "client": ("test", 123),
+                    "server": ("test", 80),
+                    "root_path": "",
+                },
+                receive,
+                send,
+            )
+            return messages[0]["status"], b"".join(m.get("body", b"") for m in messages).decode(
+                "utf-8"
+            )
+
+        return asyncio.run(call())
+
+    # Corrupt parquet during /compare -> HTTP 409 (NOT 422) and zero filesystem paths in body!
+    cmp_status, cmp_text = request_get(
+        "/api/investigations/compare", {"baseline": "run_a", "candidate": "run_b"}
+    )
+    assert cmp_status == 409
+    assert str(tmp_path) not in cmp_text
+    assert "/" not in json.loads(cmp_text)["detail"]
+
+    # Corrupt tf_qos_audit.json during /tf-qos -> HTTP 409 and zero filesystem paths in body!
+    tf_status, tf_text = request_get(
+        "/api/investigations/run_a/tf-qos", {"analysis_id": meta_a["analysis_id"]}
+    )
+    assert tf_status == 409
+    assert str(tmp_path) not in tf_text
+
+    # Simulated OSError with absolute path on /tf-qos -> HTTP 409 and no path leak!
+    monkeypatch.setattr(
+        evidence,
+        "tf_qos_audit_document",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            PermissionError(13, "Permission denied", str(dir_a / "tf_qos_audit.json"))
+        ),
+    )
+    os_status, os_text = request_get(
+        "/api/investigations/run_a/tf-qos", {"analysis_id": meta_a["analysis_id"]}
+    )
+    assert os_status == 409
+    assert str(tmp_path) not in os_text
+    assert "Permission denied" not in os_text

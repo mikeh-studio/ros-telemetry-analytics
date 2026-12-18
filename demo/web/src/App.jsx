@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import DatasetContext, {
+  WORKSPACE_VIEWS,
   capability,
   datasetSupportsView,
   bestSupportedView,
@@ -11,13 +12,39 @@ import TelemetryView from "./TelemetryView";
 import LocalizationInvestigation from "./LocalizationInvestigation";
 import LocalizationOverview from "./LocalizationOverview";
 import RecordingInvestigation from "./RecordingInvestigation";
+import CorpusSearch from "./CorpusSearch";
+import RecordingCompare from "./RecordingCompare";
 import useWorkbenchState from "./useWorkbenchState";
 import useWorkspaceView from "./useWorkspaceView";
 import { API_URL, EMPTY_LOCALIZATION } from "./workbenchConfig";
 
+function parseNonNegativeParam(raw) {
+  if (raw == null || raw === "") return null;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
 export default function App() {
   const onUploadedRef = useRef(null);
   const initialOfflineHandoffDone = useRef(false);
+  const navTokenRef = useRef(0);
+  const [navigationTarget, setNavigationTarget] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    const incidentId = params.get("incident") || null;
+    const startS = parseNonNegativeParam(params.get("t"));
+    const endS = parseNonNegativeParam(params.get("end"));
+    const datasetId = params.get("dataset") || null;
+    if (!incidentId && startS === null) return null;
+    const token = ++navTokenRef.current;
+    return {
+      token,
+      datasetId,
+      analysisId: null,
+      incidentId,
+      startS,
+      endS,
+    };
+  });
   const state = useWorkbenchState({
     onUploaded: () => onUploadedRef.current?.(),
   });
@@ -62,6 +89,43 @@ export default function App() {
     (d) => capability(d, "localization") === "ready",
   );
   const showLocalization = !datasetsLoaded || hasLocalization;
+  const readyRecordingCount = availableDatasets.filter((d) =>
+    ["ready", "limited"].includes(capability(d, "recordings")),
+  ).length;
+  const showCorpus = !datasetsLoaded || readyRecordingCount >= 1;
+  const showCompare = !datasetsLoaded || readyRecordingCount >= 2;
+  const isWorkspaceView = WORKSPACE_VIEWS.has(activeView);
+
+  const handleOpenRecordingTarget = useCallback(
+    ({
+      datasetId,
+      analysisId = null,
+      incidentId = null,
+      startS = null,
+      endS = null,
+    }) => {
+      if (!datasetId) return;
+      initialOfflineHandoffDone.current = true;
+      chooseDataset(datasetId);
+      const token = ++navTokenRef.current;
+      setNavigationTarget({
+        token,
+        datasetId,
+        analysisId,
+        incidentId,
+        startS,
+        endS,
+      });
+      setActiveView("recordings");
+    },
+    [chooseDataset, setActiveView],
+  );
+
+  const handleNavigationHandled = useCallback((token) => {
+    setNavigationTarget((current) =>
+      current?.token === token ? null : current,
+    );
+  }, []);
 
   // On initial catalog resolution in offline mode, land on a supported view for the selected dataset.
   useEffect(() => {
@@ -109,6 +173,27 @@ export default function App() {
     setActiveView,
   ]);
 
+  useEffect(() => {
+    if (!readinessLoaded || !datasetsLoaded) return;
+    if (
+      (activeView === "compare" && !showCompare) ||
+      (activeView === "corpus" && !showCorpus)
+    ) {
+      setActiveView(
+        bestSupportedView(selectedDataset, offlineLike) || "recordings",
+      );
+    }
+  }, [
+    readinessLoaded,
+    datasetsLoaded,
+    activeView,
+    showCompare,
+    showCorpus,
+    selectedDataset,
+    offlineLike,
+    setActiveView,
+  ]);
+
   const handleSelectDataset = useCallback(
     (id) => {
       initialOfflineHandoffDone.current = true;
@@ -133,6 +218,8 @@ export default function App() {
       offlineMode={isOffline}
       publicDemo={isPublicDemo}
       hasLocalization={showLocalization}
+      showCorpus={showCorpus}
+      showCompare={showCompare}
       dialog={
         isPublicDemo ? null : (
           <UploadRecordingDialog
@@ -145,29 +232,31 @@ export default function App() {
         )
       }
     >
-      <DatasetContext
-        datasets={availableDatasets}
-        selected={selectedDataset}
-        onSelect={handleSelectDataset}
-        notice={catalogNotice}
-        readOnly={isPublicDemo}
-        action={
-          isPublicDemo ? null : (
-            <button
-              className="header-upload"
-              disabled={uploading}
-              onClick={() => {
-                setUploadError("");
-                if (uploadDialog.current && !uploadDialog.current.open)
-                  uploadDialog.current.showModal();
-              }}
-            >
-              {uploading ? "Uploading…" : "Upload recording"}
-            </button>
-          )
-        }
-        onRefresh={() => refreshEvidenceCatalog()}
-      />
+      {!isWorkspaceView && (
+        <DatasetContext
+          datasets={availableDatasets}
+          selected={selectedDataset}
+          onSelect={handleSelectDataset}
+          notice={catalogNotice}
+          readOnly={isPublicDemo}
+          action={
+            isPublicDemo ? null : (
+              <button
+                className="header-upload"
+                disabled={uploading}
+                onClick={() => {
+                  setUploadError("");
+                  if (uploadDialog.current && !uploadDialog.current.open)
+                    uploadDialog.current.showModal();
+                }}
+              >
+                {uploading ? "Uploading…" : "Upload recording"}
+              </button>
+            )
+          }
+          onRefresh={() => refreshEvidenceCatalog()}
+        />
+      )}
 
       {datasetLocked && (
         <aside className="active-run-banner" role="status">
@@ -255,6 +344,14 @@ export default function App() {
             recordingStatus={recordingCapability}
             onEvidenceRebuilt={refreshEvidenceCatalog}
             readOnly={!readinessLoaded || isPublicDemo}
+            navigationTarget={
+              navigationTarget &&
+              (!navigationTarget.datasetId ||
+                navigationTarget.datasetId === selectedDatasetId)
+                ? navigationTarget
+                : null
+            }
+            onNavigationHandled={handleNavigationHandled}
           />
         ) : (
           <AnalysisUnavailable
@@ -265,6 +362,36 @@ export default function App() {
           />
         )}
       </section>
+      {(showCorpus || activeView === "corpus") && (
+        <section
+          id="panel-corpus"
+          role="tabpanel"
+          aria-labelledby="view-corpus"
+          hidden={activeView !== "corpus"}
+        >
+          <CorpusSearch
+            apiUrl={API_URL}
+            active={activeView === "corpus"}
+            onOpenRecording={handleOpenRecordingTarget}
+          />
+        </section>
+      )}
+      {(showCompare || activeView === "compare") && (
+        <section
+          id="panel-compare"
+          role="tabpanel"
+          aria-labelledby="view-compare"
+          hidden={activeView !== "compare"}
+        >
+          <RecordingCompare
+            apiUrl={API_URL}
+            datasets={availableDatasets}
+            datasetsLoaded={datasetsLoaded}
+            active={activeView === "compare"}
+            onOpenRecording={handleOpenRecordingTarget}
+          />
+        </section>
+      )}
     </WorkbenchShell>
   );
 }

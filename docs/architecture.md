@@ -47,8 +47,11 @@ local bag roots (LOCAL_BAG_ROOTS) + browser uploads (DATASET_UPLOAD_DIR) + regis
 FastAPI Workbench API (WORKBENCH_MODE=offline)
         |--> static React SPA (demo/web/dist via WORKBENCH_STATIC_DIR, or web container)
         |--> explicit child-process preparation (POST /api/investigations/{id}/preparation)
-        |       `-> investigations.py -> Parquet + incidents.json + PNG/scan previews
-        |--> read-only investigation endpoints (summary, interval, incidents)
+        |       `-> investigations.py -> ValidatedBundle v2 (Parquet + connections.parquet
+        |                               + clock.parquet + incidents.json + tf_qos_audit.json + previews)
+        |--> read-only investigation endpoints (summary, interval, incidents, tf-qos)
+        |--> cross-recording corpus search (Polars CorpusIndex -> GET /api/investigations/search)
+        |--> path-free recording comparison (diff.compare_bundles -> GET /api/investigations/compare[/markdown])
         `--> bounded MCAP clip export (clip_export.py -> GET .../incidents/{id}/clip)
 ```
 

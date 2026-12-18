@@ -2,6 +2,7 @@ import RecordingIncidentList from "./RecordingIncidentList";
 import RecordingIncidentExplanation from "./RecordingIncidentExplanation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import EvidencePreparation from "./EvidencePreparation";
+import TfQosPanel from "./TfQosPanel";
 import "./RecordingInvestigation.css";
 
 async function get(url, signal) {
@@ -317,6 +318,8 @@ export default function RecordingInvestigation({
   recordingStatus,
   onEvidenceRebuilt,
   readOnly = false,
+  navigationTarget = null,
+  onNavigationHandled = null,
 }) {
   const selected = datasetId;
   const [hasActivated, setHasActivated] = useState(active);
@@ -341,13 +344,28 @@ export default function RecordingInvestigation({
   const [memberOffset, setMemberOffset] = useState(0);
   const [evidenceTarget, setEvidenceTarget] = useState(null);
   const [incidentPlotHints, setIncidentPlotHints] = useState([]);
+  const [tfQosOpen, setTfQosOpen] = useState(false);
+  const [navigationNotice, setNavigationNotice] = useState("");
   const loadedAnalysis = useRef(null);
   const focusedIncident = useRef(null);
   const userDismissedIncident = useRef(false);
+  const selectedIncidentIdRef = useRef("");
+  const handledNavigationTokenRef = useRef(null);
+  const pendingJumpTopicRef = useRef(null);
+  const navigationFallbackIntervalRef = useRef(null);
   const signalsSectionRef = useRef(null);
+
+  const isPendingNavigationForDataset = Boolean(
+    navigationTarget &&
+      (!navigationTarget.datasetId || navigationTarget.datasetId === selected) &&
+      navigationTarget.token !== handledNavigationTokenRef.current,
+  );
+  const pendingNavigationRef = useRef(isPendingNavigationForDataset);
+  pendingNavigationRef.current = isPendingNavigationForDataset;
 
   function clearIncident(dismissed = false) {
     userDismissedIncident.current = dismissed;
+    selectedIncidentIdRef.current = "";
     focusedIncident.current = null;
     setIncidentPlotHints([]);
     setIncidentId("");
@@ -357,6 +375,7 @@ export default function RecordingInvestigation({
   }
   function selectIncident(id) {
     userDismissedIncident.current = false;
+    selectedIncidentIdRef.current = id;
     if (id === incidentId) {
       setError("");
       setEvidenceTarget(null);
@@ -373,12 +392,57 @@ export default function RecordingInvestigation({
     setEvidenceTarget(null);
   }
   function handleFirstIncident(id) {
-    if (!id || userDismissedIncident.current || incidentId || caseId) return;
+    if (
+      !id ||
+      userDismissedIncident.current ||
+      pendingNavigationRef.current ||
+      selectedIncidentIdRef.current ||
+      incidentId ||
+      caseId
+    )
+      return;
     selectIncident(id);
+  }
+
+  function jumpToInterval({ startS, endS, topic = null, scroll = false }) {
+    if (!detail || !Number.isFinite(Number(startS))) return;
+    const maxDur = Number.isFinite(detail.duration_s) ? detail.duration_s : 0;
+    const rawStart = Math.max(0, Math.min(maxDur, Number(startS)));
+    const rawEnd =
+      endS != null && Number.isFinite(Number(endS))
+        ? Math.max(rawStart, Math.min(maxDur, Number(endS)))
+        : rawStart;
+    const span = rawEnd - rawStart;
+    const pad = maxDur <= 0 ? 0 : Math.min(10, Math.max(1, span * 0.5));
+    let winStart = Math.max(0, rawStart - pad);
+    let winEnd = Math.min(maxDur, rawEnd + pad);
+    if (maxDur > 0 && winEnd <= winStart) {
+      winStart = Math.max(0, rawStart - 0.5);
+      winEnd = Math.min(maxDur, Math.max(winStart + 0.001, rawEnd + 0.5));
+    }
+    winStart = Math.round(winStart * 1000) / 1000;
+    winEnd = Math.round(winEnd * 1000) / 1000;
+    const nextCursor = Math.max(winStart, Math.min(winEnd, rawStart));
+
+    setError("");
+    setCaseId("");
+    clearIncident(true);
+    pendingJumpTopicRef.current = topic || null;
+    setWindow([winStart, winEnd]);
+    setDraft([winStart, winEnd]);
+    setCursor(nextCursor);
+    if (scroll) {
+      signalsSectionRef.current?.scrollIntoView?.({
+        behavior: "smooth",
+        block: "start",
+      });
+    }
   }
 
   function resetEvidence() {
     loadedAnalysis.current = null;
+    pendingJumpTopicRef.current = null;
+    navigationFallbackIntervalRef.current = null;
     setDetail(null);
     setData(null);
     setWindow(null);
@@ -386,6 +450,7 @@ export default function RecordingInvestigation({
     setCursor(0);
     setPlots([]);
     setError("");
+    setNavigationNotice("");
     setNotAnalyzed(false);
     setCaseId("");
     clearIncident(false);
@@ -464,22 +529,115 @@ export default function RecordingInvestigation({
           body.incident_id !== incidentId
         )
           return;
+        navigationFallbackIntervalRef.current = null;
         setIncident(body);
         const identity = `${detail.analysis_id}:${incidentId}`;
         // Warning pages change the explanation, not the selected time or plots.
         if (focusedIncident.current !== identity) {
           focusedIncident.current = identity;
           setIncidentPlotHints(body.plot_hints || []);
-          setWindow([body.display_start_s, body.display_end_s]);
-          setDraft([body.display_start_s, body.display_end_s]);
-          setCursor(body.focus_s);
+          const nextStart = body.display_start_s ?? body.start_s ?? 0;
+          const nextEnd =
+            body.display_end_s ?? body.end_s ?? detail.duration_s;
+          setWindow([nextStart, nextEnd]);
+          setDraft([nextStart, nextEnd]);
+          setCursor(body.focus_s ?? nextStart);
         }
       })
       .catch((reason) => {
-        if (!controller.signal.aborted) setError(reason.message);
+        if (controller.signal.aborted) return;
+        if (reason.status === 404 && navigationFallbackIntervalRef.current) {
+          const fallback = navigationFallbackIntervalRef.current;
+          navigationFallbackIntervalRef.current = null;
+          setNavigationNotice(
+            "The linked incident is no longer present in this analysis. Showing its time window instead.",
+          );
+          jumpToInterval({ ...fallback, scroll: false });
+          return;
+        }
+        setError(reason.message);
       });
     return () => controller.abort();
   }, [incidentId, memberOffset, detail, selected, apiUrl]);
+
+  useEffect(() => {
+    if (!active || !detail || detail.dataset_id !== selected) return;
+    if (
+      !navigationTarget ||
+      (navigationTarget.datasetId && navigationTarget.datasetId !== selected) ||
+      navigationTarget.token === handledNavigationTokenRef.current
+    ) {
+      return;
+    }
+
+    handledNavigationTokenRef.current = navigationTarget.token;
+    pendingNavigationRef.current = false;
+
+    const analysisMismatch = Boolean(
+      navigationTarget.analysisId &&
+        detail.analysis_id &&
+        navigationTarget.analysisId !== detail.analysis_id,
+    );
+
+    if (analysisMismatch) {
+      setNavigationNotice(
+        "This recording was re-analyzed since the link was created. Showing best-effort location.",
+      );
+      if (navigationTarget.startS != null) {
+        jumpToInterval({
+          startS: navigationTarget.startS,
+          endS: navigationTarget.endS,
+          topic: navigationTarget.topic || null,
+          scroll: false,
+        });
+      } else if (navigationTarget.incidentId) {
+        navigationFallbackIntervalRef.current = null;
+        selectIncident(navigationTarget.incidentId);
+      }
+    } else {
+      setNavigationNotice("");
+      if (navigationTarget.incidentId) {
+        navigationFallbackIntervalRef.current =
+          navigationTarget.startS != null
+            ? {
+                startS: navigationTarget.startS,
+                endS: navigationTarget.endS,
+                topic: navigationTarget.topic || null,
+              }
+            : null;
+        if (navigationTarget.incidentId === incidentId && incident) {
+          setError("");
+          setEvidenceTarget(null);
+          setMemberOffset(0);
+          const nextStart = incident.display_start_s ?? incident.start_s ?? 0;
+          const nextEnd =
+            incident.display_end_s ?? incident.end_s ?? detail.duration_s;
+          setWindow([nextStart, nextEnd]);
+          setDraft([nextStart, nextEnd]);
+          setCursor(incident.focus_s ?? nextStart);
+        } else {
+          selectIncident(navigationTarget.incidentId);
+        }
+      } else if (navigationTarget.startS != null) {
+        jumpToInterval({
+          startS: navigationTarget.startS,
+          endS: navigationTarget.endS,
+          topic: navigationTarget.topic || null,
+          scroll: false,
+        });
+      }
+    }
+
+    onNavigationHandled?.(navigationTarget.token);
+  }, [
+    navigationTarget,
+    detail,
+    selected,
+    active,
+    incidentId,
+    incident,
+    onNavigationHandled,
+  ]);
 
   const targetSignalKey = evidenceTarget?.field
     ? `${evidenceTarget.topic}\0${evidenceTarget.field}`
@@ -551,6 +709,26 @@ export default function RecordingInvestigation({
             .filter((i) => i >= 0);
           setPlots(selectedPlots.slice(0, 3));
           return;
+        }
+        const jumpTopic = pendingJumpTopicRef.current;
+        if (jumpTopic) {
+          pendingJumpTopicRef.current = null;
+          const matching = body.series
+            .map((s, idx) => (s.topic === jumpTopic ? idx : -1))
+            .filter((idx) => idx >= 0);
+          if (matching.length > 0) {
+            const fallback = desired
+              .map((field, i) => {
+                const topic = study?.topics?.[i];
+                const index = body.series.findIndex(
+                  (s) => s.field === field && (!topic || s.topic === topic),
+                );
+                return index >= 0 ? index : 0;
+              })
+              .filter((idx) => !matching.includes(idx));
+            setPlots([...matching, ...fallback].slice(0, 3));
+            return;
+          }
         }
         setPlots(
           desired.map((field, i) => {
@@ -713,6 +891,18 @@ export default function RecordingInvestigation({
       )}
       {detail && detail.dataset_id === selected && (
         <>
+          {navigationNotice && (
+            <div className="recording-nav-notice" role="status">
+              <span>{navigationNotice}</span>
+              <button
+                type="button"
+                className="recording-nav-dismiss"
+                onClick={() => setNavigationNotice("")}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           <div className="recording-summary">
             <span>Duration · {number(detail.duration_s)} s</span>
             <span>{number(detail.message_count)} messages</span>
@@ -1096,6 +1286,69 @@ export default function RecordingInvestigation({
               </>
             ) : (
               !error && <p role="status">Loading recorded signals…</p>
+            )}
+          </section>
+          <section
+            className="recording-tfqos-section"
+            aria-label="TF tree, ROS 2 QoS, and clock audit"
+          >
+            <button
+              type="button"
+              className="recording-tfqos-toggle"
+              aria-expanded={tfQosOpen}
+              aria-controls="recording-tfqos-body"
+              onClick={() => setTfQosOpen((open) => !open)}
+            >
+              <span className="recording-tfqos-title">
+                <span aria-hidden="true">{tfQosOpen ? "▾" : "▸"}</span> TF tree,
+                ROS 2 QoS &amp; /clock audit
+              </span>
+              {detail.tf_qos_summary && (
+                <span className="recording-tfqos-pills">
+                  <span className="recording-tfqos-pill">
+                    {detail.tf_qos_summary.tf_frame_count} frames ·{" "}
+                    {detail.tf_qos_summary.tf_edge_count} edges
+                  </span>
+                  {detail.qos_applicability === "not_applicable" ? (
+                    <span className="recording-tfqos-pill">
+                      ROS 1 · DDS QoS not applicable
+                    </span>
+                  ) : detail.qos_applicability === "unknown" ? (
+                    <span className="recording-tfqos-pill">
+                      ROS 2 · QoS metadata unavailable
+                    </span>
+                  ) : detail.qos_applicability === "applicable" ? (
+                    <span
+                      className={`recording-tfqos-pill${detail.tf_qos_summary.qos_warning_count > 0 ? " is-warn" : ""}`}
+                    >
+                      {detail.tf_qos_summary.qos_warning_count > 0
+                        ? `${detail.tf_qos_summary.qos_warning_count} QoS ${detail.tf_qos_summary.qos_warning_count === 1 ? "warning" : "warnings"}`
+                        : "0 QoS warnings observed"}
+                    </span>
+                  ) : null}
+                  {detail.tf_qos_summary.total_warning_count > 0 && (
+                    <span className="recording-tfqos-pill is-warn">
+                      {detail.tf_qos_summary.total_warning_count}{" "}
+                      {detail.tf_qos_summary.total_warning_count === 1
+                        ? "warning"
+                        : "warnings"}
+                    </span>
+                  )}
+                </span>
+              )}
+            </button>
+            {tfQosOpen && (
+              <div id="recording-tfqos-body" className="recording-tfqos-body">
+                <TfQosPanel
+                  apiUrl={apiUrl}
+                  datasetId={selected}
+                  analysisId={detail.analysis_id}
+                  active={Boolean(active && tfQosOpen)}
+                  onJumpToInterval={(target) =>
+                    jumpToInterval({ ...target, scroll: true })
+                  }
+                />
+              </div>
             )}
           </section>
           <details>

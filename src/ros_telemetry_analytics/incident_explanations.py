@@ -20,6 +20,36 @@ from ros_telemetry_analytics.incident_grouping import (
 
 CATALOG = "configs/incident_explanations.yaml"
 ARTIFACTS = ("events.parquet", "event_evidence.parquet", "incidents.json")
+EVENTS_PARQUET_SCHEMA: dict[str, pl.DataType] = {
+    "event_id": pl.Utf8,
+    "event_key": pl.Utf8,
+    "bag_id": pl.Utf8,
+    "domain": pl.Utf8,
+    "topic": pl.Utf8,
+    "severity": pl.Utf8,
+    "event_type": pl.Utf8,
+    "start_timestamp_ns": pl.Utf8,
+    "end_timestamp_ns": pl.Utf8,
+    "start_s": pl.Float64,
+    "end_s": pl.Float64,
+    "observed_value": pl.Float64,
+    "threshold": pl.Float64,
+    "unit": pl.Utf8,
+    "detail": pl.Utf8,
+}
+
+
+def _canonical_event_row(event: dict) -> dict:
+    row: dict = {}
+    for key, dtype in EVENTS_PARQUET_SCHEMA.items():
+        value = event.get(key)
+        if value is None:
+            row[key] = None
+        elif dtype == pl.Float64:
+            row[key] = float(value)
+        else:
+            row[key] = str(value)
+    return row
 
 
 class Observation(TypedDict):
@@ -296,26 +326,8 @@ def build_incidents(root: Path, directory: Path, metadata: dict, events: list[di
         )
         validate_provenance(event, provenance[event["event_id"]])
     # Complete source evidence stays on disk. The API only exposes bounded examples.
-    event_frame = (
-        pl.DataFrame(
-            normalized,
-            schema_overrides={"start_timestamp_ns": pl.Utf8, "end_timestamp_ns": pl.Utf8},
-            infer_schema_length=None,
-        )
-        if normalized
-        else pl.DataFrame(
-            schema={
-                "event_id": pl.Utf8,
-                "event_key": pl.Utf8,
-                "start_timestamp_ns": pl.Utf8,
-                "end_timestamp_ns": pl.Utf8,
-                "start_s": pl.Float64,
-                "end_s": pl.Float64,
-                "topic": pl.Utf8,
-                "event_type": pl.Utf8,
-            }
-        )
-    )
+    canonical_rows = [_canonical_event_row(event) for event in normalized]
+    event_frame = pl.DataFrame(canonical_rows, schema=EVENTS_PARQUET_SCHEMA)
     event_frame.write_parquet(directory / "events.parquet")
     pl.DataFrame(
         [

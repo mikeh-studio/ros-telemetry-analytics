@@ -28,14 +28,20 @@ export default function useWorkbenchState({ onUploaded } = {}) {
   const [datasetsLoaded, setDatasetsLoaded] = useState(false);
   const [localization, setLocalization] = useState(EMPTY_LOCALIZATION);
   const [datasetCatalog, setDatasetCatalog] = useState(EMPTY_DATASETS);
-  const [selectedDatasetId, setSelectedDatasetId] = useState(() =>
-    saved("workbench.dataset", EMPTY_DATASETS.default_dataset_id),
-  );
+  const [selectedDatasetId, setSelectedDatasetId] = useState(() => {
+    const fromUrl = new URLSearchParams(window.location.search).get("dataset");
+    return (
+      fromUrl || saved("workbench.dataset", EMPTY_DATASETS.default_dataset_id)
+    );
+  });
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const uploadDialog = useRef(null);
   const datasetSelectionTouched = useRef(
-    Boolean(saved("workbench.dataset", "")),
+    Boolean(
+      new URLSearchParams(window.location.search).get("dataset") ||
+        saved("workbench.dataset", ""),
+    ),
   );
   const [catalogNotice, setCatalogNotice] = useState("");
   const currentRunId = useRef(null);
@@ -399,7 +405,21 @@ export default function useWorkbenchState({ onUploaded } = {}) {
       snapshot.run?.payload?.status,
     ) && !snapshot.completion?.verified;
 
+  const readyRecordingCount = availableDatasets.filter((dataset) =>
+    ["ready", "limited"].includes(capability(dataset, "recordings")),
+  ).length;
+
   function tabAvailability(view) {
+    if (view === "corpus") {
+      if (!datasetsLoaded) return "Loading";
+      return readyRecordingCount === 1
+        ? "1 recording"
+        : `${readyRecordingCount} recordings`;
+    }
+    if (view === "compare") {
+      if (!datasetsLoaded) return "Loading";
+      return readyRecordingCount >= 2 ? "Side-by-side" : "Needs 2+ runs";
+    }
     const state = capability(selectedDataset, view);
     if (state === "loading") return "Loading";
     if (view === "health") {

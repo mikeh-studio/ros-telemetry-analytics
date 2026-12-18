@@ -51,14 +51,28 @@ one previous completed analysis. The packaged catalog is
 repository overrides in `configs/incident_explanations.yaml`. These rules do not
 change the detector thresholds in analysis profiles.
 
-Each prepared bundle adds `events.parquet`, `event_evidence.parquet`, and
-`incidents.json`. Complete event membership is retained before any UI limits.
+Each prepared bundle (`bundle_schema_version: 2`, `analysis_engine_version: 7`)
+adds `events.parquet` (canonical 15-column schema), `event_evidence.parquet`,
+`incidents.json`, `tf_qos_audit.json`, `connections.parquet`, and
+`domain_records/clock.parquet`, all covered by a per-artifact SHA-256 manifest
+verified by `ValidatedBundle` before cached explanations, comparisons, or corpus
+queries are served. Complete event membership is retained before any UI limits.
 Incident summaries and original warnings are paginated; the panel exposes exact
 counts, rule versions, source identity, and bounded source-sample examples.
-Source and incident artifact digests are checked before cached explanations are served.
 
-Read-only endpoints, all requiring the exact `analysis_id`:
+Read-only endpoints:
 
+- `GET /api/investigations/search?q=...&topic=...&event_type=...&metric=...&op=...&threshold=...&limit=50`
+  queries the Polars-normalized cross-recording corpus index (`CorpusIndex`)
+  strictly across registered/allowlisted bundles (CLI equivalent:
+  `ros-telemetry search`).
+- `GET /api/investigations/compare?baseline=...&candidate=...` and
+  `GET /api/investigations/compare/markdown?...` compare two prepared bundles
+  using the path-free `schemas/investigation-comparison-v1.schema.json` contract
+  with semantic incident-group deltas and per-minute rate normalization.
+- `GET /api/investigations/{dataset_id}/tf-qos?analysis_id=...` returns the
+  validated `schemas/tf-qos-audit-v1.schema.json` TF topology, ROS 2 QoS
+  applicability/policy audit, and `/clock` epoch summary.
 - `GET /api/investigations/{dataset_id}/incidents?analysis_id=...&offset=0&limit=50`
   lists incident summaries (maximum 100 per page). Optional `start_s`/`end_s`
   filter overlapping incidents without regrouping them.

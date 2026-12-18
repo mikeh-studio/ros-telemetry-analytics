@@ -490,3 +490,160 @@ def test_cli_diff_returns_invalid_for_malformed_config_files(
     payload_null = json.loads(capsys.readouterr().out)
     assert payload_null["status"] == "INVALID"
     assert "gap_threshold_multiplier" in payload_null["reasons"][0]
+
+
+def test_cli_search_flag_forwarding_json_and_table_output(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from ros_telemetry_analytics.corpus_index import CorpusSnapshot
+
+    captured: dict = {}
+
+    def fake_load(self, root, output, *, allow_frozen_bundle=False, **_kwargs):
+        captured["root"] = root
+        captured["output"] = output
+        captured["allow_frozen_bundle"] = allow_frozen_bundle
+        return CorpusSnapshot.empty()
+
+    def fake_search(snapshot, **kwargs):
+        captured["query"] = kwargs
+        return {
+            "summary": {
+                "recording_count": 2,
+                "total_duration_s": 90.0,
+                "total_incidents": 3,
+                "matching_recording_count": 1,
+                "matching_incident_count": 1,
+                "top_event_types": [{"event_type": "recorded_gap", "count": 3}],
+                "available_topics": ["/camera/depth"],
+                "available_event_types": ["recorded_gap"],
+                "available_metrics": ["min_sharpness"],
+            },
+            "recordings": [
+                {
+                    "dataset_id": "tum_rgbd_sitting_xyz",
+                    "name": "TUM Sitting",
+                    "role": "curated_example",
+                    "status": "ready",
+                    "analysis_id": "a" * 32,
+                    "duration_s": 40.0,
+                    "message_count": 1000,
+                    "total_incident_count": 3,
+                    "matching_incident_count": 1,
+                    "matched_metrics": [],
+                    "top_incidents": [],
+                }
+            ],
+            "incidents": [
+                {
+                    "dataset_id": "tum_rgbd_sitting_xyz",
+                    "dataset_name": "TUM Sitting",
+                    "analysis_id": "a" * 32,
+                    "incident_id": "inc_1",
+                    "title": "Recorded delivery gap",
+                    "family": "recorded_gap",
+                    "severity": "warn",
+                    "start_s": 1.25,
+                    "end_s": 1.35,
+                    "topic": "/camera/depth",
+                    "event_type": "recorded_gap",
+                    "domain": "timing",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(cli.CorpusIndex, "load_for_workspace", fake_load)
+    monkeypatch.setattr(cli, "search_corpus", fake_search)
+
+    code = cli.main(
+        [
+            "search",
+            "--investigations",
+            str(tmp_path / "inv"),
+            "--root",
+            str(tmp_path),
+            "--q",
+            "gap",
+            "--topic",
+            "/camera",
+            "--event-type",
+            "recorded_gap",
+            "--family",
+            "recorded_gap",
+            "--severity",
+            "warn",
+            "--domain",
+            "timing",
+            "--metric",
+            "min_sharpness",
+            "--op",
+            "lt",
+            "--threshold",
+            "2.5",
+            "--limit",
+            "10",
+            "--allow-frozen",
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert captured["root"] == tmp_path.resolve()
+    assert captured["output"] == tmp_path / "inv"
+    assert captured["allow_frozen_bundle"] is True
+    assert captured["query"] == {
+        "q": "gap",
+        "topic": "/camera",
+        "event_type": "recorded_gap",
+        "family": "recorded_gap",
+        "severity": "warn",
+        "domain": "timing",
+        "metric": "min_sharpness",
+        "op": "lt",
+        "threshold": 2.5,
+        "limit": 10,
+    }
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["matching_incident_count"] == 1
+    assert payload["incidents"][0]["incident_id"] == "inc_1"
+
+    # Human-readable summary table mode (without --json)
+    code_table = cli.main(["search", "--output", str(tmp_path / "inv"), "--root", str(tmp_path)])
+    assert code_table == 0
+    table_out = capsys.readouterr().out
+    assert "Indexed recordings: 2" in table_out
+    assert "tum_rgbd_sitting_xyz" in table_out
+    assert "recorded_gap" in table_out
+
+
+def test_cli_search_returns_nonzero_on_invalid_filter(tmp_path: Path, monkeypatch, capsys) -> None:
+    from ros_telemetry_analytics.corpus_index import CorpusSnapshot
+
+    monkeypatch.setattr(
+        cli.CorpusIndex,
+        "load_for_workspace",
+        lambda *_args, **_kwargs: CorpusSnapshot.empty(),
+    )
+
+    assert (
+        cli.main(
+            ["search", "--root", str(tmp_path), "--metric", "x", "--op", "eq", "--threshold", "1"]
+        )
+        == 2
+    )
+    assert "Invalid op" in capsys.readouterr().err
+
+    assert (
+        cli.main(
+            [
+                "search",
+                "--root",
+                str(tmp_path),
+                "--severity",
+                "bogus",
+                "--json",
+            ]
+        )
+        == 2
+    )
+    err_payload = json.loads(capsys.readouterr().out)
+    assert "Invalid severity" in err_payload["error"]

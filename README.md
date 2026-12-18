@@ -83,11 +83,19 @@ Start with `data/bronze/latest_report.md`. Each recording also writes
 
 ## ROS Workbench workspaces
 
-**ROS Workbench** brings three workflows into one local interface:
+**ROS Workbench** brings five focused views into one local interface:
 
 - **Recording (default in offline mode):** analyze local, uploaded, or
   registered recordings; inspect deterministic incident explanations, plots,
-  and source samples; and export bounded `.mcap` incident clips.
+  source samples, and the **TF Tree & QoS Audit** panel (frame graph, static vs.
+  dynamic edges, ROS 2 QoS/clock checks); and export bounded `.mcap` incident
+  clips.
+- **Corpus:** search across all prepared recordings by free text, topic, warning
+  type, severity, or domain metric threshold (`ros-telemetry search` on CLI) and
+  jump straight to matching incidents.
+- **Compare:** compare two prepared recordings side by side for topic rate/gap
+  deltas, semantic incident-group counts and per-minute rates, comparability
+  warnings, and domain metric shifts, with one-click Markdown export.
 - **Telemetry (optional streaming stack):** replay a mission through Kafka and
   Flink to inspect event-time topic delivery, gaps, and checkpoint recovery.
 - **Localization:** compare an AMCL failure detector with published reference
@@ -96,6 +104,8 @@ Start with `data/bronze/latest_report.md`. Each recording also writes
 | Workspace    | Available immediately                             | Additional input                          |
 | ------------ | ------------------------------------------------- | ----------------------------------------- |
 | Recording    | Offline analysis for local & uploaded recordings  | Optional installed public recordings      |
+| Corpus       | Cross-recording search across prepared bundles    | Two or more prepared recordings           |
+| Compare      | Side-by-side recording & incident comparison      | Two or more prepared recordings           |
 | Telemetry    | Optional streaming overlay (synthetic warehouse)  | Optional uploaded or installed recordings |
 | Localization | Availability guidance                             | Compatible saved detector evaluation      |
 
