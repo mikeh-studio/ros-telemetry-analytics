@@ -598,16 +598,18 @@ describe("RecordingCompare", () => {
     expect(markdownParams.get("baseline_analysis_id")).toBe("a".repeat(32));
     expect(markdownParams.get("candidate_analysis_id")).toBe("b".repeat(32));
 
-    // Simulate a 409 conflict when a recording was rebuilt since the comparison loaded.
+    // Simulate a 409 analysis_changed conflict when a recording was rebuilt since the comparison loaded.
     const originalFetch = fetch.getMockImplementation();
     fetch.mockImplementation((url, options = {}) => {
       if (url.includes("/api/investigations/compare/markdown?")) {
         return Promise.resolve({
           ok: false,
           status: 409,
+          headers: new Headers({ "x-error-code": "analysis_changed" }),
           text: async () =>
             JSON.stringify({
-              detail: "Analysis ID mismatch; recording was rebuilt.",
+              detail:
+                "Analysis changed for this recording; reload the comparison before exporting.",
             }),
         });
       }
@@ -640,6 +642,34 @@ describe("RecordingCompare", () => {
       ).length;
       expect(compareCountAfterReload).toBe(compareCountBeforeReload + 1);
     });
+
+    // Unrelated 409 conflict preserves sanitized detail without misdiagnosing a rebuild.
+    fetch.mockImplementation((url, options = {}) => {
+      if (url.includes("/api/investigations/compare/markdown?")) {
+        return Promise.resolve({
+          ok: false,
+          status: 409,
+          headers: new Headers(),
+          text: async () =>
+            JSON.stringify({
+              detail:
+                "Recording evidence for tum_rgbd_walking_xyz is not prepared or is stale",
+            }),
+        });
+      }
+      return originalFetch(url, options);
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Copy Markdown report/i }),
+    );
+    const conflictAlert = await screen.findByRole("alert");
+    expect(conflictAlert).toHaveTextContent(
+      /Recording evidence for tum_rgbd_walking_xyz is not prepared or is stale/i,
+    );
+    expect(
+      screen.queryByRole("button", { name: /Reload comparison/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("rejects invalid comparison thresholds instead of substituting defaults and disables Copy Markdown until valid", async () => {

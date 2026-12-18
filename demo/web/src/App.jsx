@@ -18,7 +18,7 @@ import useWorkbenchState, {
   clearRecordingDeepLinkParams,
 } from "./useWorkbenchState";
 import useWorkspaceView from "./useWorkspaceView";
-import { API_URL, EMPTY_LOCALIZATION } from "./workbenchConfig";
+import { API_URL, EMPTY_LOCALIZATION, remember } from "./workbenchConfig";
 
 function parseNonNegativeParam(raw) {
   if (raw == null || raw === "") return null;
@@ -123,12 +123,16 @@ export default function App() {
     [chooseDataset, setActiveView],
   );
 
-  const handleNavigationHandled = useCallback((token) => {
-    clearRecordingDeepLinkParams();
-    setNavigationTarget((current) =>
-      current?.token === token ? null : current,
-    );
-  }, []);
+  const handleNavigationHandled = useCallback(
+    (token) => {
+      if (selectedDatasetId) remember("workbench.dataset", selectedDatasetId);
+      clearRecordingDeepLinkParams();
+      setNavigationTarget((current) =>
+        current?.token === token ? null : current,
+      );
+    },
+    [selectedDatasetId],
+  );
 
   // On initial catalog resolution in offline mode, land on a supported view for the selected dataset.
   useEffect(() => {

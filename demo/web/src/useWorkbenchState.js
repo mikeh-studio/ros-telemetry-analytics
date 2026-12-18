@@ -96,8 +96,10 @@ export default function useWorkbenchState({ onUploaded } = {}) {
             (d) => d.dataset_id === current && d.catalog_visible !== false,
           ) ||
           current === currentLiveId.current
-        )
+        ) {
+          if (current) remember("workbench.dataset", current);
           return current;
+        }
         const next =
           payload.default_dataset_id ||
           entries.find((d) => d.catalog_visible !== false)?.dataset_id ||

@@ -429,12 +429,6 @@ export default function RecordingCompare({
       const text = await response.text();
       if (controller.signal.aborted) return;
       if (!response.ok) {
-        if (response.status === 409) {
-          setCopyStale(true);
-          throw new Error(
-            "A recording was rebuilt since this comparison loaded. Reload the comparison before exporting Markdown.",
-          );
-        }
         let detail = `Could not generate Markdown report (HTTP ${response.status})`;
         try {
           const parsed = JSON.parse(text);
@@ -443,6 +437,17 @@ export default function RecordingCompare({
           }
         } catch {
           /* plain text error */
+        }
+        const errorCode = response.headers?.get?.("x-error-code") || "";
+        const isAnalysisChanged =
+          response.status === 409 &&
+          (errorCode === "analysis_changed" ||
+            /analysis changed/i.test(detail));
+        if (isAnalysisChanged) {
+          setCopyStale(true);
+          throw new Error(
+            "A recording was rebuilt since this comparison loaded. Reload the comparison before exporting Markdown.",
+          );
         }
         throw new Error(detail);
       }

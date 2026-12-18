@@ -205,7 +205,20 @@ def router(
             return evidence.load_bundle(
                 root, output, dataset_id, analysis_id, spec=spec, **_bundle_kwargs()
             )
-        except (FileNotFoundError, ValueError, OSError, KeyError) as exc:
+        except ValueError as exc:
+            if analysis_id is not None and "Analysis changed" in str(exc):
+                raise HTTPException(
+                    409,
+                    detail=(
+                        "Analysis changed for this recording; "
+                        "reload the comparison before exporting."
+                    ),
+                    headers={"X-Error-Code": "analysis_changed"},
+                ) from exc
+            raise HTTPException(
+                409, f"Recording evidence for {dataset_id} is not prepared or is stale"
+            ) from exc
+        except (FileNotFoundError, OSError, KeyError) as exc:
             raise HTTPException(
                 409, f"Recording evidence for {dataset_id} is not prepared or is stale"
             ) from exc

@@ -438,9 +438,13 @@ def _declared_bag_segments(source_path: Path, suffix: str) -> list[Path]:
             segments: list[Path] = []
             seen: set[Path] = set()
             for relative in declared:
-                if not isinstance(relative, str) or Path(relative).is_absolute():
+                if not isinstance(relative, str):
                     continue
-                candidate = (resolved_root / relative).resolve()
+                name = Path(relative).name
+                if not name or name in {".", ".."}:
+                    continue
+                # Match rosbags DirectoryReader.open(), which resolves metadata entries by basename.
+                candidate = (resolved_root / name).resolve()
                 if (
                     candidate.is_relative_to(resolved_root)
                     and candidate.is_file()

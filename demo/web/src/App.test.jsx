@@ -2960,11 +2960,23 @@ describe("ROS Workbench", () => {
       return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
     });
 
+    // Pre-seed localStorage with ds_b so we verify the deep-linked ds_a is persisted
+    // before URL deep-link parameters are cleared.
+    localStorage.setItem("workbench.dataset", "ds_b");
+
     const first = render(<App />);
 
     await waitFor(() => {
       expect(screen.getByLabelText("Dataset")).toHaveValue("ds_a");
       expect(window.location.search).toBe("?view=recordings");
+      expect(localStorage.getItem("workbench.dataset")).toBe("ds_a");
+    });
+
+    // Immediate refresh right after deep-link navigation keeps ds_a (does not revert to ds_b).
+    first.unmount();
+    const afterDeepLinkRefresh = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Dataset")).toHaveValue("ds_a");
     });
 
     // Also verify switching datasets clears stale URL params even if they were still present.
@@ -2988,7 +3000,7 @@ describe("ROS Workbench", () => {
     expect(localStorage.getItem("workbench.dataset")).toBe("ds_b");
 
     // Simulated refresh after switching keeps ds_b instead of restoring ds_a.
-    first.unmount();
+    afterDeepLinkRefresh.unmount();
     render(<App />);
     await waitFor(() => {
       expect(screen.getByLabelText("Dataset")).toHaveValue("ds_b");

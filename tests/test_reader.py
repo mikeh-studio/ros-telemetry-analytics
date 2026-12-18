@@ -150,3 +150,50 @@ def test_scan_reads_qos_connections_only_from_declared_bag_segments(
     connection_topics = set(connections["topic"].to_list())
     assert "/camera/image_raw" in connection_topics
     assert "/unrelated" not in connection_topics
+
+
+@pytest.mark.parametrize(
+    ("storage_plugin", "suffix"),
+    [(StoragePlugin.MCAP, ".mcap"), (StoragePlugin.SQLITE3, ".db3")],
+)
+def test_scan_resolves_metadata_segment_by_basename_matching_rosbags(
+    tmp_path: Path,
+    write_bag,
+    storage_plugin: StoragePlugin,
+    suffix: str,
+) -> None:
+    import yaml
+
+    active_dir = write_bag(
+        tmp_path / "active_bag",
+        [("/active", "std_msgs/msg/String", 1_000_000)],
+        storage_plugin=storage_plugin,
+    )
+    nested_dir = write_bag(
+        tmp_path / "nested_bag",
+        [("/nested_other", "std_msgs/msg/String", 2_000_000)],
+        storage_plugin=storage_plugin,
+    )
+    active_file = next(active_dir.glob(f"*{suffix}"))
+    nested_file = next(nested_dir.glob(f"*{suffix}"))
+
+    # Place a nested archive/<basename> with different topics while keeping active_file
+    # at bag root, and rewrite metadata.yaml to declare "archive/<basename>".
+    archive_dir = active_dir / "archive"
+    archive_dir.mkdir()
+    (archive_dir / active_file.name).write_bytes(nested_file.read_bytes())
+
+    metadata_path = active_dir / "metadata.yaml"
+    meta = yaml.safe_load(metadata_path.read_text(encoding="utf-8"))
+    meta["rosbag2_bagfile_information"]["relative_file_paths"] = [f"archive/{active_file.name}"]
+    metadata_path.write_text(yaml.safe_dump(meta, sort_keys=False), encoding="utf-8")
+
+    source = discover_bags([active_dir])[0]
+    output = tmp_path / "output"
+    scan_bag(source, output, batch_size=10)
+
+    index_topics = set(pl.read_parquet(output / "message_index.parquet")["topic"].to_list())
+    connection_topics = set(pl.read_parquet(output / "connections.parquet")["topic"].to_list())
+    assert index_topics == {"/active"}
+    assert connection_topics == {"/active"}
+    assert "/nested_other" not in connection_topics
