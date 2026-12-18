@@ -123,16 +123,14 @@ export default function App() {
     [chooseDataset, setActiveView],
   );
 
-  const handleNavigationHandled = useCallback(
-    (token) => {
-      if (selectedDatasetId) remember("workbench.dataset", selectedDatasetId);
+  const handleNavigationHandled = useCallback((token) => {
+    setNavigationTarget((current) => {
+      if (current?.token !== token) return current;
+      if (current.datasetId) remember("workbench.dataset", current.datasetId);
       clearRecordingDeepLinkParams();
-      setNavigationTarget((current) =>
-        current?.token === token ? null : current,
-      );
-    },
-    [selectedDatasetId],
-  );
+      return null;
+    });
+  }, []);
 
   // On initial catalog resolution in offline mode, land on a supported view for the selected dataset.
   useEffect(() => {

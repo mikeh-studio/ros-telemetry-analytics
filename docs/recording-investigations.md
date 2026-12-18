@@ -51,7 +51,7 @@ one previous completed analysis. The packaged catalog is
 repository overrides in `configs/incident_explanations.yaml`. These rules do not
 change the detector thresholds in analysis profiles.
 
-Each prepared bundle (`bundle_schema_version: 2`, `analysis_engine_version: 7`)
+Each prepared bundle (`bundle_schema_version: 2`, `analysis_engine_version: 8`)
 adds `events.parquet` (canonical 15-column schema), `event_evidence.parquet`,
 `incidents.json`, `tf_qos_audit.json`, `connections.parquet`, and
 `domain_records/clock.parquet`, all covered by a per-artifact SHA-256 manifest

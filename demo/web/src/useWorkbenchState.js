@@ -44,19 +44,20 @@ export default function useWorkbenchState({ onUploaded } = {}) {
   const [datasetsLoaded, setDatasetsLoaded] = useState(false);
   const [localization, setLocalization] = useState(EMPTY_LOCALIZATION);
   const [datasetCatalog, setDatasetCatalog] = useState(EMPTY_DATASETS);
-  const [selectedDatasetId, setSelectedDatasetId] = useState(() => {
-    const fromUrl = new URLSearchParams(window.location.search).get("dataset");
-    return (
-      fromUrl || saved("workbench.dataset", EMPTY_DATASETS.default_dataset_id)
-    );
-  });
+  const initialUrlDatasetRef = useRef(
+    new URLSearchParams(window.location.search).get("dataset") || "",
+  );
+  const [selectedDatasetId, setSelectedDatasetId] = useState(
+    () =>
+      initialUrlDatasetRef.current ||
+      saved("workbench.dataset", EMPTY_DATASETS.default_dataset_id),
+  );
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const uploadDialog = useRef(null);
   const datasetSelectionTouched = useRef(
     Boolean(
-      new URLSearchParams(window.location.search).get("dataset") ||
-        saved("workbench.dataset", ""),
+      initialUrlDatasetRef.current || saved("workbench.dataset", ""),
     ),
   );
   const [catalogNotice, setCatalogNotice] = useState("");
@@ -97,7 +98,10 @@ export default function useWorkbenchState({ onUploaded } = {}) {
           ) ||
           current === currentLiveId.current
         ) {
-          if (current) remember("workbench.dataset", current);
+          if (initialUrlDatasetRef.current && current === initialUrlDatasetRef.current) {
+            remember("workbench.dataset", current);
+            initialUrlDatasetRef.current = "";
+          }
           return current;
         }
         const next =

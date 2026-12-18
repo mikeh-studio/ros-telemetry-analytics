@@ -3006,4 +3006,48 @@ describe("ROS Workbench", () => {
       expect(screen.getByLabelText("Dataset")).toHaveValue("ds_b");
     });
   });
+
+  it("does not persist automatic placeholder dataset selection on a fresh visit", async () => {
+    localStorage.clear();
+    window.history.replaceState(null, "", "/?view=recordings");
+
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: "ready", mode: "offline" }),
+        });
+      }
+      if (url.includes("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "server_default",
+            datasets: [
+              {
+                dataset_id: "warehouse_run_17",
+                name: "Warehouse 17",
+                capabilities: { recordings: "ready", localization: "not_prepared" },
+              },
+              {
+                dataset_id: "server_default",
+                name: "Server Default",
+                capabilities: { recordings: "ready", localization: "not_prepared" },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/investigations/")) {
+        return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Dataset")).toHaveValue("server_default");
+    });
+    expect(localStorage.getItem("workbench.dataset")).toBeNull();
+  });
 });
