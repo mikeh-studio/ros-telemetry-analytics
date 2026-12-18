@@ -3027,6 +3027,7 @@ describe("ROS Workbench", () => {
               {
                 dataset_id: "warehouse_run_17",
                 name: "Warehouse 17",
+                catalog_visible: false,
                 capabilities: { recordings: "ready", localization: "not_prepared" },
               },
               {

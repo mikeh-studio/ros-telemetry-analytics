@@ -109,12 +109,13 @@ export default function useWorkbenchState({ onUploaded } = {}) {
           entries.find((d) => d.catalog_visible !== false)?.dataset_id ||
           entries[0]?.dataset_id ||
           EMPTY_DATASETS.default_dataset_id;
-        if (datasetSelectionTouched.current)
+        if (datasetSelectionTouched.current) {
           setCatalogNotice(
             "The previous dataset is no longer available. Selected the catalog default.",
           );
-        remember("workbench.dataset", next);
-        clearRecordingDeepLinkParams();
+          remember("workbench.dataset", next);
+          clearRecordingDeepLinkParams();
+        }
         return next;
       });
       setDatasetCatalog({
