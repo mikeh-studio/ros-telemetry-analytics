@@ -3668,16 +3668,11 @@ footer {
     display: none;
   }
   .workbench-theme .workspace-tabs {
-    grid-template-columns: repeat(
-      var(--workspace-columns, 3),
-      minmax(max-content, 1fr)
-    );
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
+    grid-template-columns: repeat(var(--workspace-columns, 3), minmax(0, 1fr));
   }
   .workbench-theme .workspace-tabs button {
-    font-size: 16px;
-    padding: 8px 10px;
+    font-size: 14px;
+    padding: 8px 6px;
     grid-template-rows: 22px minmax(18px, auto);
   }
   .workbench-theme .workspace-tabs .tab-icon {
