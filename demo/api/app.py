@@ -51,17 +51,24 @@ if MAX_UPLOAD_BYTES <= 0:
     raise ValueError("DATASET_UPLOAD_MAX_BYTES must be a positive integer")
 VALID_WORKBENCH_MODES = frozenset({"offline", "streaming"})
 TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _content_security_policy(*, analytics: bool = False) -> str:
+    tag = " https://www.googletagmanager.com" if analytics else ""
+    endpoints = f"{tag} https://*.google-analytics.com" if analytics else ""
+    return (
+        f"default-src 'self'; img-src 'self' data:{endpoints}; style-src 'self' 'unsafe-inline'; "
+        f"script-src 'self'{tag}; connect-src 'self'{endpoints}; font-src 'self' data:; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    )
+
+
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
     ("Referrer-Policy", "no-referrer"),
     ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
-    (
-        "Content-Security-Policy",
-        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-        "script-src 'self'; connect-src 'self'; font-src 'self' data:; "
-        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-    ),
+    ("Content-Security-Policy", _content_security_policy()),
 )
 DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
 PUBLIC_DEMO_HIDDEN_PATHS = DOCS_PATHS | {"/openapi.json"}
@@ -1305,7 +1312,7 @@ def mount_static_ui(target_app: FastAPI, static_dir: Path | None = None) -> bool
     index_file = directory / "index.html"
 
     @target_app.get("/{full_path:path}", include_in_schema=False)
-    async def serve_spa(full_path: str) -> FileResponse:
+    async def serve_spa(full_path: str, request: Request) -> FileResponse:
         if full_path == "api" or full_path.startswith("api/") or full_path == "healthz":
             raise HTTPException(status_code=404, detail="Not Found")
         if full_path:
@@ -1320,7 +1327,10 @@ def mount_static_ui(target_app: FastAPI, static_dir: Path | None = None) -> bool
                 cache = IMMUTABLE_ASSET_CACHE if fingerprinted else STATIC_FILE_CACHE
                 return FileResponse(candidate, headers={"Cache-Control": cache})
         # The SPA shell names the current asset hashes, so always revalidate it.
-        return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
+        headers = {"Cache-Control": "no-cache"}
+        if public_demo_mode() and request.url.hostname == "ros.mikeyh.com":
+            headers["Content-Security-Policy"] = _content_security_policy(analytics=True)
+        return FileResponse(index_file, headers=headers)
 
     return True
 
