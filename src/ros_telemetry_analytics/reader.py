@@ -18,6 +18,7 @@ from rosbags.highlevel import AnyReader
 from rosbags.typesys import Stores, get_typestore
 
 from ros_telemetry_analytics.config import DomainAnalyticsConfig
+from ros_telemetry_analytics.discovery import _source_files
 from ros_telemetry_analytics.domain import DomainRecordWriter
 from ros_telemetry_analytics.models import BagSource
 
@@ -420,11 +421,45 @@ def _serialize_qos_profiles(profiles: list[dict[str, Any]]) -> str:
     return json.dumps(profiles, sort_keys=True, separators=(",", ":"))
 
 
+def _declared_bag_segments(source_path: Path, suffix: str) -> list[Path]:
+    """Return declared ROS 2 bag segment files matching suffix without sweeping sibling files."""
+    if source_path.is_file():
+        return [source_path] if source_path.suffix.lower() == suffix else []
+    resolved_root = source_path.resolve()
+    metadata_path = resolved_root / "metadata.yaml"
+    if metadata_path.is_file():
+        try:
+            payload = yaml.safe_load(metadata_path.read_text(encoding="utf-8")) or {}
+            info = payload.get("rosbag2_bagfile_information", {})
+            declared = info.get("relative_file_paths") if isinstance(info, dict) else None
+        except (OSError, yaml.YAMLError, AttributeError):
+            declared = None
+        if isinstance(declared, list):
+            segments: list[Path] = []
+            seen: set[Path] = set()
+            for relative in declared:
+                if not isinstance(relative, str) or Path(relative).is_absolute():
+                    continue
+                candidate = (resolved_root / relative).resolve()
+                if (
+                    candidate.is_relative_to(resolved_root)
+                    and candidate.is_file()
+                    and candidate.suffix.lower() == suffix
+                    and candidate not in seen
+                ):
+                    seen.add(candidate)
+                    segments.append(candidate)
+            return segments
+    return sorted(
+        file_path for file_path in _source_files(source_path) if file_path.suffix.lower() == suffix
+    )
+
+
 def _mcap_connection_rows(
     source: BagSource,
     fallback_qos: dict[tuple[str, str], Any],
 ) -> list[dict[str, Any]]:
-    files = [source.path] if source.path.is_file() else sorted(source.path.glob("*.mcap"))
+    files = _declared_bag_segments(source.path, ".mcap")
     rows: list[dict[str, Any]] = []
     seen: set[tuple[int, str, str, str, str]] = set()
     for file_path in files:
@@ -480,7 +515,7 @@ def _sqlite_connection_rows(
     source: BagSource,
     fallback_qos: dict[tuple[str, str], Any],
 ) -> list[dict[str, Any]]:
-    files = [source.path] if source.path.is_file() else sorted(source.path.glob("*.db3"))
+    files = _declared_bag_segments(source.path, ".db3")
     rows: list[dict[str, Any]] = []
     seen: set[tuple[int, str, str, str, str]] = set()
     for file_path in files:

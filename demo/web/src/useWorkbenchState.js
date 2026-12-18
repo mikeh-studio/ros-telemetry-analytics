@@ -13,6 +13,22 @@ import {
   EMPTY_LOCALIZATION,
 } from "./workbenchConfig";
 
+const RECORDING_DEEP_LINK_PARAMS = ["dataset", "incident", "t", "end"];
+
+export function clearRecordingDeepLinkParams() {
+  const url = new URL(window.location.href);
+  let changed = false;
+  for (const param of RECORDING_DEEP_LINK_PARAMS) {
+    if (url.searchParams.has(param)) {
+      url.searchParams.delete(param);
+      changed = true;
+    }
+  }
+  if (changed) {
+    window.history.replaceState(null, "", url);
+  }
+}
+
 // Owns replay connection, catalog selection, upload and authority state.
 export default function useWorkbenchState({ onUploaded } = {}) {
   const [snapshot, setSnapshot] = useState(EMPTY);
@@ -92,6 +108,7 @@ export default function useWorkbenchState({ onUploaded } = {}) {
             "The previous dataset is no longer available. Selected the catalog default.",
           );
         remember("workbench.dataset", next);
+        clearRecordingDeepLinkParams();
         return next;
       });
       setDatasetCatalog({
@@ -478,6 +495,7 @@ export default function useWorkbenchState({ onUploaded } = {}) {
     remember("workbench.dataset", id);
     setCatalogNotice("");
     setScenario("clean");
+    clearRecordingDeepLinkParams();
   }
 
   async function uploadDataset(event) {

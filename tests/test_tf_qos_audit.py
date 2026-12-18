@@ -1036,3 +1036,130 @@ def test_relative_tf_static_and_multiclock_per_topic_stats(tmp_path: Path) -> No
         f["topic"]: f for f in audit["findings"] if f["rule_id"] == "clock_backward_jump"
     }
     assert set(jump_findings.keys()) == {"/robot_a/clock", "/robot_c/clock"}
+
+
+def test_mixed_static_and_dynamic_tf_samples_are_separated_per_kind(tmp_path: Path) -> None:
+    import pytest
+
+    analysis_dir = tmp_path / "mixed_tf_analysis"
+    domain_dir = analysis_dir / "domain_records"
+    domain_dir.mkdir(parents=True)
+
+    # 1 /tf_static sample at t=0s + 4 regular 10 Hz /tf samples starting at t=10s
+    # on map -> base_link.
+    origin_ns = 1_000_000_000
+    rows = [
+        {
+            "bag_id": "bag_mixed",
+            "sequence": 0,
+            "topic": "/tf_static",
+            "timestamp_ns": origin_ns,
+            "source_timestamp_ns": 0,
+            "frame_id": "map",
+            "child_frame_id": "base_link",
+        }
+    ]
+    for i in range(4):
+        ts_ns = origin_ns + 10_000_000_000 + i * 100_000_000
+        rows.append(
+            {
+                "bag_id": "bag_mixed",
+                "sequence": i + 1,
+                "topic": "/tf",
+                "timestamp_ns": ts_ns,
+                "source_timestamp_ns": ts_ns,
+                "frame_id": "map",
+                "child_frame_id": "base_link",
+            }
+        )
+    pl.DataFrame(rows).write_parquet(domain_dir / "transforms.parquet")
+
+    audit = run_tf_qos_audit(
+        analysis_dir,
+        {
+            "dataset_id": "mixed_tf_ds",
+            "analysis_id": "7" * 32,
+            "bag_id": "bag_mixed",
+            "source_format": "rosbag2_mcap",
+            "origin_ns": str(origin_ns),
+        },
+    )
+    _assert_valid_audit(audit)
+
+    tf_graph = audit["tf_graph"]
+    assert tf_graph["static_edge_count"] == 1
+    assert tf_graph["dynamic_edge_count"] == 1
+    assert len(tf_graph["edges"]) == 2
+    assert tf_graph["component_count"] == 1
+    assert tf_graph["cycle_count"] == 0
+    assert tf_graph["parent_conflicts"] == []
+
+    edges_by_kind = {e["kind"]: e for e in tf_graph["edges"]}
+    assert set(edges_by_kind.keys()) == {"static", "dynamic"}
+
+    static_edge = edges_by_kind["static"]
+    assert static_edge["topics"] == ["/tf_static"]
+    assert static_edge["sample_count"] == 1
+    assert static_edge["rate_hz"] is None
+    assert static_edge["p95_gap_ms"] is None
+    assert static_edge["max_gap_ms"] is None
+    assert static_edge["header_skew_p95_ms"] is None
+    assert static_edge["coverage_gap_count"] == 0
+    assert static_edge["coverage_gaps"] == []
+
+    dynamic_edge = edges_by_kind["dynamic"]
+    assert dynamic_edge["topics"] == ["/tf"]
+    assert dynamic_edge["sample_count"] == 4
+    assert dynamic_edge["rate_hz"] == pytest.approx(10.0)
+    assert dynamic_edge["coverage_gap_count"] == 0
+    assert dynamic_edge["coverage_gaps"] == []
+    assert not any(f["rule_id"] == "tf_coverage_gap" for f in audit["findings"])
+
+    nodes_by_id = {n["frame_id"]: n for n in tf_graph["nodes"]}
+    assert nodes_by_id["map"]["out_degree"] == 1
+    assert nodes_by_id["base_link"]["in_degree"] == 1
+
+
+def test_large_tf_graph_keeps_all_nodes_consistent_with_edges(tmp_path: Path) -> None:
+    analysis_dir = tmp_path / "large_tf_analysis"
+    domain_dir = analysis_dir / "domain_records"
+    domain_dir.mkdir(parents=True)
+
+    # 520 frames (root_frame + 519 child frames) -> exceeds old 500-node cap!
+    origin_ns = 1_000_000_000
+    rows = [
+        {
+            "bag_id": "bag_large",
+            "sequence": i,
+            "topic": "/tf_static",
+            "timestamp_ns": origin_ns,
+            "source_timestamp_ns": 0,
+            "frame_id": "root_frame",
+            "child_frame_id": f"child_{i:04d}",
+        }
+        for i in range(519)
+    ]
+    pl.DataFrame(rows).write_parquet(domain_dir / "transforms.parquet")
+
+    audit = run_tf_qos_audit(
+        analysis_dir,
+        {
+            "dataset_id": "large_tf_ds",
+            "analysis_id": "8" * 32,
+            "bag_id": "bag_large",
+            "source_format": "rosbag2_mcap",
+            "origin_ns": str(origin_ns),
+        },
+    )
+    _assert_valid_audit(audit)
+
+    tf_graph = audit["tf_graph"]
+    node_ids = {node["frame_id"] for node in tf_graph["nodes"]}
+    assert len(tf_graph["nodes"]) == 520
+    assert len(node_ids) == 520
+    assert audit["summary"]["tf_frame_count"] == 520
+    for edge in tf_graph["edges"]:
+        assert edge["parent_frame"] in node_ids
+        assert edge["child_frame"] in node_ids
+    for root_id in tf_graph["roots"]:
+        assert root_id in node_ids

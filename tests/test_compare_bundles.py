@@ -644,3 +644,128 @@ def test_compare_bundles_on_real_tum_rgbd_bundles() -> None:
     md = render_comparison_markdown(result)
     assert str(REPO_ROOT) not in md
     assert "## Semantic Incident Group Deltas" in md
+
+
+def test_compare_bundles_inconclusive_when_only_zero_message_topic_is_shared(
+    tmp_path: Path,
+) -> None:
+    b_dir, b_meta = _write_bundle(
+        tmp_path / "base_zero_common",
+        dataset_id="base_zero_common",
+        name="Base Robot",
+        analysis_id="a" * 32,
+        bag_id="bag_a",
+        topics=[
+            {
+                "topic": "/camera/rgb",
+                "message_count": 30,
+                "mean_rate_hz": 30.0,
+                "max_inter_message_gap_s": 0.035,
+                "status": "ok",
+            },
+            {
+                "topic": "/common",
+                "message_count": 0,
+                "mean_rate_hz": None,
+                "max_inter_message_gap_s": None,
+                "status": "empty",
+            },
+        ],
+    )
+    c_dir, c_meta = _write_bundle(
+        tmp_path / "cand_zero_common",
+        dataset_id="cand_zero_common",
+        name="Candidate Robot",
+        analysis_id="b" * 32,
+        bag_id="bag_b",
+        topics=[
+            {
+                "topic": "/lidar/scan",
+                "message_count": 20,
+                "mean_rate_hz": 10.0,
+                "max_inter_message_gap_s": 0.1,
+                "status": "ok",
+            },
+            {
+                "topic": "/common",
+                "message_count": 0,
+                "mean_rate_hz": None,
+                "max_inter_message_gap_s": None,
+                "status": "empty",
+            },
+        ],
+    )
+
+    result = compare_bundles(b_dir, b_meta, c_dir, c_meta)
+    _validator().validate(result)
+    assert result["comparability"]["comparable"] is False
+    assert result["comparability"]["shared_topic_ratio"] == pytest.approx(0.0)
+    assert result["status"] == "INCONCLUSIVE"
+    assert any("inconclusive" in r.lower() for r in result["reasons"])
+
+
+def test_compare_bundles_incident_semantic_key_prefers_detector_member_topic(
+    tmp_path: Path,
+) -> None:
+    topics = [
+        {
+            "topic": "/odom",
+            "message_count": 100,
+            "mean_rate_hz": 50.0,
+            "max_inter_message_gap_s": 0.02,
+            "status": "ok",
+        },
+        {
+            "topic": "/robot/cmd_vel",
+            "message_count": 100,
+            "mean_rate_hz": 50.0,
+            "max_inter_message_gap_s": 0.02,
+            "status": "ok",
+        },
+    ]
+    b_dir, b_meta = _write_bundle(
+        tmp_path / "base_cmd",
+        dataset_id="base_cmd",
+        name="Base Command",
+        analysis_id="1" * 32,
+        bag_id="bag_1",
+        topics=topics,
+        events=[],
+        incidents=[],
+    )
+    c_dir, c_meta = _write_bundle(
+        tmp_path / "cand_cmd",
+        dataset_id="cand_cmd",
+        name="Candidate Command",
+        analysis_id="2" * 32,
+        bag_id="bag_2",
+        topics=topics,
+        events=[
+            {
+                "event_id": "ev_cmd_1",
+                "topic": "/robot/cmd_vel",
+                "domain": "command",
+                "event_type": "command_without_motion",
+                "severity": "warn",
+            }
+        ],
+        incidents=[
+            {
+                "incident_id": "inc_cmd_1",
+                "family": "motion_disagreement",
+                "title": "Velocity command without observed motion",
+                "topics": ["/odom", "/robot/cmd_vel"],
+                "severity": ["warn"],
+                "start_s": 4.0,
+                "end_s": 6.0,
+                "member_event_ids": ["ev_cmd_1"],
+            }
+        ],
+    )
+
+    result = compare_bundles(b_dir, b_meta, c_dir, c_meta)
+    _validator().validate(result)
+    assert len(result["incidents"]["groups"]) == 1
+    group = result["incidents"]["groups"][0]
+    assert group["event_type"] == "command_without_motion"
+    assert group["topic"] == "/robot/cmd_vel"

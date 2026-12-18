@@ -593,7 +593,7 @@ def search_corpus(
         ]
 
     available_topics_set: set[str] = set()
-    for frame in (snapshot.topics, snapshot.incident_members, snapshot.metrics):
+    for frame in (snapshot.topics, snapshot.incident_members):
         if frame.height > 0:
             available_topics_set.update(
                 val for val in frame["topic"].drop_nulls().unique().to_list() if val

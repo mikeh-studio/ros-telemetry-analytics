@@ -647,3 +647,99 @@ def test_cli_search_returns_nonzero_on_invalid_filter(tmp_path: Path, monkeypatc
     )
     err_payload = json.loads(capsys.readouterr().out)
     assert "Invalid severity" in err_payload["error"]
+
+
+def test_cli_search_includes_local_and_uploaded_recordings(
+    tmp_path: Path, write_serialized_bag, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import numpy as np
+    from rosbags.rosbag2 import StoragePlugin
+    from rosbags.typesys import Stores, get_typestore
+
+    from ros_telemetry_analytics import investigations as evidence
+
+    types = get_typestore(Stores.ROS2_HUMBLE).types
+
+    def make_image(stamp: int):
+        return types["sensor_msgs/msg/Image"](
+            types["std_msgs/msg/Header"](types["builtin_interfaces/msg/Time"](stamp, 0), "camera"),
+            2,
+            2,
+            "mono8",
+            0,
+            2,
+            np.array([10, 20, 30, 40], dtype=np.uint8),
+        )
+
+    local_dir = tmp_path / "local_bags"
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    output_dir = tmp_path / "investigations"
+
+    local_bag_dir = write_serialized_bag(
+        local_dir / "field_run",
+        [("/local/camera", make_image(i), i * 1_000_000_000) for i in range(4)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    local_mcap = next(local_bag_dir.glob("*.mcap"))
+
+    upload_bag_dir = write_serialized_bag(
+        tmp_path / "upload_staging",
+        [("/upload/camera", make_image(i), i * 1_000_000_000) for i in range(4)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    upload_mcap = upload_dir / "uploaded_mission.mcap"
+    upload_mcap.write_bytes(next(upload_bag_dir.glob("*.mcap")).read_bytes())
+
+    resolved = evidence.resolve_specs(tmp_path, upload_dir=upload_dir, local_roots=(local_mcap,))
+    local_id = next(key for key in resolved if key.startswith("local:"))
+    upload_id = "upload:uploaded_mission.mcap"
+    assert upload_id in resolved
+
+    evidence.build_bundle(
+        tmp_path, local_id, output_dir, upload_dir=upload_dir, local_roots=(local_mcap,)
+    )
+    evidence.build_bundle(
+        tmp_path, upload_id, output_dir, upload_dir=upload_dir, local_roots=(local_mcap,)
+    )
+
+    monkeypatch.delenv("LOCAL_BAG_ROOTS", raising=False)
+    monkeypatch.delenv("DATASET_UPLOAD_DIR", raising=False)
+
+    # 1. Explicit CLI flags (--input and --upload-dir)
+    code_flags = cli.main(
+        [
+            "search",
+            "--root",
+            str(tmp_path),
+            "--output",
+            str(output_dir),
+            "--input",
+            str(local_mcap),
+            "--upload-dir",
+            str(upload_dir),
+            "--json",
+        ]
+    )
+    assert code_flags == 0
+    payload_flags = json.loads(capsys.readouterr().out)
+    ids_flags = {row["dataset_id"] for row in payload_flags["recordings"]}
+    assert ids_flags == {local_id, upload_id}
+
+    # 2. Environment variables (LOCAL_BAG_ROOTS with empty segments + DATASET_UPLOAD_DIR)
+    monkeypatch.setenv("LOCAL_BAG_ROOTS", f"{os.pathsep}{local_mcap}{os.pathsep}")
+    monkeypatch.setenv("DATASET_UPLOAD_DIR", str(upload_dir))
+    code_env = cli.main(
+        [
+            "search",
+            "--root",
+            str(tmp_path),
+            "--output",
+            str(output_dir),
+            "--json",
+        ]
+    )
+    assert code_env == 0
+    payload_env = json.loads(capsys.readouterr().out)
+    ids_env = {row["dataset_id"] for row in payload_env["recordings"]}
+    assert ids_env == {local_id, upload_id}

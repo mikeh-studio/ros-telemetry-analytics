@@ -14,7 +14,9 @@ import LocalizationOverview from "./LocalizationOverview";
 import RecordingInvestigation from "./RecordingInvestigation";
 import CorpusSearch from "./CorpusSearch";
 import RecordingCompare from "./RecordingCompare";
-import useWorkbenchState from "./useWorkbenchState";
+import useWorkbenchState, {
+  clearRecordingDeepLinkParams,
+} from "./useWorkbenchState";
 import useWorkspaceView from "./useWorkspaceView";
 import { API_URL, EMPTY_LOCALIZATION } from "./workbenchConfig";
 
@@ -122,6 +124,7 @@ export default function App() {
   );
 
   const handleNavigationHandled = useCallback((token) => {
+    clearRecordingDeepLinkParams();
     setNavigationTarget((current) =>
       current?.token === token ? null : current,
     );
@@ -197,6 +200,7 @@ export default function App() {
   const handleSelectDataset = useCallback(
     (id) => {
       initialOfflineHandoffDone.current = true;
+      setNavigationTarget(null);
       chooseDataset(id);
       const nextDataset = availableDatasets.find((d) => d.dataset_id === id);
       if (

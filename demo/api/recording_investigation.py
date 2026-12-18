@@ -194,13 +194,17 @@ def router(
             min_gap_increase_ms=min_gap_increase_ms,
         )
 
-    def _load_for_compare(dataset_id: str) -> tuple[Path, dict[str, Any]]:
+    def _load_for_compare(
+        dataset_id: str, analysis_id: str | None = None
+    ) -> tuple[Path, dict[str, Any]]:
         specs = evidence.resolve_specs(root, **_dynamic_kwargs())
         spec = specs.get(dataset_id)
         if spec is None:
             raise HTTPException(404, f"Unknown recording dataset: {dataset_id}")
         try:
-            return evidence.load_bundle(root, output, dataset_id, spec=spec, **_bundle_kwargs())
+            return evidence.load_bundle(
+                root, output, dataset_id, analysis_id, spec=spec, **_bundle_kwargs()
+            )
         except (FileNotFoundError, ValueError, OSError, KeyError) as exc:
             raise HTTPException(
                 409, f"Recording evidence for {dataset_id} is not prepared or is stale"
@@ -212,12 +216,15 @@ def router(
         rate_drop_ratio: float,
         gap_increase_ratio: float,
         min_gap_increase_ms: float,
+        *,
+        baseline_analysis_id: str | None = None,
+        candidate_analysis_id: str | None = None,
     ) -> dict[str, Any]:
         if baseline == candidate:
             raise HTTPException(422, "Baseline and candidate must be different recordings")
         # Always enforce registration, allowlist and freshness before consulting the cache.
-        b_dir, b_meta = _load_for_compare(baseline)
-        c_dir, c_meta = _load_for_compare(candidate)
+        b_dir, b_meta = _load_for_compare(baseline, baseline_analysis_id)
+        c_dir, c_meta = _load_for_compare(candidate, candidate_analysis_id)
         try:
             result = cached_compare(
                 baseline,
@@ -285,24 +292,40 @@ def router(
     def compare(
         baseline: str = Query(min_length=1, max_length=256),
         candidate: str = Query(min_length=1, max_length=256),
+        baseline_analysis_id: str | None = Query(default=None, min_length=32, max_length=32),
+        candidate_analysis_id: str | None = Query(default=None, min_length=32, max_length=32),
         rate_drop_ratio: float = Query(default=0.2, ge=0.0, le=1.0, allow_inf_nan=False),
         gap_increase_ratio: float = Query(default=1.5, gt=0.0, le=100.0, allow_inf_nan=False),
         min_gap_increase_ms: float = Query(default=25.0, ge=0.0, le=60000.0, allow_inf_nan=False),
     ):
         return _run_compare(
-            baseline, candidate, rate_drop_ratio, gap_increase_ratio, min_gap_increase_ms
+            baseline,
+            candidate,
+            rate_drop_ratio,
+            gap_increase_ratio,
+            min_gap_increase_ms,
+            baseline_analysis_id=baseline_analysis_id,
+            candidate_analysis_id=candidate_analysis_id,
         )
 
     @routes.get("/compare/markdown")
     def compare_markdown(
         baseline: str = Query(min_length=1, max_length=256),
         candidate: str = Query(min_length=1, max_length=256),
+        baseline_analysis_id: str | None = Query(default=None, min_length=32, max_length=32),
+        candidate_analysis_id: str | None = Query(default=None, min_length=32, max_length=32),
         rate_drop_ratio: float = Query(default=0.2, ge=0.0, le=1.0, allow_inf_nan=False),
         gap_increase_ratio: float = Query(default=1.5, gt=0.0, le=100.0, allow_inf_nan=False),
         min_gap_increase_ms: float = Query(default=25.0, ge=0.0, le=60000.0, allow_inf_nan=False),
     ):
         comparison = _run_compare(
-            baseline, candidate, rate_drop_ratio, gap_increase_ratio, min_gap_increase_ms
+            baseline,
+            candidate,
+            rate_drop_ratio,
+            gap_increase_ratio,
+            min_gap_increase_ms,
+            baseline_analysis_id=baseline_analysis_id,
+            candidate_analysis_id=candidate_analysis_id,
         )
         return Response(
             content=render_comparison_markdown(comparison),

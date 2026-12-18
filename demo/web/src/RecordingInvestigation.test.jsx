@@ -1535,3 +1535,188 @@ it("handles cold-load deep links when navigationTarget.datasetId is null and cle
     ).toBeDisabled();
   });
 });
+
+it("waits for activation revalidation before consuming navigationTarget when returning to a rebuilt recording", async () => {
+  const oldAnalysisId = "1".repeat(32);
+  const newAnalysisId = "2".repeat(32);
+  const oldMeta = {
+    ...metadata("a"),
+    analysis_id: oldAnalysisId,
+    duration_s: 20,
+    incident_count: 1,
+  };
+  const newMeta = {
+    ...metadata("a"),
+    analysis_id: newAnalysisId,
+    duration_s: 20,
+    incident_count: 1,
+  };
+  const oldInc = {
+    incident_id: "inc_old",
+    title: "Old analysis incident",
+    topics: ["/a"],
+    start_s: 1,
+    end_s: 2,
+    member_count: 1,
+    explanation_status: "supported",
+  };
+  const newInc = {
+    incident_id: "inc_new",
+    title: "Rebuilt analysis incident",
+    topics: ["/a"],
+    start_s: 7,
+    end_s: 8,
+    member_count: 1,
+    explanation_status: "supported",
+  };
+  const makeDetail = (entry, analysisId, text, ds, de, focus) => ({
+    ...entry,
+    analysis_id: analysisId,
+    display_start_s: ds,
+    display_end_s: de,
+    focus_s: focus,
+    plot_hints: [{ topic: "/a", field: "mean_intensity" }],
+    observations: [{ rule_id: "obs", text, evidence_refs: [] }],
+    evidence: [],
+    possibilities: [],
+    limits: [],
+    next_checks: [],
+    member_events: [],
+    member_offset: 0,
+  });
+
+  let metadataCallCount = 0;
+  let resolveRevalidation;
+  const fetch = vi.fn(async (url) => {
+    if (url.endsWith("/preparation")) return response({ status: "idle" });
+    if (url.endsWith("/investigations/a")) {
+      metadataCallCount += 1;
+      if (metadataCallCount === 1) return response(oldMeta);
+      return new Promise((resolve) => {
+        resolveRevalidation = () => resolve(response(newMeta));
+      });
+    }
+    if (url.includes("/incidents/inc_old?")) {
+      return response(
+        makeDetail(oldInc, oldAnalysisId, "Old incident detail", 0, 3, 1),
+      );
+    }
+    if (url.includes("/incidents/inc_new?")) {
+      return response(
+        makeDetail(
+          newInc,
+          newAnalysisId,
+          "Revalidated incident detail",
+          6,
+          9,
+          7,
+        ),
+      );
+    }
+    if (url.includes("/incidents?")) {
+      const analysisId = new URL(url, "http://test").searchParams.get(
+        "analysis_id",
+      );
+      if (analysisId === newAnalysisId) {
+        return response({
+          analysis_id: newAnalysisId,
+          total_count: 1,
+          incidents: [newInc],
+        });
+      }
+      return response({
+        analysis_id: oldAnalysisId,
+        total_count: 1,
+        incidents: [oldInc],
+      });
+    }
+    if (url.includes("/interval?")) {
+      const analysisId = new URL(url, "http://test").searchParams.get(
+        "analysis_id",
+      );
+      return response({ ...interval("a"), analysis_id: analysisId });
+    }
+    return response(oldMeta);
+  });
+  vi.stubGlobal("fetch", fetch);
+
+  const onNavigationHandled = vi.fn();
+  const { rerender } = render(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      onNavigationHandled={onNavigationHandled}
+    />,
+  );
+
+  // Initial mount loads old analysis and old incident.
+  expect(await screen.findByText("Old incident detail")).toBeInTheDocument();
+
+  // Switch away (e.g. to Corpus or Compare) while component stays mounted.
+  rerender(
+    <RecordingInvestigation
+      apiUrl=""
+      active={false}
+      datasetId="a"
+      onNavigationHandled={onNavigationHandled}
+    />,
+  );
+
+  // Return to the same dataset with a navigationTarget referencing the rebuilt analysis.
+  rerender(
+    <RecordingInvestigation
+      apiUrl=""
+      active
+      datasetId="a"
+      navigationTarget={{
+        token: 42,
+        datasetId: "a",
+        analysisId: newAnalysisId,
+        incidentId: "inc_new",
+        startS: 7,
+        endS: 8,
+      }}
+      onNavigationHandled={onNavigationHandled}
+    />,
+  );
+
+  // Wait for activation revalidation request to start.
+  await waitFor(() => expect(resolveRevalidation).toBeDefined());
+
+  // Must NOT prematurely consume navigationTarget against stale retained detail.
+  expect(onNavigationHandled).not.toHaveBeenCalled();
+  expect(
+    screen.queryByText(/re-analyzed since the link was created/i),
+  ).not.toBeInTheDocument();
+  expect(
+    fetch.mock.calls.some(
+      ([url]) =>
+        url.includes("/incidents/inc_new?") &&
+        url.includes(`analysis_id=${oldAnalysisId}`),
+    ),
+  ).toBe(false);
+
+  // Complete activation revalidation with the new analysis_id.
+  await act(async () => {
+    resolveRevalidation();
+  });
+
+  // navigationTarget is now consumed cleanly against the authoritative revalidated detail.
+  expect(
+    await screen.findByText("Revalidated incident detail"),
+  ).toBeInTheDocument();
+  expect(onNavigationHandled).toHaveBeenCalledWith(42);
+  expect(
+    screen.queryByText(/re-analyzed since the link was created/i),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("slider", { name: "Recorded time cursor" }),
+  ).toHaveAttribute("min", "6");
+  expect(
+    screen.getByRole("slider", { name: "Recorded time cursor" }),
+  ).toHaveAttribute("max", "9");
+  expect(
+    screen.getByRole("slider", { name: "Recorded time cursor" }),
+  ).toHaveValue("7");
+});

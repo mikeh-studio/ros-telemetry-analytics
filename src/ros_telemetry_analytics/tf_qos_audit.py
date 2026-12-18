@@ -15,7 +15,6 @@ from ros_telemetry_analytics.domain_analysis import _graph_component_count, _gra
 from ros_telemetry_analytics.reader import parse_qos_profiles
 
 AUDIT_SCHEMA_VERSION = 1
-MAX_TF_NODES = 500
 MAX_COVERAGE_GAPS_PER_EDGE = 10
 
 _STATIC_QOS_TOPIC_SUFFIXES = ("/tf_static", "/map", "/robot_description")
@@ -220,7 +219,8 @@ def _audit_tf_graph(
         return empty_graph, [], 0
 
     reference_found: set[str] = set()
-    edge_groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    edge_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    pair_rows: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for row in frame.iter_rows(named=True):
         topic = str(row.get("topic") or "")
         if topic in reference_set:
@@ -230,9 +230,11 @@ def _audit_tf_graph(
         child = str(row.get("child_frame_id") or "")
         if not parent or not child:
             continue
-        edge_groups[(parent, child)].append(row)
+        kind = "static" if _is_static_tf_topic(topic) else "dynamic"
+        edge_groups[(parent, child, kind)].append(row)
+        pair_rows[(parent, child)].append(row)
 
-    edge_pairs = set(edge_groups.keys())
+    edge_pairs = set(pair_rows.keys())
     if not edge_pairs:
         empty_graph = {
             "available": False,
@@ -273,11 +275,10 @@ def _audit_tf_graph(
         for frame_id in all_frames
     ]
     nodes.sort(key=lambda item: (item["component_id"], not item["is_root"], item["frame_id"]))
-    bounded_nodes = nodes[:MAX_TF_NODES]
 
     # Detect multi-parent conflicts per child frame
     child_parent_spans: dict[str, list[tuple[str, int, int, str | None]]] = defaultdict(list)
-    for (parent, child), group_rows in edge_groups.items():
+    for (parent, child), group_rows in pair_rows.items():
         stamps = [int(row["timestamp_ns"]) for row in group_rows]
         primary_topic = sorted({str(row["topic"]) for row in group_rows if row.get("topic")})
         child_parent_spans[child].append(
@@ -323,13 +324,12 @@ def _audit_tf_graph(
     all_tf_topics: set[str] = set()
     findings: list[dict[str, Any]] = []
 
-    for parent, child in sorted(edge_pairs):
-        group_rows = edge_groups[(parent, child)]
+    for parent, child, kind in sorted(edge_groups):
+        group_rows = edge_groups[(parent, child, kind)]
         topics = sorted({str(row["topic"]) for row in group_rows if row.get("topic")})
         all_tf_topics.update(topics)
         message_types = sorted({msg_type for topic in topics for msg_type in topic_types[topic]})
-        is_static = bool(topics) and all(_is_static_tf_topic(topic) for topic in topics)
-        kind = "static" if is_static else "dynamic"
+        is_static = kind == "static"
         if is_static:
             static_edge_count += 1
         else:
@@ -553,7 +553,7 @@ def _audit_tf_graph(
 
     tf_graph = {
         "available": True,
-        "nodes": bounded_nodes,
+        "nodes": nodes,
         "edges": edges,
         "roots": roots,
         "component_count": component_count,

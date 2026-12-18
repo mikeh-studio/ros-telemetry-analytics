@@ -39,12 +39,39 @@ const DEFAULT_THRESHOLDS = {
   minGapIncreaseMs: "25",
 };
 
-function parseThreshold(raw, fallback, { min = 0, max = Infinity, exclusiveMin = false } = {}) {
-  const num = Number(raw);
-  if (raw === "" || !Number.isFinite(num)) return fallback;
-  if (exclusiveMin ? num <= min : num < min) return fallback;
-  if (num > max) return fallback;
-  return num;
+function validateThreshold(
+  raw,
+  { label, min = 0, max = Infinity, exclusiveMin = false },
+) {
+  const trimmed = String(raw ?? "").trim();
+  if (trimmed === "") {
+    return {
+      value: null,
+      error: `${label} is required (${exclusiveMin ? `> ${min}` : min} to ${max}).`,
+    };
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) {
+    return {
+      value: null,
+      error: `${label} must be a valid number.`,
+    };
+  }
+  if (exclusiveMin ? num <= min : num < min) {
+    return {
+      value: null,
+      error: exclusiveMin
+        ? `${label} must be greater than ${min}.`
+        : `${label} must be at least ${min}.`,
+    };
+  }
+  if (num > max) {
+    return {
+      value: null,
+      error: `${label} must be at most ${max}.`,
+    };
+  }
+  return { value: num, error: "" };
 }
 
 function formatDuration(seconds) {
@@ -185,9 +212,12 @@ export default function RecordingCompare({
   const [comparison, setComparison] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   const [copyBusy, setCopyBusy] = useState(false);
   const [copyStatus, setCopyStatus] = useState("");
+  const [copyIsError, setCopyIsError] = useState(false);
+  const [copyStale, setCopyStale] = useState(false);
   const [markdownFallback, setMarkdownFallback] = useState("");
   const copyTimerRef = useRef(null);
   const markdownAbortRef = useRef(null);
@@ -221,33 +251,46 @@ export default function RecordingCompare({
     setCandidate(readyDatasets[1].dataset_id);
   }, [readyDatasets, availablePresets, baseline, candidate]);
 
-  const effectiveThresholds = useMemo(
-    () => ({
-      rate_drop_ratio: parseThreshold(rateDropRatio, 0.2, { min: 0, max: 1 }),
-      gap_increase_ratio: parseThreshold(gapIncreaseRatio, 1.5, {
-        min: 0,
-        max: 100,
-        exclusiveMin: true,
-      }),
-      min_gap_increase_ms: parseThreshold(minGapIncreaseMs, 25.0, {
-        min: 0,
-        max: 60000,
-      }),
-    }),
-    [rateDropRatio, gapIncreaseRatio, minGapIncreaseMs],
-  );
+  const thresholdValidation = useMemo(() => {
+    const rate = validateThreshold(rateDropRatio, {
+      label: "Rate drop warn",
+      min: 0,
+      max: 1,
+    });
+    const gapRatio = validateThreshold(gapIncreaseRatio, {
+      label: "Gap ratio warn",
+      min: 0,
+      max: 100,
+      exclusiveMin: true,
+    });
+    const minGapMs = validateThreshold(minGapIncreaseMs, {
+      label: "Min gap increase ms",
+      min: 0,
+      max: 60000,
+    });
+    return {
+      rate,
+      gapRatio,
+      minGapMs,
+      hasError: Boolean(rate.error || gapRatio.error || minGapMs.error),
+    };
+  }, [rateDropRatio, gapIncreaseRatio, minGapIncreaseMs]);
+
+  const hasThresholdError = thresholdValidation.hasError;
 
   const queryParams = useMemo(() => {
-    if (!baseline || !candidate || baseline === candidate) return "";
+    if (!baseline || !candidate || baseline === candidate || hasThresholdError) {
+      return "";
+    }
     const params = new URLSearchParams({
       baseline,
       candidate,
-      rate_drop_ratio: String(effectiveThresholds.rate_drop_ratio),
-      gap_increase_ratio: String(effectiveThresholds.gap_increase_ratio),
-      min_gap_increase_ms: String(effectiveThresholds.min_gap_increase_ms),
+      rate_drop_ratio: String(thresholdValidation.rate.value),
+      gap_increase_ratio: String(thresholdValidation.gapRatio.value),
+      min_gap_increase_ms: String(thresholdValidation.minGapMs.value),
     });
     return params.toString();
-  }, [baseline, candidate, effectiveThresholds]);
+  }, [baseline, candidate, hasThresholdError, thresholdValidation]);
 
   useEffect(() => {
     markdownAbortRef.current?.abort();
@@ -258,15 +301,26 @@ export default function RecordingCompare({
     }
     setCopyBusy(false);
     setCopyStatus("");
+    setCopyIsError(false);
+    setCopyStale(false);
     setMarkdownFallback("");
   }, [queryParams]);
 
   useEffect(() => {
-    if (!active || !queryParams || readyDatasets.length < 2) return;
+    if (!active || !queryParams || readyDatasets.length < 2) {
+      setLoading(false);
+      if (hasThresholdError) {
+        setComparison(null);
+        setError("");
+      }
+      return;
+    }
     const controller = new AbortController();
     setLoading(true);
     setError("");
     setCopyStatus("");
+    setCopyIsError(false);
+    setCopyStale(false);
     setMarkdownFallback("");
 
     fetch(`${apiUrl}/api/investigations/compare?${queryParams}`, {
@@ -298,7 +352,14 @@ export default function RecordingCompare({
       });
 
     return () => controller.abort();
-  }, [active, apiUrl, queryParams, readyDatasets.length]);
+  }, [
+    active,
+    apiUrl,
+    queryParams,
+    readyDatasets.length,
+    hasThresholdError,
+    reloadNonce,
+  ]);
 
   const handleBaselineChange = (nextBaseline) => {
     setBaseline(nextBaseline);
@@ -333,7 +394,8 @@ export default function RecordingCompare({
   };
 
   const handleCopyMarkdown = async () => {
-    if (!queryParams || !comparison || error || loading) return;
+    if (hasThresholdError || !queryParams || !comparison || error || loading)
+      return;
     markdownAbortRef.current?.abort();
     const controller = new AbortController();
     markdownAbortRef.current = controller;
@@ -343,15 +405,36 @@ export default function RecordingCompare({
     }
     setCopyBusy(true);
     setCopyStatus("");
+    setCopyIsError(false);
+    setCopyStale(false);
     setMarkdownFallback("");
     try {
+      const markdownParams = new URLSearchParams(queryParams);
+      if (comparison.baseline?.analysis_id) {
+        markdownParams.set(
+          "baseline_analysis_id",
+          comparison.baseline.analysis_id,
+        );
+      }
+      if (comparison.candidate?.analysis_id) {
+        markdownParams.set(
+          "candidate_analysis_id",
+          comparison.candidate.analysis_id,
+        );
+      }
       const response = await fetch(
-        `${apiUrl}/api/investigations/compare/markdown?${queryParams}`,
+        `${apiUrl}/api/investigations/compare/markdown?${markdownParams.toString()}`,
         { signal: controller.signal },
       );
       const text = await response.text();
       if (controller.signal.aborted) return;
       if (!response.ok) {
+        if (response.status === 409) {
+          setCopyStale(true);
+          throw new Error(
+            "A recording was rebuilt since this comparison loaded. Reload the comparison before exporting Markdown.",
+          );
+        }
         let detail = `Could not generate Markdown report (HTTP ${response.status})`;
         try {
           const parsed = JSON.parse(text);
@@ -368,6 +451,7 @@ export default function RecordingCompare({
         try {
           await navigator.clipboard.writeText(text);
           if (controller.signal.aborted) return;
+          setCopyIsError(false);
           setCopyStatus("Markdown report copied to clipboard.");
           if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
           copyTimerRef.current = window.setTimeout(
@@ -380,12 +464,14 @@ export default function RecordingCompare({
           /* Fall back to manual preview/download below */
         }
       }
+      setCopyIsError(false);
       setMarkdownFallback(text);
       setCopyStatus(
         "Clipboard access unavailable. Copy or download the Markdown report below.",
       );
     } catch (reason) {
       if (controller.signal.aborted || reason?.name === "AbortError") return;
+      setCopyIsError(true);
       setCopyStatus(reason.message || "Could not export Markdown report.");
     } finally {
       if (markdownAbortRef.current === controller) {
@@ -527,7 +613,12 @@ export default function RecordingCompare({
             className="compare-action-btn"
             onClick={handleCopyMarkdown}
             disabled={
-              copyBusy || !queryParams || !comparison || Boolean(error) || loading
+              copyBusy ||
+              hasThresholdError ||
+              !queryParams ||
+              !comparison ||
+              Boolean(error) ||
+              loading
             }
           >
             {copyStatus.includes("copied") ? (
@@ -634,9 +725,24 @@ export default function RecordingCompare({
               max="1"
               step="0.05"
               value={rateDropRatio}
+              aria-invalid={Boolean(thresholdValidation.rate.error)}
+              aria-describedby={
+                thresholdValidation.rate.error
+                  ? "compare-rate-drop-error"
+                  : undefined
+              }
               onChange={(event) => setRateDropRatio(event.target.value)}
             />
             <small>Fraction (0.2 = 20% drop)</small>
+            {thresholdValidation.rate.error && (
+              <small
+                id="compare-rate-drop-error"
+                className="compare-threshold-error"
+                role="alert"
+              >
+                {thresholdValidation.rate.error}
+              </small>
+            )}
           </label>
           <label className="compare-threshold-field">
             <span>Gap ratio warn</span>
@@ -646,9 +752,24 @@ export default function RecordingCompare({
               max="100"
               step="0.1"
               value={gapIncreaseRatio}
+              aria-invalid={Boolean(thresholdValidation.gapRatio.error)}
+              aria-describedby={
+                thresholdValidation.gapRatio.error
+                  ? "compare-gap-ratio-error"
+                  : undefined
+              }
               onChange={(event) => setGapIncreaseRatio(event.target.value)}
             />
             <small>Multiplier (1.5 = 1.5× max gap)</small>
+            {thresholdValidation.gapRatio.error && (
+              <small
+                id="compare-gap-ratio-error"
+                className="compare-threshold-error"
+                role="alert"
+              >
+                {thresholdValidation.gapRatio.error}
+              </small>
+            )}
           </label>
           <label className="compare-threshold-field">
             <span>Min gap increase ms</span>
@@ -658,9 +779,24 @@ export default function RecordingCompare({
               max="60000"
               step="5"
               value={minGapIncreaseMs}
+              aria-invalid={Boolean(thresholdValidation.minGapMs.error)}
+              aria-describedby={
+                thresholdValidation.minGapMs.error
+                  ? "compare-min-gap-error"
+                  : undefined
+              }
               onChange={(event) => setMinGapIncreaseMs(event.target.value)}
             />
             <small>Minimum delta to flag (ms)</small>
+            {thresholdValidation.minGapMs.error && (
+              <small
+                id="compare-min-gap-error"
+                className="compare-threshold-error"
+                role="alert"
+              >
+                {thresholdValidation.minGapMs.error}
+              </small>
+            )}
           </label>
           <div className="compare-threshold-actions">
             <button
@@ -674,9 +810,32 @@ export default function RecordingCompare({
         </div>
       </div>
 
+      {hasThresholdError && !thresholdsOpen && (
+        <div className="compare-error" role="alert">
+          <p>
+            One or more comparison thresholds are invalid. Open Thresholds to
+            fix them.
+          </p>
+        </div>
+      )}
+
       {copyStatus && (
-        <div className="compare-copy-status" role="status">
+        <div
+          className={`compare-copy-status${copyIsError ? " is-error" : ""}`}
+          role={copyIsError ? "alert" : "status"}
+        >
           <p>{copyStatus}</p>
+          {copyStale && (
+            <div className="compare-markdown-fallback-actions">
+              <button
+                type="button"
+                className="compare-action-btn"
+                onClick={() => setReloadNonce((n) => n + 1)}
+              >
+                Reload comparison
+              </button>
+            </div>
+          )}
           {markdownFallback && (
             <div className="compare-markdown-fallback">
               <div className="compare-markdown-fallback-actions">
@@ -693,6 +852,8 @@ export default function RecordingCompare({
                   onClick={() => {
                     setMarkdownFallback("");
                     setCopyStatus("");
+                    setCopyIsError(false);
+                    setCopyStale(false);
                   }}
                 >
                   Dismiss
@@ -721,7 +882,7 @@ export default function RecordingCompare({
         </div>
       )}
 
-      {!loading && !error && comparison && (
+      {!loading && !error && !hasThresholdError && comparison && (
         <div className="compare-results">
           <section
             className="compare-verdict-banner"

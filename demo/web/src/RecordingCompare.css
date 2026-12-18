@@ -191,6 +191,14 @@
   letter-spacing: normal;
 }
 
+.compare-threshold-field input[aria-invalid="true"] {
+  border-color: var(--red, #ec625f);
+}
+
+.compare-threshold-field small.compare-threshold-error {
+  color: #f29592;
+}
+
 .compare-threshold-actions {
   align-self: center;
 }
@@ -203,6 +211,15 @@
   padding: 12px 16px;
   margin-bottom: 16px;
   font-size: 13px;
+}
+
+.compare-copy-status.is-error {
+  border-left-color: var(--red, #ec625f);
+  color: #f29592;
+}
+
+.compare-copy-status.is-error .compare-markdown-fallback-actions {
+  margin-top: 8px;
 }
 
 .compare-markdown-fallback {

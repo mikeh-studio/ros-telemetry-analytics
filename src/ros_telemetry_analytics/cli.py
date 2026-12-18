@@ -183,6 +183,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Project root containing configs/investigations.yaml (default: auto-detect).",
     )
+    search_parser.add_argument(
+        "--input",
+        type=_path,
+        action="append",
+        dest="inputs",
+        help="Local bag file or directory root; repeatable. Also honors LOCAL_BAG_ROOTS.",
+    )
+    search_parser.add_argument(
+        "--upload-dir",
+        type=_path,
+        default=None,
+        help="Directory of uploaded recordings. Also honors DATASET_UPLOAD_DIR.",
+    )
     search_parser.add_argument("--q", default=None, help="Literal substring query.")
     search_parser.add_argument("--topic", default=None, help="Filter by topic (substring match).")
     search_parser.add_argument("--event-type", default=None, help="Filter by detector event type.")
@@ -344,10 +357,24 @@ def _format_search_summary(result: dict) -> str:
 
 def _search(args: argparse.Namespace) -> int:
     root = args.root.resolve() if args.root is not None else _default_project_root()
+    env_roots = [
+        _path(segment.strip())
+        for segment in os.environ.get("LOCAL_BAG_ROOTS", "").split(os.pathsep)
+        if segment.strip()
+    ]
+    local_roots = tuple([*(args.inputs or ()), *env_roots])
+    env_upload_dir = os.environ.get("DATASET_UPLOAD_DIR", "").strip()
+    upload_dir = (
+        args.upload_dir
+        if args.upload_dir is not None
+        else (_path(env_upload_dir) if env_upload_dir else None)
+    )
     try:
         snapshot = CorpusIndex().load_for_workspace(
             root,
             args.output,
+            upload_dir=upload_dir,
+            local_roots=local_roots,
             allow_frozen_bundle=args.allow_frozen,
         )
         result = search_corpus(

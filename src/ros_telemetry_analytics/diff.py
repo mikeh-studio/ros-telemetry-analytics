@@ -740,9 +740,14 @@ def _incident_semantic_key(
     member_ids = [str(eid) for eid in (incident.get("member_event_ids") or []) if eid is not None]
     members = [event_lookup[eid] for eid in member_ids if eid in event_lookup]
 
-    topics = _string_values(incident.get("topics")) or _string_values(incident.get("topic"))
-    if not topics:
-        topics = [str(m["topic"]).strip() for m in members if m.get("topic")]
+    member_topics = [
+        str(m["topic"]).strip() for m in members if m.get("topic") and str(m["topic"]).strip()
+    ]
+    topics = (
+        member_topics
+        or _string_values(incident.get("topics"))
+        or _string_values(incident.get("topic"))
+    )
     sorted_topics = sorted(set(topics))
     primary_topic = sorted_topics[0] if sorted_topics else "(none)"
 
@@ -983,17 +988,30 @@ def compare_bundles(
         and candidate_duration > 0.0
         else None
     )
+    baseline_active_topics = {
+        str(row["topic"])
+        for row in baseline_artifacts.topic_health
+        if int(row.get("message_count") or 0) > 0
+    }
+    candidate_active_topics = {
+        str(row["topic"])
+        for row in candidate_artifacts.topic_health
+        if int(row.get("message_count") or 0) > 0
+    }
+    shared_active_topics = baseline_active_topics & candidate_active_topics
+    union_active_topics = baseline_active_topics | candidate_active_topics
     shared_topic_ratio = (
-        _finite_float(len(core.matched_topics) / core.total_unique_topics)
-        if core.total_unique_topics > 0
-        else None
+        _finite_float(len(shared_active_topics) / len(union_active_topics))
+        if union_active_topics
+        else 0.0
     )
-    comparable = bool(len(core.matched_topics) > 0)
+    comparable = bool(shared_active_topics)
 
     warnings: list[str] = []
     if not comparable:
         warnings.append(
-            "Recordings share no matched topics; regression comparison is inconclusive."
+            "No topics with recorded messages are shared between baseline and candidate; "
+            "regression comparison is inconclusive."
         )
     if duration_ratio is not None and (duration_ratio < 0.5 or duration_ratio > 2.0):
         warnings.append(
@@ -1003,7 +1021,7 @@ def compare_bundles(
         )
     if shared_topic_ratio is not None and 0.0 < shared_topic_ratio < 0.5:
         warnings.append(
-            f"Only {len(core.matched_topics)} of {core.total_unique_topics} unique topics "
+            f"Only {len(shared_active_topics)} of {len(union_active_topics)} unique active topics "
             f"({shared_topic_ratio * 100:.0f}%) are shared between recordings."
         )
     if baseline_meta.get("status") == "limited":
@@ -1018,7 +1036,7 @@ def compare_bundles(
         status = "INCONCLUSIVE"
         reasons.insert(
             0,
-            "No matched topics between baseline and candidate recordings; "
+            "No topics with recorded messages are shared between baseline and candidate; "
             "comparison is inconclusive.",
         )
     elif core.has_regression:

@@ -346,6 +346,8 @@ export default function RecordingInvestigation({
   const [incidentPlotHints, setIncidentPlotHints] = useState([]);
   const [tfQosOpen, setTfQosOpen] = useState(false);
   const [navigationNotice, setNavigationNotice] = useState("");
+  const [activationPending, setActivationPending] = useState(false);
+  const activationPendingRef = useRef(false);
   const loadedAnalysis = useRef(null);
   const focusedIncident = useRef(null);
   const userDismissedIncident = useRef(false);
@@ -465,17 +467,27 @@ export default function RecordingInvestigation({
   }, [selected, apiUrl, refresh]);
 
   useEffect(() => {
-    if (!active || !selected) return;
+    if (!active || !selected) {
+      activationPendingRef.current = false;
+      setActivationPending(false);
+      return;
+    }
     if (recordingStatus === "not_analyzed" && refresh === 0) {
       resetEvidence();
       setNotAnalyzed(true);
+      activationPendingRef.current = false;
+      setActivationPending(false);
       return;
     }
     if (recordingStatus === "stale" && refresh === 0) {
       resetEvidence();
+      activationPendingRef.current = false;
+      setActivationPending(false);
       return;
     }
     const controller = new AbortController();
+    activationPendingRef.current = true;
+    setActivationPending(true);
     get(
       `${apiUrl}/api/investigations/${encodeURIComponent(selected)}`,
       controller.signal,
@@ -488,7 +500,11 @@ export default function RecordingInvestigation({
           );
         // Revalidate on return without replacing the user's inspection context.
         const identity = `${selected}:${body.analysis_id}`;
-        if (loadedAnalysis.current === identity) return;
+        if (loadedAnalysis.current === identity) {
+          activationPendingRef.current = false;
+          setActivationPending(false);
+          return;
+        }
         resetEvidence();
         loadedAnalysis.current = identity;
         setNotAnalyzed(false);
@@ -497,6 +513,8 @@ export default function RecordingInvestigation({
         setDraft(bounds);
         setWindow(bounds);
         setCursor(0);
+        activationPendingRef.current = false;
+        setActivationPending(false);
       })
       .catch((reason) => {
         if (!controller.signal.aborted) {
@@ -506,6 +524,8 @@ export default function RecordingInvestigation({
           } else {
             setError(reason.message);
           }
+          activationPendingRef.current = false;
+          setActivationPending(false);
         }
       });
     return () => controller.abort();
@@ -561,7 +581,14 @@ export default function RecordingInvestigation({
   }, [incidentId, memberOffset, detail, selected, apiUrl]);
 
   useEffect(() => {
-    if (!active || !detail || detail.dataset_id !== selected) return;
+    if (
+      !active ||
+      !detail ||
+      detail.dataset_id !== selected ||
+      activationPending ||
+      activationPendingRef.current
+    )
+      return;
     if (
       !navigationTarget ||
       (navigationTarget.datasetId && navigationTarget.datasetId !== selected) ||
@@ -634,6 +661,7 @@ export default function RecordingInvestigation({
     detail,
     selected,
     active,
+    activationPending,
     incidentId,
     incident,
     onNavigationHandled,

@@ -979,6 +979,35 @@ def test_tier1_compare_search_and_tf_qos_routes(tmp_path: Path, write_serialized
     tiny_body = json.loads(tiny_raw)
     assert tiny_body["thresholds"]["gap_increase_ratio_warn"] == 1e-7
 
+    # 5. Optional analysis_id pinning on /compare and /compare/markdown returns 200 on match
+    # and 409 on mismatch (stale comparison export after rebuild).
+    pinned_params = {
+        "baseline": "run_a",
+        "candidate": "run_b",
+        "baseline_analysis_id": meta_a["analysis_id"],
+        "candidate_analysis_id": meta_b["analysis_id"],
+    }
+    assert request("GET", "/api/investigations/compare", pinned_params)[0] == 200
+    pinned_md_status, pinned_md_raw, _ = request(
+        "GET", "/api/investigations/compare/markdown", pinned_params
+    )
+    assert pinned_md_status == 200
+    pinned_md_text = pinned_md_raw.decode("utf-8")
+    assert "Run A" in pinned_md_text and "Run B" in pinned_md_text
+
+    stale_baseline_params = {
+        **pinned_params,
+        "baseline_analysis_id": "0" * 32,
+    }
+    stale_candidate_params = {
+        **pinned_params,
+        "candidate_analysis_id": "0" * 32,
+    }
+    assert request("GET", "/api/investigations/compare", stale_baseline_params)[0] == 409
+    assert request("GET", "/api/investigations/compare", stale_candidate_params)[0] == 409
+    assert request("GET", "/api/investigations/compare/markdown", stale_baseline_params)[0] == 409
+    assert request("GET", "/api/investigations/compare/markdown", stale_candidate_params)[0] == 409
+
 
 def test_corrupt_bundle_errors_return_409_and_never_leak_filesystem_paths(
     tmp_path: Path, monkeypatch, write_serialized_bag

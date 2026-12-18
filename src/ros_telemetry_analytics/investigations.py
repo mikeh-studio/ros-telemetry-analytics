@@ -100,15 +100,23 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=256)
 def checked_digest(path: str, size: int, mtime_ns: int, ctime_ns: int, inode: int) -> str:
     # Stat identity invalidates the cache, including edits that restore mtime.
     return sha256(Path(path))
 
 
+@lru_cache(maxsize=2048)
+def _checked_artifact_digest(path: str, size: int, mtime_ns: int, ctime_ns: int, inode: int) -> str:
+    # Separate artifact cache so bundle artifact checks never evict raw source digests.
+    return sha256(Path(path))
+
+
 def _checked_file_digest(path: Path) -> str:
     stat = path.stat()
-    return checked_digest(str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+    return _checked_artifact_digest(
+        str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+    )
 
 
 def _source_sha256(path: Path) -> str:

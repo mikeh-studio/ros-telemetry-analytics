@@ -116,3 +116,37 @@ def test_mcap_metadata_falls_back_when_summary_is_missing(
     topic = metadata["rosbag2_bagfile_information"]["topics_with_message_count"][0]
     assert topic["message_count"] == 1
     assert topic["topic_metadata"]["name"] == "/camera/image_raw"
+
+
+@pytest.mark.parametrize(
+    ("storage_plugin", "suffix"),
+    [(StoragePlugin.MCAP, ".mcap"), (StoragePlugin.SQLITE3, ".db3")],
+)
+def test_scan_reads_qos_connections_only_from_declared_bag_segments(
+    tmp_path: Path,
+    write_bag,
+    storage_plugin: StoragePlugin,
+    suffix: str,
+) -> None:
+    primary_dir = write_bag(
+        tmp_path / "primary_bag",
+        [("/camera/image_raw", "sensor_msgs/msg/Image", 1_000_000)],
+        storage_plugin=storage_plugin,
+    )
+    extra_dir = write_bag(
+        tmp_path / "extra_bag",
+        [("/unrelated", "std_msgs/msg/String", 2_000_000)],
+        storage_plugin=storage_plugin,
+    )
+    extra_file = next(extra_dir.glob(f"*{suffix}"))
+    # Place an undeclared sibling segment inside primary_dir (not listed in metadata.yaml).
+    (primary_dir / f"undeclared_sibling{suffix}").write_bytes(extra_file.read_bytes())
+
+    source = discover_bags([primary_dir])[0]
+    output = tmp_path / "output"
+    scan_bag(source, output, batch_size=10)
+
+    connections = pl.read_parquet(output / "connections.parquet")
+    connection_topics = set(connections["topic"].to_list())
+    assert "/camera/image_raw" in connection_topics
+    assert "/unrelated" not in connection_topics

@@ -763,3 +763,70 @@ def test_corpus_index_on_real_investigation_bundles() -> None:
     assert len(result["summary"]["available_topics"]) > 0
     serialized = json.dumps(result, allow_nan=False)
     assert str(REPO_ROOT) not in serialized
+
+
+def test_available_topics_excludes_unsearchable_metric_only_labels(tmp_path: Path) -> None:
+    bundle = _make_bundle(
+        tmp_path / "metric_labels",
+        dataset_id="metric_labels",
+        name="Metric Labels",
+        analysis_id="d" * 32,
+        topics=[
+            {"topic": "/odom", "message_count": 100},
+            {"topic": "/tf", "message_count": 200},
+        ],
+        metrics=[
+            {
+                "domain": "tf",
+                "topic": "*",
+                "metric": "tf_component_count",
+                "value": 1.0,
+                "unit": "count",
+            },
+            {
+                "domain": "tf",
+                "topic": "odom->base_link",
+                "metric": "tf_rate_hz",
+                "value": 50.0,
+                "unit": "Hz",
+            },
+        ],
+        events_df=pl.DataFrame(
+            [
+                {
+                    "event_id": "e_m1",
+                    "topic": "/cmd_vel",
+                    "domain": "command",
+                    "severity": "warn",
+                    "event_type": "command_without_motion",
+                    "start_s": 2.0,
+                    "end_s": 3.0,
+                    "observed_value": 0.5,
+                    "threshold": 0.1,
+                    "unit": "m/s",
+                    "detail": "cmd",
+                }
+            ]
+        ),
+        incidents=[
+            {
+                "incident_id": "inc_m1",
+                "family": "motion_disagreement",
+                "title": "Command without motion",
+                "topics": ["/cmd_vel"],
+                "severity": ["warn"],
+                "start_s": 2.0,
+                "end_s": 3.0,
+                "member_event_ids": ["e_m1"],
+            }
+        ],
+    )
+    snapshot = build_snapshot_from_bundles([bundle])
+    result = search_corpus(snapshot)
+    available = result["summary"]["available_topics"]
+    assert "*" not in available
+    assert "odom->base_link" not in available
+    assert available == ["/cmd_vel", "/odom", "/tf"]
+    for topic in available:
+        queried = search_corpus(snapshot, topic=topic)
+        assert queried["summary"]["matching_recording_count"] >= 1

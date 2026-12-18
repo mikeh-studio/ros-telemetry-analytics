@@ -562,4 +562,139 @@ describe("RecordingCompare", () => {
 
     clickSpy.mockRestore();
   });
+
+  it("pins Markdown export to displayed comparison analysis_ids and handles 409 rebuild conflicts cleanly", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(
+      <RecordingCompare
+        apiUrl="http://localhost:8000"
+        datasets={DATASETS}
+        active
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("REGRESSION")).toBeVisible();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Copy Markdown report/i }),
+    );
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+
+    const markdownCall = fetch.mock.calls.find(([url]) =>
+      url.includes("/api/investigations/compare/markdown?"),
+    );
+    expect(markdownCall).toBeDefined();
+    const markdownParams = new URL(markdownCall[0]).searchParams;
+    expect(markdownParams.get("baseline_analysis_id")).toBe("a".repeat(32));
+    expect(markdownParams.get("candidate_analysis_id")).toBe("b".repeat(32));
+
+    // Simulate a 409 conflict when a recording was rebuilt since the comparison loaded.
+    const originalFetch = fetch.getMockImplementation();
+    fetch.mockImplementation((url, options = {}) => {
+      if (url.includes("/api/investigations/compare/markdown?")) {
+        return Promise.resolve({
+          ok: false,
+          status: 409,
+          text: async () =>
+            JSON.stringify({
+              detail: "Analysis ID mismatch; recording was rebuilt.",
+            }),
+        });
+      }
+      return originalFetch(url, options);
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Copy Markdown report/i }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/rebuilt since this comparison loaded/i);
+    expect(alert).toHaveTextContent(/reload/i);
+
+    const compareCountBeforeReload = fetch.mock.calls.filter(
+      ([url]) =>
+        url.includes("/api/investigations/compare?") &&
+        !url.includes("/markdown?"),
+    ).length;
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Reload comparison/i }),
+    );
+
+    await waitFor(() => {
+      const compareCountAfterReload = fetch.mock.calls.filter(
+        ([url]) =>
+          url.includes("/api/investigations/compare?") &&
+          !url.includes("/markdown?"),
+      ).length;
+      expect(compareCountAfterReload).toBe(compareCountBeforeReload + 1);
+    });
+  });
+
+  it("rejects invalid comparison thresholds instead of substituting defaults and disables Copy Markdown until valid", async () => {
+    render(
+      <RecordingCompare
+        apiUrl="http://localhost:8000"
+        datasets={DATASETS}
+        active
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("REGRESSION")).toBeVisible();
+    });
+
+    const initialCompareCalls = fetch.mock.calls.filter(
+      ([url]) =>
+        url.includes("/api/investigations/compare?") &&
+        !url.includes("/markdown?"),
+    ).length;
+    expect(initialCompareCalls).toBe(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Thresholds/i }));
+
+    const rateInput = screen.getByLabelText(/Rate drop warn/i);
+    fireEvent.change(rateInput, { target: { value: "2" } });
+
+    expect(rateInput).toHaveAttribute("aria-invalid", "true");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Rate drop warn must be at most 1/i);
+    expect(
+      screen.getByRole("button", { name: /Copy Markdown report/i }),
+    ).toBeDisabled();
+
+    // No comparison fetch fired with silently substituted rate_drop_ratio=0.2.
+    const compareCallsWhileInvalid = fetch.mock.calls.filter(
+      ([url]) =>
+        url.includes("/api/investigations/compare?") &&
+        !url.includes("/markdown?"),
+    );
+    expect(compareCallsWhileInvalid).toHaveLength(initialCompareCalls);
+
+    // Entering a valid threshold clears the validation error, fetches with the new value, and re-enables Copy Markdown.
+    fireEvent.change(rateInput, { target: { value: "0.35" } });
+
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalledWith(
+        expect.stringContaining("rate_drop_ratio=0.35"),
+        expect.any(Object),
+      );
+      expect(
+        screen.getByRole("button", { name: /Copy Markdown report/i }),
+      ).toBeEnabled();
+    });
+    expect(rateInput).toHaveAttribute("aria-invalid", "false");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });
