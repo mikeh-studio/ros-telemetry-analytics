@@ -1,6 +1,8 @@
 import {
   PulseIcon,
   RecordIcon,
+  MagnifyingGlassIcon,
+  GitDiffIcon,
   NavigationArrowIcon,
 } from "@phosphor-icons/react";
 
@@ -11,6 +13,8 @@ export default function WorkbenchShell({
   offlineMode = false,
   publicDemo = false,
   hasLocalization = true,
+  showCorpus = true,
+  showCompare = true,
   dialog,
   children,
 }) {
@@ -19,6 +23,8 @@ export default function WorkbenchShell({
   const visibleTabs = [
     ...(!hideHealth ? [["health", "Telemetry", PulseIcon]] : []),
     ["recordings", "Recording", RecordIcon],
+    ...(showCorpus ? [["corpus", "Corpus", MagnifyingGlassIcon]] : []),
+    ...(showCompare ? [["compare", "Compare", GitDiffIcon]] : []),
     ...(showLocalization
       ? [["localization", "Localization", NavigationArrowIcon]]
       : []),

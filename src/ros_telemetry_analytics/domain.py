@@ -192,6 +192,17 @@ POINT_CLOUD_SCHEMA = pa.schema(
     ]
 )
 
+CLOCK_SCHEMA = pa.schema(
+    [
+        ("bag_id", pa.string()),
+        ("sequence", pa.int64()),
+        ("topic", pa.string()),
+        ("timestamp_ns", pa.int64()),
+        ("clock_ns", pa.int64()),
+        ("clock_epoch", pa.int64()),
+    ]
+)
+
 ANALYSIS_COVERAGE_SCHEMA = pa.schema(
     [
         ("bag_id", pa.string()),
@@ -228,16 +239,14 @@ DOMAIN_SCHEMAS = {
     "images": IMAGE_SCHEMA,
     "laser_scans": LASER_SCAN_SCHEMA,
     "point_clouds": POINT_CLOUD_SCHEMA,
+    "clock": CLOCK_SCHEMA,
     "extraction_errors": EXTRACTION_ERROR_SCHEMA,
 }
 
 DOMAIN_RECORD_PATHS = {name: f"{DOMAIN_RECORD_DIRECTORY}/{name}.parquet" for name in DOMAIN_SCHEMAS}
 
 
-def _stamp_ns(header: Any | None) -> int | None:
-    if header is None:
-        return None
-    stamp = getattr(header, "stamp", None)
+def _time_ns(stamp: Any | None) -> int | None:
     if stamp is None:
         return None
     seconds = getattr(stamp, "sec", getattr(stamp, "secs", None))
@@ -245,6 +254,12 @@ def _stamp_ns(header: Any | None) -> int | None:
     if seconds is None or nanoseconds is None:
         return None
     return int(seconds) * 1_000_000_000 + int(nanoseconds)
+
+
+def _stamp_ns(header: Any | None) -> int | None:
+    if header is None:
+        return None
+    return _time_ns(getattr(header, "stamp", None))
 
 
 def _frame_id(header: Any | None) -> str:
@@ -795,6 +810,7 @@ def message_kind(message_type: str) -> str | None:
         "sensor_msgs/image": "image",
         "sensor_msgs/laserscan": "laser_scan",
         "sensor_msgs/pointcloud2": "point_cloud",
+        "rosgraph_msgs/clock": "clock",
     }.get(canonical)
 
 
@@ -811,6 +827,7 @@ def _kind_domain(kind: str | None) -> str:
         "compressed_image": "image",
         "laser_scan": "laser_scan",
         "point_cloud": "point_cloud",
+        "clock": "clock",
     }.get(kind, "unclassified")
 
 
@@ -833,6 +850,8 @@ class DomainRecordWriter:
         self.writers: dict[str, pq.ParquetWriter] = {}
         self.analyzed_counts: dict[tuple[str, str], int] = {}
         self.error_counts: dict[tuple[str, str], int] = {}
+        self._clock_prev_ns: dict[str, int] = {}
+        self._clock_epoch: dict[str, int] = {}
 
     def _add(self, dataset: str, row: dict[str, Any]) -> None:
         self.buffers[dataset].append(row)
@@ -934,6 +953,24 @@ class DomainRecordWriter:
                     _point_cloud_row(
                         self.bag_id, sequence, connection.topic, timestamp_ns, message
                     ),
+                )
+            elif kind == "clock":
+                clock_ns = _time_ns(getattr(message, "clock", None))
+                if clock_ns is None:
+                    raise ValueError("Clock message is missing clock timestamp")
+                previous = self._clock_prev_ns.get(connection.topic)
+                epoch = self._clock_epoch.get(connection.topic, 0)
+                if previous is not None and clock_ns < previous:
+                    epoch += 1
+                self._clock_prev_ns[connection.topic] = clock_ns
+                self._clock_epoch[connection.topic] = epoch
+                self._add(
+                    "clock",
+                    {
+                        **_base_row(self.bag_id, sequence, connection.topic, timestamp_ns),
+                        "clock_ns": clock_ns,
+                        "clock_epoch": epoch,
+                    },
                 )
             key = (connection.topic, connection.msgtype)
             self.analyzed_counts[key] = self.analyzed_counts.get(key, 0) + 1

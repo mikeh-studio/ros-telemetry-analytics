@@ -321,6 +321,7 @@ app.add_middleware(
         "X-Clip-Start-Ns",
         "X-Clip-End-Ns",
         "X-Clip-Message-Count",
+        "X-Error-Code",
     ],
 )
 

@@ -490,3 +490,256 @@ def test_cli_diff_returns_invalid_for_malformed_config_files(
     payload_null = json.loads(capsys.readouterr().out)
     assert payload_null["status"] == "INVALID"
     assert "gap_threshold_multiplier" in payload_null["reasons"][0]
+
+
+def test_cli_search_flag_forwarding_json_and_table_output(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from ros_telemetry_analytics.corpus_index import CorpusSnapshot
+
+    captured: dict = {}
+
+    def fake_load(self, root, output, *, allow_frozen_bundle=False, **_kwargs):
+        captured["root"] = root
+        captured["output"] = output
+        captured["allow_frozen_bundle"] = allow_frozen_bundle
+        return CorpusSnapshot.empty()
+
+    def fake_search(snapshot, **kwargs):
+        captured["query"] = kwargs
+        return {
+            "summary": {
+                "recording_count": 2,
+                "total_duration_s": 90.0,
+                "total_incidents": 3,
+                "matching_recording_count": 1,
+                "matching_incident_count": 1,
+                "top_event_types": [{"event_type": "recorded_gap", "count": 3}],
+                "available_topics": ["/camera/depth"],
+                "available_event_types": ["recorded_gap"],
+                "available_metrics": ["min_sharpness"],
+            },
+            "recordings": [
+                {
+                    "dataset_id": "tum_rgbd_sitting_xyz",
+                    "name": "TUM Sitting",
+                    "role": "curated_example",
+                    "status": "ready",
+                    "analysis_id": "a" * 32,
+                    "duration_s": 40.0,
+                    "message_count": 1000,
+                    "total_incident_count": 3,
+                    "matching_incident_count": 1,
+                    "matched_metrics": [],
+                    "top_incidents": [],
+                }
+            ],
+            "incidents": [
+                {
+                    "dataset_id": "tum_rgbd_sitting_xyz",
+                    "dataset_name": "TUM Sitting",
+                    "analysis_id": "a" * 32,
+                    "incident_id": "inc_1",
+                    "title": "Recorded delivery gap",
+                    "family": "recorded_gap",
+                    "severity": "warn",
+                    "start_s": 1.25,
+                    "end_s": 1.35,
+                    "topic": "/camera/depth",
+                    "event_type": "recorded_gap",
+                    "domain": "timing",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(cli.CorpusIndex, "load_for_workspace", fake_load)
+    monkeypatch.setattr(cli, "search_corpus", fake_search)
+
+    code = cli.main(
+        [
+            "search",
+            "--investigations",
+            str(tmp_path / "inv"),
+            "--root",
+            str(tmp_path),
+            "--q",
+            "gap",
+            "--topic",
+            "/camera",
+            "--event-type",
+            "recorded_gap",
+            "--family",
+            "recorded_gap",
+            "--severity",
+            "warn",
+            "--domain",
+            "timing",
+            "--metric",
+            "min_sharpness",
+            "--op",
+            "lt",
+            "--threshold",
+            "2.5",
+            "--limit",
+            "10",
+            "--allow-frozen",
+            "--json",
+        ]
+    )
+    assert code == 0
+    assert captured["root"] == tmp_path.resolve()
+    assert captured["output"] == tmp_path / "inv"
+    assert captured["allow_frozen_bundle"] is True
+    assert captured["query"] == {
+        "q": "gap",
+        "topic": "/camera",
+        "event_type": "recorded_gap",
+        "family": "recorded_gap",
+        "severity": "warn",
+        "domain": "timing",
+        "metric": "min_sharpness",
+        "op": "lt",
+        "threshold": 2.5,
+        "limit": 10,
+    }
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["matching_incident_count"] == 1
+    assert payload["incidents"][0]["incident_id"] == "inc_1"
+
+    # Human-readable summary table mode (without --json)
+    code_table = cli.main(["search", "--output", str(tmp_path / "inv"), "--root", str(tmp_path)])
+    assert code_table == 0
+    table_out = capsys.readouterr().out
+    assert "Indexed recordings: 2" in table_out
+    assert "tum_rgbd_sitting_xyz" in table_out
+    assert "recorded_gap" in table_out
+
+
+def test_cli_search_returns_nonzero_on_invalid_filter(tmp_path: Path, monkeypatch, capsys) -> None:
+    from ros_telemetry_analytics.corpus_index import CorpusSnapshot
+
+    monkeypatch.setattr(
+        cli.CorpusIndex,
+        "load_for_workspace",
+        lambda *_args, **_kwargs: CorpusSnapshot.empty(),
+    )
+
+    assert (
+        cli.main(
+            ["search", "--root", str(tmp_path), "--metric", "x", "--op", "eq", "--threshold", "1"]
+        )
+        == 2
+    )
+    assert "Invalid op" in capsys.readouterr().err
+
+    assert (
+        cli.main(
+            [
+                "search",
+                "--root",
+                str(tmp_path),
+                "--severity",
+                "bogus",
+                "--json",
+            ]
+        )
+        == 2
+    )
+    err_payload = json.loads(capsys.readouterr().out)
+    assert "Invalid severity" in err_payload["error"]
+
+
+def test_cli_search_includes_local_and_uploaded_recordings(
+    tmp_path: Path, write_serialized_bag, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import numpy as np
+    from rosbags.rosbag2 import StoragePlugin
+    from rosbags.typesys import Stores, get_typestore
+
+    from ros_telemetry_analytics import investigations as evidence
+
+    types = get_typestore(Stores.ROS2_HUMBLE).types
+
+    def make_image(stamp: int):
+        return types["sensor_msgs/msg/Image"](
+            types["std_msgs/msg/Header"](types["builtin_interfaces/msg/Time"](stamp, 0), "camera"),
+            2,
+            2,
+            "mono8",
+            0,
+            2,
+            np.array([10, 20, 30, 40], dtype=np.uint8),
+        )
+
+    local_dir = tmp_path / "local_bags"
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    output_dir = tmp_path / "investigations"
+
+    local_bag_dir = write_serialized_bag(
+        local_dir / "field_run",
+        [("/local/camera", make_image(i), i * 1_000_000_000) for i in range(4)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    local_mcap = next(local_bag_dir.glob("*.mcap"))
+
+    upload_bag_dir = write_serialized_bag(
+        tmp_path / "upload_staging",
+        [("/upload/camera", make_image(i), i * 1_000_000_000) for i in range(4)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+    upload_mcap = upload_dir / "uploaded_mission.mcap"
+    upload_mcap.write_bytes(next(upload_bag_dir.glob("*.mcap")).read_bytes())
+
+    resolved = evidence.resolve_specs(tmp_path, upload_dir=upload_dir, local_roots=(local_mcap,))
+    local_id = next(key for key in resolved if key.startswith("local:"))
+    upload_id = "upload:uploaded_mission.mcap"
+    assert upload_id in resolved
+
+    evidence.build_bundle(
+        tmp_path, local_id, output_dir, upload_dir=upload_dir, local_roots=(local_mcap,)
+    )
+    evidence.build_bundle(
+        tmp_path, upload_id, output_dir, upload_dir=upload_dir, local_roots=(local_mcap,)
+    )
+
+    monkeypatch.delenv("LOCAL_BAG_ROOTS", raising=False)
+    monkeypatch.delenv("DATASET_UPLOAD_DIR", raising=False)
+
+    # 1. Explicit CLI flags (--input and --upload-dir)
+    code_flags = cli.main(
+        [
+            "search",
+            "--root",
+            str(tmp_path),
+            "--output",
+            str(output_dir),
+            "--input",
+            str(local_mcap),
+            "--upload-dir",
+            str(upload_dir),
+            "--json",
+        ]
+    )
+    assert code_flags == 0
+    payload_flags = json.loads(capsys.readouterr().out)
+    ids_flags = {row["dataset_id"] for row in payload_flags["recordings"]}
+    assert ids_flags == {local_id, upload_id}
+
+    # 2. Environment variables (LOCAL_BAG_ROOTS with empty segments + DATASET_UPLOAD_DIR)
+    monkeypatch.setenv("LOCAL_BAG_ROOTS", f"{os.pathsep}{local_mcap}{os.pathsep}")
+    monkeypatch.setenv("DATASET_UPLOAD_DIR", str(upload_dir))
+    code_env = cli.main(
+        [
+            "search",
+            "--root",
+            str(tmp_path),
+            "--output",
+            str(output_dir),
+            "--json",
+        ]
+    )
+    assert code_env == 0
+    payload_env = json.loads(capsys.readouterr().out)
+    ids_env = {row["dataset_id"] for row in payload_env["recordings"]}
+    assert ids_env == {local_id, upload_id}

@@ -23,6 +23,13 @@ import polars as pl
 import yaml
 
 from ros_telemetry_analytics import incident_explanations as explanations
+from ros_telemetry_analytics.bundle_contract import (
+    BUNDLE_SCHEMA_VERSION,
+    ValidatedBundle,
+    build_artifact_manifest,
+    resolve_analysis_dir,
+    validate_bundle_artifacts,
+)
 from ros_telemetry_analytics.config import PACKAGED_CONFIG_PATH, load_pipeline_config
 from ros_telemetry_analytics.discovery import BAG_SUFFIXES, _source_files, discover_bags
 from ros_telemetry_analytics.domain import (
@@ -32,10 +39,12 @@ from ros_telemetry_analytics.domain import (
 )
 from ros_telemetry_analytics.pipeline import run_pipeline
 from ros_telemetry_analytics.reader import open_bag
+from ros_telemetry_analytics.tf_qos_audit import AUDIT_SCHEMA_VERSION, run_tf_qos_audit
 
 MANIFEST = "configs/investigations.yaml"
 ANALYSIS_MODULES = (
     "analysis.py",
+    "bundle_contract.py",
     "config.py",
     "domain.py",
     "domain_analysis.py",
@@ -44,6 +53,7 @@ ANALYSIS_MODULES = (
     "investigations.py",
     "pipeline.py",
     "reader.py",
+    "tf_qos_audit.py",
 )
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DYNAMIC_PREFIXES = frozenset({"upload", "local"})
@@ -90,10 +100,23 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=256)
 def checked_digest(path: str, size: int, mtime_ns: int, ctime_ns: int, inode: int) -> str:
     # Stat identity invalidates the cache, including edits that restore mtime.
     return sha256(Path(path))
+
+
+@lru_cache(maxsize=2048)
+def _checked_artifact_digest(path: str, size: int, mtime_ns: int, ctime_ns: int, inode: int) -> str:
+    # Separate artifact cache so bundle artifact checks never evict raw source digests.
+    return sha256(Path(path))
+
+
+def _checked_file_digest(path: Path) -> str:
+    stat = path.stat()
+    return _checked_artifact_digest(
+        str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+    )
 
 
 def _source_sha256(path: Path) -> str:
@@ -612,9 +635,12 @@ def build_bundle(
         raise ValueError("Coverage message counts do not reconcile with the message index")
     metadata = {
         "schema_version": 1,
+        "bundle_schema_version": BUNDLE_SCHEMA_VERSION,
         "dataset_id": dataset_id,
         "name": spec["name"],
         "analysis_id": analysis_id,
+        "bag_id": result["results"][0]["bag_id"],
+        "source_format": source.format,
         "role": spec["role"],
         "purpose": spec["purpose"],
         "source": spec["source"],
@@ -655,6 +681,14 @@ def build_bundle(
         root, destination, metadata, event_records(destination, metadata)
     )
     write_json(destination / "incidents.json", document)
+    audit = run_tf_qos_audit(
+        directory,
+        metadata,
+        reference_topics=spec.get("reference_topics", []),
+    )
+    write_json(destination / "tf_qos_audit.json", audit)
+    metadata["tf_qos_summary"] = audit["summary"]
+    metadata["qos_applicability"] = audit["qos_audit"]["applicability"]
     metadata["incident_artifacts"] = {
         name: sha256(destination / name) for name in explanations.ARTIFACTS
     }
@@ -665,6 +699,7 @@ def build_bundle(
         for status in ("supported", "unsupported", "insufficient_evidence")
     }
     write_json(destination / "previews.json", preview)
+    metadata["artifacts"] = build_artifact_manifest(destination, metadata["analysis_path"], sha256)
     if recipe != recipe_signature(root, spec):
         raise ValueError("Analysis recipe changed while preparing incidents")
     (current,) = discover_bags([source_path])
@@ -702,9 +737,7 @@ def load_bundle(
     metadata = json.loads((directory / "metadata.json").read_text())
     if metadata.get("dataset_id") != dataset_id or metadata.get("analysis_id") != current_id:
         raise ValueError("Evidence identity mismatch")
-    analysis = (directory / metadata["analysis_path"]).resolve()
-    if not analysis.is_relative_to(directory.resolve()):
-        raise ValueError("Invalid evidence location")
+    resolve_analysis_dir(directory, metadata)
     source_path = _source_path(root, spec)
     if not (allow_frozen_bundle and not source_path.exists()):
         sources = discover_bags([source_path])
@@ -732,13 +765,69 @@ def load_bundle(
         raise ValueError("Incident evidence is not prepared; prepare this recording again")
     for name, expected in metadata["incident_artifacts"].items():
         artifact = directory / name
-        stat = artifact.stat()
-        actual = checked_digest(
-            str(artifact), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
-        )
-        if actual != expected:
+        if _checked_file_digest(artifact) != expected:
             raise ValueError("Incident artifact changed; prepare this recording again")
+    validate_bundle_artifacts(directory, metadata, _checked_file_digest)
     return directory, metadata
+
+
+def load_validated_bundle(
+    root: Path,
+    output: Path,
+    dataset_id: str,
+    analysis_id: str | None = None,
+    *,
+    upload_dir: Path | None = None,
+    local_roots: Sequence[Path] = (),
+    allow_frozen_bundle: bool = False,
+    spec: dict[str, Any] | None = None,
+) -> ValidatedBundle:
+    directory, metadata = load_bundle(
+        root,
+        output,
+        dataset_id,
+        analysis_id,
+        upload_dir=upload_dir,
+        local_roots=local_roots,
+        allow_frozen_bundle=allow_frozen_bundle,
+        spec=spec,
+    )
+    analysis_dir = resolve_analysis_dir(directory, metadata)
+    artifacts = validate_bundle_artifacts(directory, metadata, _checked_file_digest)
+    return ValidatedBundle(
+        dataset_id=metadata["dataset_id"],
+        analysis_id=metadata["analysis_id"],
+        bag_id=metadata.get("bag_id"),
+        directory=directory,
+        analysis_dir=analysis_dir,
+        metadata=metadata,
+        artifacts=artifacts,
+        bundle_schema_version=int(metadata.get("bundle_schema_version", 1)),
+    )
+
+
+def tf_qos_audit_document(directory: Path, metadata: dict[str, Any]) -> dict[str, Any]:
+    """Read and validate tf_qos_audit.json for a loaded bundle (with v1 fallback)."""
+    audit_path = directory / "tf_qos_audit.json"
+    if audit_path.is_file():
+        document = json.loads(audit_path.read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            raise ValueError("Invalid TF/QoS audit document")
+        if (
+            document.get("schema_version") != 1
+            or document.get("audit_schema_version") != AUDIT_SCHEMA_VERSION
+            or document.get("dataset_id") != metadata.get("dataset_id")
+            or document.get("analysis_id") != metadata.get("analysis_id")
+        ):
+            raise ValueError("TF/QoS audit identity mismatch")
+        return document
+    if int(metadata.get("bundle_schema_version", 1)) >= 2:
+        raise ValueError("TF/QoS audit artifact missing; prepare this recording again")
+    return run_tf_qos_audit(
+        resolve_analysis_dir(directory, metadata),
+        metadata,
+        reference_topics=metadata.get("reference_topics", []),
+    )
 
 
 def collection(
@@ -842,7 +931,11 @@ def public_metadata(directory: Path, metadata: dict) -> dict:
         for row in metadata.get("topic_health", [])
     ]
     return {
-        **{k: v for k, v in metadata.items() if k not in {"analysis_path", "source_input"}},
+        **{
+            k: v
+            for k, v in metadata.items()
+            if k not in {"analysis_path", "source_input", "artifacts"}
+        },
         "events": events[:200],
         "event_count": len(events),
         "events_truncated": len(events) > 200,

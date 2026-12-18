@@ -1331,7 +1331,7 @@ def test_offline_sse_returns_409_projection_store_is_lazy_and_cors_exposes_clip_
         asyncio.run(api_module.events(dummy_request))
     assert public_sse.value.status_code == 409
 
-    # 4. CORSMiddleware exposes clip download headers for cross-origin browsers.
+    # 4. CORSMiddleware exposes clip download and conflict headers for cross-origin browsers.
     cors_mw = next(mw for mw in app.user_middleware if mw.cls is CORSMiddleware)
     exposed = set(cors_mw.kwargs.get("expose_headers", ()))
     assert {
@@ -1339,6 +1339,7 @@ def test_offline_sse_returns_409_projection_store_is_lazy_and_cors_exposes_clip_
         "X-Clip-Start-Ns",
         "X-Clip-End-Ns",
         "X-Clip-Message-Count",
+        "X-Error-Code",
     } <= exposed
 
 

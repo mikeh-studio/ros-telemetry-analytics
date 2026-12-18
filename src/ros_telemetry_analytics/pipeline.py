@@ -30,6 +30,7 @@ EXPECTED_BAG_ARTIFACTS = {
     "anomaly_events.parquet",
     "anomaly_event_evidence.parquet",
     "bag_report.md",
+    "connections.parquet",
     "domain_metrics.parquet",
     "domain_summary.json",
     "message_index.parquet",

@@ -78,16 +78,20 @@ describe("ROS Workbench", () => {
   it("switches workspace tabs with keyboard controls and pointer input", () => {
     render(<App />);
     const health = screen.getByRole("tab", { name: "Telemetry" });
+    const recordings = screen.getByRole("tab", { name: "Recording" });
+    const corpus = screen.getByRole("tab", { name: "Corpus" });
+    const compare = screen.getByRole("tab", { name: "Compare" });
     const investigation = screen.getByRole("tab", {
       name: "Localization",
     });
     expect(health).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(health, { key: "ArrowRight" });
-    const recordings = screen.getByRole("tab", {
-      name: "Recording",
-    });
     expect(recordings).toHaveFocus();
     fireEvent.keyDown(recordings, { key: "ArrowRight" });
+    expect(corpus).toHaveFocus();
+    fireEvent.keyDown(corpus, { key: "ArrowRight" });
+    expect(compare).toHaveFocus();
+    fireEvent.keyDown(compare, { key: "ArrowRight" });
     expect(investigation).toHaveFocus();
     expect(investigation).toHaveAttribute("aria-selected", "true");
     expect(window.location.search).toBe("?view=localization");
@@ -114,7 +118,7 @@ describe("ROS Workbench", () => {
         window.history.replaceState(null, "", "/?view=navigation");
       else localStorage.setItem("workbench.view", "navigation");
       render(<App />);
-      expect(screen.getAllByRole("tab")).toHaveLength(3);
+      expect(screen.getAllByRole("tab")).toHaveLength(5);
       expect(screen.getByRole("tab", { name: "Telemetry" })).toHaveAttribute(
         "aria-selected",
         "true",
@@ -2034,7 +2038,13 @@ describe("ROS Workbench", () => {
     expect(
       screen.queryByRole("tab", { name: "Localization" }),
     ).not.toBeInTheDocument();
-    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(
+      screen.queryByRole("tab", { name: "Compare" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(
+      screen.getByRole("tab", { name: "Corpus" }),
+    ).toHaveAccessibleDescription("1 recording");
     expect(
       screen.queryByRole("button", { name: /upload recording/i }),
     ).not.toBeInTheDocument();
@@ -2320,5 +2330,725 @@ describe("ROS Workbench", () => {
       ),
     );
     expect(window.location.search).toBe("?view=localization");
+  });
+
+  it("shows Corpus and Compare workspace tabs, hides single-dataset context on workspace views, and hands off into Recording", async () => {
+    fetch.mockImplementation((url) => {
+      if (url.endsWith("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "run_a",
+            datasets: [
+              {
+                dataset_id: "run_a",
+                name: "Run A",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+              {
+                dataset_id: "run_b",
+                name: "Run B",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/investigations/search?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            summary: {
+              recording_count: 2,
+              total_duration_s: 90,
+              total_incidents: 1,
+              matching_recording_count: 1,
+              matching_incident_count: 1,
+              top_event_types: [{ event_type: "frame_gap", count: 1 }],
+              available_topics: ["/cam"],
+              available_event_types: ["frame_gap"],
+              available_metrics: [],
+            },
+            recordings: [
+              {
+                dataset_id: "run_b",
+                name: "Run B",
+                role: "benchmark",
+                status: "ready",
+                analysis_id: "b".repeat(32),
+                duration_s: 45,
+                message_count: 900,
+                total_incident_count: 1,
+                matching_incident_count: 1,
+                matched_metrics: [],
+                top_incidents: [],
+              },
+            ],
+            incidents: [
+              {
+                dataset_id: "run_b",
+                dataset_name: "Run B",
+                analysis_id: "b".repeat(32),
+                incident_id: "inc-b-1",
+                title: "Camera frame gap",
+                family: "recorded_gap",
+                severity: "warn",
+                start_s: 10.0,
+                end_s: 12.0,
+                topic: "/cam",
+                event_type: "frame_gap",
+                domain: "timing",
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/investigations/compare?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            schema_version: 1,
+            comparison_version: 1,
+            status: "PASS",
+            reasons: [],
+            comparability: {
+              comparable: true,
+              duration_ratio: 1.0,
+              shared_topic_ratio: 1.0,
+              warnings: [],
+            },
+            baseline: {
+              dataset_id: "run_a",
+              name: "Run A",
+              analysis_id: "a".repeat(32),
+              bag_id: "run_a",
+              status: "ready",
+              duration_s: 45,
+              message_count: 900,
+              topic_count: 1,
+              anomaly_count: 0,
+              incident_count: 0,
+            },
+            candidate: {
+              dataset_id: "run_b",
+              name: "Run B",
+              analysis_id: "b".repeat(32),
+              bag_id: "run_b",
+              status: "ready",
+              duration_s: 45,
+              message_count: 900,
+              topic_count: 1,
+              anomaly_count: 0,
+              incident_count: 0,
+            },
+            thresholds: {
+              rate_drop_ratio_warn: 0.2,
+              gap_increase_ratio_warn: 1.5,
+              min_gap_increase_ms: 25,
+            },
+            counts: {
+              missing_topics: 0,
+              added_topics: 0,
+              matched_topics: 1,
+              regressed_topics: 0,
+              baseline_anomalies: 0,
+              candidate_anomalies: 0,
+              new_anomaly_groups: 0,
+              resolved_anomaly_groups: 0,
+              baseline_incidents: 0,
+              candidate_incidents: 0,
+              incident_count_delta: 0,
+              new_incident_groups: 0,
+              resolved_incident_groups: 0,
+              matched_domain_metrics: 0,
+              degraded_domain_metrics: 0,
+            },
+            topics: { missing: [], added: [], matched: [] },
+            anomalies: { new: [], resolved: [], changed: [] },
+            incidents: { groups: [] },
+            domain_metrics: { matched: [], degraded: [] },
+          }),
+        });
+      }
+      if (
+        url.endsWith("/api/investigations/run_a") ||
+        url.endsWith("/api/investigations/run_b")
+      ) {
+        const isB = url.endsWith("run_b");
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            dataset_id: isB ? "run_b" : "run_a",
+            analysis_id: (isB ? "b" : "a").repeat(32),
+            origin_ns: "1700000000000000000",
+            duration_s: 45,
+            message_count: 900,
+            preview_count: 0,
+            verified_previews: 0,
+            extraction_errors: 0,
+            incident_count: 0,
+            cases: [],
+            reference_topics: [],
+            coverage: [],
+            topic_health: [],
+            integrity: "local_digest_only",
+            source_sha256: "abc",
+          }),
+        });
+      }
+      if (url.includes("/interval?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            analysis_id: "b".repeat(32),
+            previews: [],
+            events: [],
+            event_count: 0,
+            series: [],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("tab", { name: "Corpus" }),
+      ).toHaveAccessibleDescription("2 recordings");
+      expect(
+        screen.getByRole("tab", { name: "Compare" }),
+      ).toHaveAccessibleDescription("Side-by-side");
+    });
+
+    // Recording view shows shared dataset context
+    expect(
+      screen.getByRole("region", { name: "Shared dataset context" }),
+    ).toBeVisible();
+
+    // Switching to Compare hides single-recording DatasetContext bar
+    fireEvent.click(screen.getByRole("tab", { name: "Compare" }));
+    await waitFor(() => {
+      expect(screen.getByText("PASS")).toBeVisible();
+    });
+    expect(
+      screen.queryByRole("region", { name: "Shared dataset context" }),
+    ).not.toBeInTheDocument();
+
+    // Switching to Corpus keeps DatasetContext hidden and renders matching incident
+    fireEvent.click(screen.getByRole("tab", { name: "Corpus" }));
+    const openBtn = await screen.findByRole("button", {
+      name: /Open in Recording/i,
+    });
+    expect(
+      screen.queryByRole("region", { name: "Shared dataset context" }),
+    ).not.toBeInTheDocument();
+
+    // Handoff from Corpus switches to Recording and selects run_b
+    fireEvent.click(openBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(screen.getByLabelText("Dataset")).toHaveValue("run_b");
+    });
+  });
+
+  it("keeps ?view=compare intact on offline load and parses initial recording deep-link URL params", async () => {
+    window.history.replaceState(null, "", "/?view=compare");
+    fetch.mockImplementation((url) => {
+      if (url.endsWith("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "localization:only",
+            datasets: [
+              {
+                dataset_id: "localization:only",
+                name: "Localization Only",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "unsupported",
+                  localization: "ready",
+                },
+              },
+              {
+                dataset_id: "run_a",
+                name: "Run A",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+              {
+                dataset_id: "run_b",
+                name: "Run B",
+                source: "public_dataset",
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/investigations/compare?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            schema_version: 1,
+            comparison_version: 1,
+            status: "PASS",
+            reasons: [],
+            comparability: {
+              comparable: true,
+              duration_ratio: 1,
+              shared_topic_ratio: 1,
+              warnings: [],
+            },
+            baseline: {
+              dataset_id: "run_a",
+              name: "Run A",
+              analysis_id: "a".repeat(32),
+              bag_id: "a",
+              status: "ready",
+              duration_s: 10,
+              message_count: 100,
+              topic_count: 1,
+              anomaly_count: 0,
+              incident_count: 0,
+            },
+            candidate: {
+              dataset_id: "run_b",
+              name: "Run B",
+              analysis_id: "b".repeat(32),
+              bag_id: "b",
+              status: "ready",
+              duration_s: 10,
+              message_count: 100,
+              topic_count: 1,
+              anomaly_count: 0,
+              incident_count: 0,
+            },
+            thresholds: {
+              rate_drop_ratio_warn: 0.2,
+              gap_increase_ratio_warn: 1.5,
+              min_gap_increase_ms: 25,
+            },
+            counts: {
+              missing_topics: 0,
+              added_topics: 0,
+              matched_topics: 1,
+              regressed_topics: 0,
+              baseline_anomalies: 0,
+              candidate_anomalies: 0,
+              new_anomaly_groups: 0,
+              resolved_anomaly_groups: 0,
+              baseline_incidents: 0,
+              candidate_incidents: 0,
+              incident_count_delta: 0,
+              new_incident_groups: 0,
+              resolved_incident_groups: 0,
+              matched_domain_metrics: 0,
+              degraded_domain_metrics: 0,
+            },
+            topics: { missing: [], added: [], matched: [] },
+            anomalies: { new: [], resolved: [], changed: [] },
+            incidents: { groups: [] },
+            domain_metrics: { matched: [], degraded: [] },
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    const firstRender = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Compare" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(screen.getByText("PASS")).toBeVisible();
+    });
+    expect(window.location.search).toBe("?view=compare");
+    firstRender.unmount();
+
+    // Now test initial deep-link URL params for recordings
+    localStorage.clear();
+    window.history.replaceState(
+      null,
+      "",
+      "/?view=recordings&dataset=run_b&incident=inc-42&t=12.5",
+    );
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Recording" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(screen.getByLabelText("Dataset")).toHaveValue("run_b");
+    });
+  });
+
+  it("shows loading state on cold /?view=compare load and redirects cleanly to Recording on a 1-recording workspace", async () => {
+    window.history.replaceState(null, "", "/?view=compare");
+    let resolveDatasets;
+    fetch.mockImplementation((url) => {
+      if (url.endsWith("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return new Promise((resolve) => {
+          resolveDatasets = () =>
+            resolve({
+              ok: true,
+              json: async () => ({
+                default_dataset_id: "only_run",
+                datasets: [
+                  {
+                    dataset_id: "only_run",
+                    name: "Only Run",
+                    source: "public_dataset",
+                    capabilities: {
+                      health: "unsupported",
+                      recordings: "ready",
+                      localization: "unsupported",
+                    },
+                  },
+                ],
+              }),
+            });
+        });
+      }
+      if (url.endsWith("/api/investigations/only_run")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            dataset_id: "only_run",
+            analysis_id: "a".repeat(32),
+            origin_ns: "1700000000000000000",
+            duration_s: 30,
+            message_count: 500,
+            preview_count: 0,
+            verified_previews: 0,
+            extraction_errors: 0,
+            incident_count: 0,
+            cases: [],
+            reference_topics: [],
+            coverage: [],
+            topic_health: [],
+            integrity: "local_digest_only",
+            source_sha256: "abc",
+          }),
+        });
+      }
+      if (url.includes("/interval?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            analysis_id: "a".repeat(32),
+            previews: [],
+            events: [],
+            event_count: 0,
+            series: [],
+          }),
+        });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+
+    // Before /api/datasets resolves, Compare shows a loading state instead of flashing "0 prepared recordings are available".
+    expect(await screen.findByText("Loading prepared recordings…")).toBeVisible();
+    expect(
+      screen.queryByText(/0 prepared recordings are available/i),
+    ).not.toBeInTheDocument();
+
+    // Once datasets resolve with only 1 recording, Compare tab hides and activeView redirects to Recording.
+    await act(async () => {
+      resolveDatasets();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("tab", { name: "Compare" }),
+      ).not.toBeInTheDocument();
+      const recordingTab = screen.getByRole("tab", { name: "Recording" });
+      expect(recordingTab).toHaveAttribute("aria-selected", "true");
+      expect(recordingTab).toHaveAttribute("tabindex", "0");
+    });
+  });
+
+  it("clears stale recording deep-link URL params when switching datasets or after deep-link navigation settles", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/?view=recordings&dataset=ds_a&incident=inc_1&t=5.5&end=7.5",
+    );
+    fetch.mockImplementation((url) => {
+      if (url.endsWith("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            status: "ready",
+            mode: "offline",
+            services: { projection_api: "ready" },
+          }),
+        });
+      }
+      if (url.endsWith("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "ds_a",
+            datasets: [
+              {
+                dataset_id: "ds_a",
+                name: "Dataset A",
+                source: "public_dataset",
+                selectable: true,
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+              {
+                dataset_id: "ds_b",
+                name: "Dataset B",
+                source: "public_dataset",
+                selectable: true,
+                capabilities: {
+                  health: "unsupported",
+                  recordings: "ready",
+                  localization: "unsupported",
+                },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.endsWith("/api/investigations/ds_a") || url.endsWith("/api/investigations/ds_b")) {
+        const isB = url.endsWith("/ds_b");
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            dataset_id: isB ? "ds_b" : "ds_a",
+            analysis_id: (isB ? "b" : "a").repeat(32),
+            origin_ns: "1700000000000000000",
+            duration_s: 30,
+            message_count: 500,
+            preview_count: 0,
+            verified_previews: 0,
+            extraction_errors: 0,
+            incident_count: isB ? 0 : 1,
+            cases: [],
+            reference_topics: [],
+            coverage: [],
+            topic_health: [],
+            integrity: "local_digest_only",
+            source_sha256: "abc",
+          }),
+        });
+      }
+      if (url.includes("/incidents/inc_1?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            incident_id: "inc_1",
+            analysis_id: "a".repeat(32),
+            title: "Deep-linked incident",
+            topics: ["/cam"],
+            start_s: 5.5,
+            end_s: 7.5,
+            display_start_s: 4,
+            display_end_s: 9,
+            focus_s: 5.5,
+            member_count: 1,
+            explanation_status: "supported",
+            plot_hints: [],
+            observations: [],
+            evidence: [],
+            possibilities: [],
+            limits: [],
+            next_checks: [],
+            member_events: [],
+            member_offset: 0,
+          }),
+        });
+      }
+      if (url.includes("/incidents?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            analysis_id: "a".repeat(32),
+            total_count: 1,
+            incidents: [
+              {
+                incident_id: "inc_1",
+                title: "Deep-linked incident",
+                topics: ["/cam"],
+                start_s: 5.5,
+                end_s: 7.5,
+                member_count: 1,
+                explanation_status: "supported",
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/interval?")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            analysis_id: url.includes("/ds_b/") ? "b".repeat(32) : "a".repeat(32),
+            previews: [],
+            events: [],
+            event_count: 0,
+            series: [],
+          }),
+        });
+      }
+      if (url.endsWith("/preparation")) {
+        return Promise.resolve({ ok: true, json: async () => ({ status: "idle" }) });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    // Pre-seed localStorage with ds_b so we verify the deep-linked ds_a is persisted
+    // before URL deep-link parameters are cleared.
+    localStorage.setItem("workbench.dataset", "ds_b");
+
+    const first = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Dataset")).toHaveValue("ds_a");
+      expect(window.location.search).toBe("?view=recordings");
+      expect(localStorage.getItem("workbench.dataset")).toBe("ds_a");
+    });
+
+    // Immediate refresh right after deep-link navigation keeps ds_a (does not revert to ds_b).
+    first.unmount();
+    const afterDeepLinkRefresh = render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Dataset")).toHaveValue("ds_a");
+    });
+
+    // Also verify switching datasets clears stale URL params even if they were still present.
+    window.history.replaceState(
+      null,
+      "",
+      "/?view=recordings&dataset=ds_a&incident=inc_1&t=5.5&end=7.5",
+    );
+    fireEvent.click(screen.getByLabelText("Dataset"));
+    fireEvent.click(await screen.findByRole("option", { name: /Dataset B/ }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Dataset")).toHaveValue("ds_b");
+    });
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get("dataset")).toBeNull();
+    expect(params.get("incident")).toBeNull();
+    expect(params.get("t")).toBeNull();
+    expect(params.get("end")).toBeNull();
+    expect(params.get("view")).toBe("recordings");
+    expect(localStorage.getItem("workbench.dataset")).toBe("ds_b");
+
+    // Simulated refresh after switching keeps ds_b instead of restoring ds_a.
+    afterDeepLinkRefresh.unmount();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Dataset")).toHaveValue("ds_b");
+    });
+  });
+
+  it("does not persist automatic placeholder dataset selection on a fresh visit", async () => {
+    localStorage.clear();
+    window.history.replaceState(null, "", "/?view=recordings");
+
+    fetch.mockImplementation((url) => {
+      if (url.includes("/api/health")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ status: "ready", mode: "offline" }),
+        });
+      }
+      if (url.includes("/api/datasets")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            default_dataset_id: "server_default",
+            datasets: [
+              {
+                dataset_id: "warehouse_run_17",
+                name: "Warehouse 17",
+                catalog_visible: false,
+                capabilities: { recordings: "ready", localization: "not_prepared" },
+              },
+              {
+                dataset_id: "server_default",
+                name: "Server Default",
+                capabilities: { recordings: "ready", localization: "not_prepared" },
+              },
+            ],
+          }),
+        });
+      }
+      if (url.includes("/api/investigations/")) {
+        return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Dataset")).toHaveValue("server_default");
+    });
+    expect(localStorage.getItem("workbench.dataset")).toBeNull();
   });
 });

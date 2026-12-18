@@ -14,6 +14,7 @@ import yaml
 
 from ros_telemetry_analytics.assets import download_asset, load_asset_config
 from ros_telemetry_analytics.config import DEFAULT_CONFIG_PATH, load_pipeline_config
+from ros_telemetry_analytics.corpus_index import CorpusIndex, search_corpus
 from ros_telemetry_analytics.diff import compare_recordings
 from ros_telemetry_analytics.discovery import discover_bags
 from ros_telemetry_analytics.localization_eval import (
@@ -163,6 +164,77 @@ def build_parser() -> argparse.ArgumentParser:
     diff_parser.add_argument("--rate-drop-ratio", type=float, default=0.2)
     diff_parser.add_argument("--gap-increase-ratio", type=float, default=1.5)
     diff_parser.add_argument("--min-gap-increase-ms", type=float, default=25.0)
+
+    search_parser = subparsers.add_parser(
+        "search",
+        help="Search incidents, topics, and metrics across prepared investigation bundles.",
+    )
+    search_parser.add_argument(
+        "--output",
+        "--investigations",
+        type=_path,
+        default=Path("data/investigations"),
+        dest="output",
+        help="Directory for prepared investigation bundles (default: data/investigations).",
+    )
+    search_parser.add_argument(
+        "--root",
+        type=_path,
+        default=None,
+        help="Project root containing configs/investigations.yaml (default: auto-detect).",
+    )
+    search_parser.add_argument(
+        "--input",
+        type=_path,
+        action="append",
+        dest="inputs",
+        help="Local bag file or directory root; repeatable. Also honors LOCAL_BAG_ROOTS.",
+    )
+    search_parser.add_argument(
+        "--upload-dir",
+        type=_path,
+        default=None,
+        help="Directory of uploaded recordings. Also honors DATASET_UPLOAD_DIR.",
+    )
+    search_parser.add_argument("--q", default=None, help="Literal substring query.")
+    search_parser.add_argument("--topic", default=None, help="Filter by topic (substring match).")
+    search_parser.add_argument("--event-type", default=None, help="Filter by detector event type.")
+    search_parser.add_argument("--family", default=None, help="Filter by incident family.")
+    search_parser.add_argument(
+        "--severity",
+        default=None,
+        help="Filter by severity (info, warn, error).",
+    )
+    search_parser.add_argument("--domain", default=None, help="Filter by telemetry domain.")
+    search_parser.add_argument("--metric", default=None, help="Domain metric name to filter.")
+    search_parser.add_argument(
+        "--op",
+        default=None,
+        help="Metric comparison operator (lt, le, gt, ge).",
+    )
+    search_parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Finite numeric threshold for --metric.",
+    )
+    search_parser.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum matching incidents to return (1-100, default: 50).",
+    )
+    search_parser.add_argument(
+        "--allow-frozen",
+        action="store_true",
+        help="Allow loading pre-built frozen bundles when raw bag sources are absent.",
+    )
+    search_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Print structured JSON output.",
+    )
     return parser
 
 
@@ -228,6 +300,111 @@ def _serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _default_project_root() -> Path:
+    cwd = Path.cwd().resolve()
+    if (cwd / "configs/investigations.yaml").is_file():
+        return cwd
+    repo_root = Path(__file__).resolve().parents[2]
+    if (repo_root / "configs/investigations.yaml").is_file():
+        return repo_root
+    return cwd
+
+
+def _format_search_summary(result: dict) -> str:
+    summary = result["summary"]
+    lines = [
+        f"Indexed recordings: {summary['recording_count']} "
+        f"(total duration: {summary['total_duration_s']:.1f} s, "
+        f"total incidents: {summary['total_incidents']})",
+        f"Matches: {summary['matching_recording_count']} recording(s), "
+        f"{summary['matching_incident_count']} incident(s)",
+    ]
+    recordings = result["recordings"]
+    if recordings:
+        lines.extend(
+            [
+                "",
+                "Recordings:",
+                f"  {'DATASET_ID':<28} {'STATUS':<8} "
+                f"{'DURATION_S':>10} {'MATCHES':>8} {'TOTAL':>8}",
+                f"  {'-' * 28} {'-' * 8} {'-' * 10} {'-' * 8} {'-' * 8}",
+            ]
+        )
+        for rec in recordings:
+            dur = f"{rec['duration_s']:.1f}" if rec["duration_s"] is not None else "-"
+            lines.append(
+                f"  {rec['dataset_id']:<28} {rec['status']:<8} {dur:>10} "
+                f"{rec['matching_incident_count']:>8} {rec['total_incident_count']:>8}"
+            )
+    incidents = result["incidents"]
+    if incidents:
+        lines.extend(
+            [
+                "",
+                f"Incidents (showing {len(incidents)} of {summary['matching_incident_count']}):",
+                f"  {'DATASET_ID':<24} {'SEV':<6} {'START_S':>8} {'EVENT_TYPE':<22} {'TOPIC'}",
+                f"  {'-' * 24} {'-' * 6} {'-' * 8} {'-' * 22} {'-' * 24}",
+            ]
+        )
+        for inc in incidents:
+            start = f"{inc['start_s']:.2f}" if inc["start_s"] is not None else "-"
+            lines.append(
+                f"  {inc['dataset_id']:<24} {inc['severity']:<6} {start:>8} "
+                f"{inc['event_type']:<22} {inc['topic']}"
+            )
+    return "\n".join(lines)
+
+
+def _search(args: argparse.Namespace) -> int:
+    root = args.root.resolve() if args.root is not None else _default_project_root()
+    env_roots = [
+        _path(segment.strip())
+        for segment in os.environ.get("LOCAL_BAG_ROOTS", "").split(os.pathsep)
+        if segment.strip()
+    ]
+    local_roots = tuple([*(args.inputs or ()), *env_roots])
+    env_upload_dir = os.environ.get("DATASET_UPLOAD_DIR", "").strip()
+    upload_dir = (
+        args.upload_dir
+        if args.upload_dir is not None
+        else (_path(env_upload_dir) if env_upload_dir else None)
+    )
+    try:
+        snapshot = CorpusIndex().load_for_workspace(
+            root,
+            args.output,
+            upload_dir=upload_dir,
+            local_roots=local_roots,
+            allow_frozen_bundle=args.allow_frozen,
+        )
+        result = search_corpus(
+            snapshot,
+            q=args.q,
+            topic=args.topic,
+            event_type=args.event_type,
+            family=args.family,
+            severity=args.severity,
+            domain=args.domain,
+            metric=args.metric,
+            op=args.op,
+            threshold=args.threshold,
+            limit=args.limit,
+        )
+    except (ValueError, OSError, KeyError) as error:
+        logging.error("Corpus search failed: %s", error)
+        if args.as_json:
+            print(json.dumps({"error": str(error)}, indent=2))
+        else:
+            print(f"Error: {error}", file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        print(json.dumps(result, indent=2, allow_nan=False))
+    else:
+        print(_format_search_summary(result))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(
@@ -237,6 +414,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve":
         return _serve(args)
+
+    if args.command == "search":
+        return _search(args)
 
     if args.command == "diff":
         try:

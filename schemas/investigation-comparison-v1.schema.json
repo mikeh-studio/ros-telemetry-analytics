@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ROS Workbench Investigation Comparison v1 (Path-Free Public API)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "comparison_version",
+    "status",
+    "reasons",
+    "comparability",
+    "baseline",
+    "candidate",
+    "thresholds",
+    "counts",
+    "topics",
+    "anomalies",
+    "incidents",
+    "domain_metrics"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "comparison_version": { "const": 1 },
+    "status": { "enum": ["PASS", "REGRESSION", "INCONCLUSIVE"] },
+    "reasons": { "type": "array", "items": { "type": "string" } },
+    "comparability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["comparable", "duration_ratio", "shared_topic_ratio", "warnings"],
+      "properties": {
+        "comparable": { "type": "boolean" },
+        "duration_ratio": { "type": ["number", "null"] },
+        "shared_topic_ratio": { "type": ["number", "null"] },
+        "warnings": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "baseline": { "$ref": "#/$defs/bundleSummary" },
+    "candidate": { "$ref": "#/$defs/bundleSummary" },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rate_drop_ratio_warn", "gap_increase_ratio_warn", "min_gap_increase_ms"],
+      "properties": {
+        "rate_drop_ratio_warn": { "type": "number", "minimum": 0 },
+        "gap_increase_ratio_warn": { "type": "number", "exclusiveMinimum": 0 },
+        "min_gap_increase_ms": { "type": "number", "minimum": 0 }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "missing_topics",
+        "added_topics",
+        "matched_topics",
+        "regressed_topics",
+        "baseline_anomalies",
+        "candidate_anomalies",
+        "new_anomaly_groups",
+        "resolved_anomaly_groups",
+        "baseline_incidents",
+        "candidate_incidents",
+        "incident_count_delta",
+        "new_incident_groups",
+        "resolved_incident_groups",
+        "matched_domain_metrics",
+        "degraded_domain_metrics"
+      ],
+      "properties": {
+        "missing_topics": { "type": "integer", "minimum": 0 },
+        "added_topics": { "type": "integer", "minimum": 0 },
+        "matched_topics": { "type": "integer", "minimum": 0 },
+        "regressed_topics": { "type": "integer", "minimum": 0 },
+        "baseline_anomalies": { "type": "integer", "minimum": 0 },
+        "candidate_anomalies": { "type": "integer", "minimum": 0 },
+        "new_anomaly_groups": { "type": "integer", "minimum": 0 },
+        "resolved_anomaly_groups": { "type": "integer", "minimum": 0 },
+        "baseline_incidents": { "type": "integer", "minimum": 0 },
+        "candidate_incidents": { "type": "integer", "minimum": 0 },
+        "incident_count_delta": { "type": "integer" },
+        "new_incident_groups": { "type": "integer", "minimum": 0 },
+        "resolved_incident_groups": { "type": "integer", "minimum": 0 },
+        "matched_domain_metrics": { "type": "integer", "minimum": 0 },
+        "degraded_domain_metrics": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "topics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["missing", "added", "matched"],
+      "properties": {
+        "missing": { "type": "array", "items": { "type": "object" } },
+        "added": { "type": "array", "items": { "type": "object" } },
+        "matched": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "anomalies": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["new", "resolved", "changed"],
+      "properties": {
+        "new": { "type": "array", "items": { "type": "object" } },
+        "resolved": { "type": "array", "items": { "type": "object" } },
+        "changed": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "incidents": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["groups"],
+      "properties": {
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "family",
+              "event_type",
+              "domain",
+              "topic",
+              "severity",
+              "change",
+              "baseline_count",
+              "candidate_count",
+              "count_delta",
+              "baseline_rate_per_min",
+              "candidate_rate_per_min",
+              "rate_delta_per_min",
+              "baseline_sample",
+              "candidate_sample"
+            ],
+            "properties": {
+              "family": { "type": "string" },
+              "event_type": { "type": "string" },
+              "domain": { "type": "string" },
+              "topic": { "type": "string" },
+              "severity": { "type": "string" },
+              "change": { "enum": ["new", "resolved", "increased", "decreased", "unchanged"] },
+              "baseline_count": { "type": "integer", "minimum": 0 },
+              "candidate_count": { "type": "integer", "minimum": 0 },
+              "count_delta": { "type": "integer" },
+              "baseline_rate_per_min": { "type": ["number", "null"] },
+              "candidate_rate_per_min": { "type": ["number", "null"] },
+              "rate_delta_per_min": { "type": ["number", "null"] },
+              "baseline_sample": { "$ref": "#/$defs/incidentSample" },
+              "candidate_sample": { "$ref": "#/$defs/incidentSample" }
+            }
+          }
+        }
+      }
+    },
+    "domain_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["matched", "degraded"],
+      "properties": {
+        "matched": { "type": "array", "items": { "type": "object" } },
+        "degraded": { "type": "array", "items": { "type": "object" } }
+      }
+    }
+  },
+  "$defs": {
+    "bundleSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dataset_id",
+        "name",
+        "analysis_id",
+        "bag_id",
+        "status",
+        "duration_s",
+        "message_count",
+        "topic_count",
+        "anomaly_count",
+        "incident_count"
+      ],
+      "properties": {
+        "dataset_id": { "type": "string" },
+        "name": { "type": "string" },
+        "analysis_id": { "type": "string" },
+        "bag_id": { "type": ["string", "null"] },
+        "status": { "type": "string" },
+        "duration_s": { "type": ["number", "null"] },
+        "message_count": { "type": "integer", "minimum": 0 },
+        "topic_count": { "type": "integer", "minimum": 0 },
+        "anomaly_count": { "type": "integer", "minimum": 0 },
+        "incident_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "incidentSample": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["incident_id", "title", "start_s", "end_s"],
+      "properties": {
+        "incident_id": { "type": "string" },
+        "title": { "type": "string" },
+        "start_s": { "type": ["number", "null"] },
+        "end_s": { "type": ["number", "null"] }
+      }
+    }
+  }
+}

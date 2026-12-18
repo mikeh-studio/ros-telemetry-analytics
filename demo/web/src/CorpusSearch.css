@@ -1,0 +1,472 @@
+.corpus-search {
+  padding-top: 16px;
+  color: var(--white, #f0f0f5);
+  font: 14px/1.5 var(--font-body, Arial, Helvetica, sans-serif);
+  overflow-wrap: anywhere;
+}
+
+.corpus-heading {
+  margin-bottom: 16px;
+}
+
+.corpus-heading h2 {
+  margin: 0 0 4px;
+  font: 600 26px/1.25 var(--font-heading, "Barlow Condensed", sans-serif);
+  letter-spacing: 0.015em;
+  text-transform: none;
+}
+
+.corpus-subtitle {
+  color: var(--muted, #b5b5bd);
+  font-size: 13px;
+  max-width: 720px;
+}
+
+.corpus-rollup {
+  background: var(--surface, #111111);
+  border: 1px solid var(--border, #3d3d40);
+  border-radius: var(--panel-radius, 4px);
+  padding: 16px;
+  margin-bottom: 16px;
+  display: grid;
+  gap: 14px;
+}
+
+.corpus-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.corpus-stat-tile {
+  background: var(--control, #0b0b0b);
+  border: 1px solid var(--border, #3d3d40);
+  border-radius: var(--panel-radius, 4px);
+  padding: 10px 12px;
+  display: grid;
+  gap: 4px;
+}
+
+.corpus-stat-tile span {
+  color: var(--muted, #b5b5bd);
+  font: 600 11px/1.3 "IBM Plex Mono", monospace;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.corpus-stat-tile strong {
+  font: 600 20px/1.2 var(--font-heading, "Barlow Condensed", sans-serif);
+  color: var(--white, #f0f0f5);
+  font-variant-numeric: tabular-nums;
+}
+
+.corpus-warning-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border, #3d3d40);
+}
+
+.corpus-chips-label {
+  color: var(--muted, #b5b5bd);
+  font: 600 11px/1.3 var(--font-body, Arial, Helvetica, sans-serif);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.corpus-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.corpus-warning-chip,
+.workbench-theme .corpus-search button.corpus-warning-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--border, #3d3d40);
+  border-radius: var(--panel-radius, 4px);
+  background: var(--chip, #1b1b1b);
+  color: var(--white, #f0f0f5);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.corpus-warning-chip code {
+  font: 400 12px/1.3 "IBM Plex Mono", monospace;
+}
+
+.corpus-warning-chip span {
+  color: var(--muted, #b5b5bd);
+  font: 400 11px/1.2 "IBM Plex Mono", monospace;
+}
+
+.corpus-warning-chip:hover:not(:disabled),
+.workbench-theme .corpus-search button.corpus-warning-chip:hover:not(:disabled) {
+  border-color: var(--white, #f0f0f5);
+  background: var(--chip, #1b1b1b);
+  color: var(--white, #f0f0f5);
+}
+
+.corpus-warning-chip[aria-pressed="true"],
+.workbench-theme .corpus-search button.corpus-warning-chip[aria-pressed="true"],
+.corpus-warning-chip[aria-pressed="true"]:hover:not(:disabled),
+.workbench-theme .corpus-search button.corpus-warning-chip[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--white, #f0f0f5);
+  color: #111111;
+  border-color: var(--white, #f0f0f5);
+}
+
+.corpus-warning-chip[aria-pressed="true"] span {
+  color: #111111;
+  font-weight: 600;
+}
+
+.corpus-filters-card {
+  background: var(--surface, #111111);
+  border: 1px solid var(--border, #3d3d40);
+  border-radius: var(--panel-radius, 4px);
+  padding: 16px;
+  margin-bottom: 16px;
+  display: grid;
+  gap: 14px;
+}
+
+.corpus-filter-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.4fr) repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+.corpus-metric-row {
+  display: grid;
+  grid-template-columns: auto minmax(180px, 1fr) 100px 140px auto;
+  gap: 12px;
+  align-items: end;
+  padding-top: 14px;
+  border-top: 1px solid var(--border, #3d3d40);
+}
+
+.corpus-metric-label-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  color: var(--muted, #b5b5bd);
+  font: 600 11px/1.3 "IBM Plex Mono", monospace;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.corpus-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted, #b5b5bd);
+  font: 600 11px/1.3 var(--font-body, Arial, Helvetica, sans-serif);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.corpus-field input,
+.corpus-field select {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid #74747c;
+  border-radius: var(--panel-radius, 4px);
+  background: var(--control, #0b0b0b);
+  color: var(--white, #f0f0f5);
+  font: 13px/1.4 var(--font-body, Arial, Helvetica, sans-serif);
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.corpus-search-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.corpus-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--muted, #b5b5bd);
+  pointer-events: none;
+}
+
+.corpus-search-input-wrap input {
+  padding-left: 34px;
+}
+
+.corpus-clear-btn,
+.corpus-open-btn,
+.workbench-theme .corpus-search button.corpus-clear-btn,
+.workbench-theme .corpus-search button.corpus-open-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid #74747c;
+  border-radius: var(--panel-radius, 4px);
+  background: var(--control, #0b0b0b);
+  color: var(--white, #f0f0f5);
+  padding: 8px 12px;
+  min-height: 40px;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.corpus-clear-btn:hover:not(:disabled),
+.corpus-open-btn:hover:not(:disabled),
+.workbench-theme .corpus-search button.corpus-clear-btn:hover:not(:disabled),
+.workbench-theme .corpus-search button.corpus-open-btn:hover:not(:disabled) {
+  border-color: var(--white, #f0f0f5);
+  background: var(--chip, #1b1b1b);
+  color: var(--white, #f0f0f5);
+}
+
+.corpus-clear-btn:disabled,
+.workbench-theme .corpus-search button.corpus-clear-btn:disabled {
+  opacity: 0.45;
+  color: var(--muted, #b5b5bd);
+  border-color: #51565c;
+  background: var(--control, #0b0b0b);
+  cursor: not-allowed;
+}
+
+.corpus-open-btn,
+.workbench-theme .corpus-search button.corpus-open-btn {
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.corpus-filter-hint {
+  color: var(--amber, #d3a94c);
+  font-size: 12px;
+}
+
+.corpus-error {
+  background: var(--surface, #111111);
+  border: 1px solid var(--border, #3d3d40);
+  border-left: 3px solid var(--red, #ec625f);
+  border-radius: var(--panel-radius, 4px);
+  padding: 16px 20px;
+  color: #f29592;
+  margin-bottom: 16px;
+}
+
+.corpus-loading {
+  background: var(--surface, #111111);
+  border: 1px solid var(--border, #3d3d40);
+  border-radius: var(--panel-radius, 4px);
+  padding: 18px 20px;
+  color: var(--muted, #b5b5bd);
+}
+
+.corpus-results {
+  display: grid;
+  gap: 20px;
+}
+
+.corpus-section {
+  background: var(--surface, #111111);
+  border: 1px solid var(--border, #3d3d40);
+  border-radius: var(--panel-radius, 4px);
+  padding: 16px 20px;
+  display: grid;
+  gap: 14px;
+}
+
+.corpus-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.corpus-section-head h3 {
+  margin: 0;
+}
+
+.corpus-section-meta {
+  color: var(--muted, #b5b5bd);
+  font: 400 12px/1.4 "IBM Plex Mono", monospace;
+}
+
+.corpus-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  background: var(--control, #0b0b0b);
+  border: 1px solid var(--border, #3d3d40);
+  border-radius: var(--panel-radius, 4px);
+  color: var(--muted, #b5b5bd);
+}
+
+.corpus-recordings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
+  gap: 12px;
+}
+
+.corpus-recording-card {
+  background: var(--control, #0b0b0b);
+  border: 1px solid var(--border, #3d3d40);
+  border-radius: var(--panel-radius, 4px);
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+  align-content: space-between;
+}
+
+.corpus-recording-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.corpus-recording-head h4 {
+  margin: 0;
+  font: 600 17px/1.25 var(--font-heading, "Barlow Condensed", sans-serif);
+}
+
+.corpus-recording-id {
+  display: block;
+  color: var(--muted, #b5b5bd);
+  font: 400 11px/1.4 "IBM Plex Mono", monospace;
+  overflow-wrap: anywhere;
+}
+
+.corpus-recording-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--muted, #b5b5bd);
+  font-variant-numeric: tabular-nums;
+}
+
+.corpus-recording-meta strong {
+  color: var(--white, #f0f0f5);
+  font-family: "IBM Plex Mono", monospace;
+}
+
+.corpus-matched-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.corpus-metric-pill {
+  background: var(--chip, #1b1b1b);
+  border: 1px solid var(--border, #3d3d40);
+  border-radius: var(--panel-radius, 4px);
+  padding: 3px 8px;
+  font-size: 11px;
+  color: var(--muted, #b5b5bd);
+}
+
+.corpus-metric-pill code,
+.corpus-metric-pill strong {
+  color: var(--white, #f0f0f5);
+  font-family: "IBM Plex Mono", monospace;
+}
+
+.corpus-recording-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.corpus-table-wrap {
+  overflow-x: auto;
+}
+
+.corpus-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.corpus-table th,
+.corpus-table td {
+  padding: 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border, #3d3d40);
+  vertical-align: top;
+}
+
+.corpus-table th {
+  color: var(--muted, #b5b5bd);
+  font: 600 11px/1.3 "IBM Plex Mono", monospace;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.corpus-table code {
+  font: 400 12px/1.4 "IBM Plex Mono", monospace;
+  overflow-wrap: anywhere;
+}
+
+.corpus-rec-cell {
+  min-width: 140px;
+}
+
+.corpus-incident-desc {
+  display: grid;
+  gap: 3px;
+}
+
+.corpus-incident-desc span {
+  color: var(--muted, #b5b5bd);
+  font-size: 12px;
+}
+
+.corpus-window-cell {
+  font-family: "IBM Plex Mono", monospace;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .corpus-stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .corpus-filter-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .corpus-metric-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .corpus-metric-label-tag {
+    grid-column: 1 / -1;
+    min-height: auto;
+  }
+}
+
+@media (max-width: 600px) {
+  .corpus-filter-row,
+  .corpus-metric-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .corpus-rollup,
+  .corpus-filters-card,
+  .corpus-section {
+    padding: 14px;
+  }
+}

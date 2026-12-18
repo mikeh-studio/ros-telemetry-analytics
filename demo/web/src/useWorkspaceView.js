@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { saved, remember } from "./workbenchConfig";
 
-const VALID_VIEWS = ["health", "recordings", "localization"];
+const VALID_VIEWS = ["health", "recordings", "corpus", "compare", "localization"];
 
 export default function useWorkspaceView(
   offlineMode = false,
@@ -9,9 +9,13 @@ export default function useWorkspaceView(
 ) {
   const userSelectedView = useRef(false);
   const [activeView, setActiveView] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    const hasRecordingDeepLink = Boolean(
+      params.get("incident") || params.get("t"),
+    );
     const view =
-      new URLSearchParams(window.location.search).get("view") ||
-      saved("workbench.view", "health");
+      params.get("view") ||
+      (hasRecordingDeepLink ? "recordings" : saved("workbench.view", "health"));
     const resolved = VALID_VIEWS.includes(view) ? view : "health";
     return offlineMode && resolved === "health" ? "recordings" : resolved;
   });

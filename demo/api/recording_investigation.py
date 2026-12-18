@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import Callable, Sequence
 from functools import lru_cache
@@ -15,6 +16,28 @@ from fastapi import APIRouter, Header, HTTPException, Query, Response
 from demo.api.evidence_preparation import EvidencePreparation
 from ros_telemetry_analytics import investigations as evidence
 from ros_telemetry_analytics.clip_export import ClipLimitError, export_incident_clip
+from ros_telemetry_analytics.corpus_index import CorpusIndex, search_corpus
+from ros_telemetry_analytics.diff import (
+    COMPARISON_VERSION,
+    compare_bundles,
+    render_comparison_markdown,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _sanitize_error(exc: Exception, fallback: str) -> str:
+    LOGGER.warning("%s: %s: %s", fallback, type(exc).__name__, exc)
+    if (
+        isinstance(exc, OSError)
+        or getattr(exc, "filename", None)
+        or getattr(exc, "filename2", None)
+    ):
+        return fallback
+    message = str(exc).strip()
+    if not message or "/" in message or "\\" in message or "\n" in message or "\r" in message:
+        return fallback
+    return message
 
 
 def router(
@@ -29,6 +52,7 @@ def router(
     routes = APIRouter(prefix="/api/investigations", tags=["recorded evidence"])
     preparation_lock = Lock()
     preparation: EvidencePreparation | None = None
+    corpus_index = CorpusIndex()
 
     def _is_read_only() -> bool:
         return bool(read_only() if callable(read_only) else read_only)
@@ -107,7 +131,12 @@ def router(
                 404, "Recording evidence is not prepared or source is missing"
             ) from exc
         except (ValueError, OSError) as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise HTTPException(
+                409,
+                _sanitize_error(
+                    exc, "Recording evidence is stale or invalid; prepare this recording again"
+                ),
+            ) from exc
 
     @lru_cache(maxsize=16)
     def cached_interval(
@@ -132,9 +161,189 @@ def router(
         input_path = Path(raw_input)
         return input_path if input_path.is_absolute() else (root / input_path)
 
+    @lru_cache(maxsize=64)
+    def cached_compare(
+        baseline_id: str,
+        baseline_analysis_id: str,
+        baseline_dir: str,
+        candidate_id: str,
+        candidate_analysis_id: str,
+        candidate_dir: str,
+        comparison_version: int,
+        rate_drop_ratio: float,
+        gap_increase_ratio: float,
+        min_gap_increase_ms: float,
+    ) -> dict[str, Any]:
+        del baseline_id, baseline_analysis_id, candidate_id, candidate_analysis_id
+        del comparison_version
+        b_dir = Path(baseline_dir)
+        c_dir = Path(candidate_dir)
+        b_meta = json.loads((b_dir / "metadata.json").read_text(encoding="utf-8"))
+        c_meta = json.loads((c_dir / "metadata.json").read_text(encoding="utf-8"))
+        b_incidents = evidence.incident_document(b_dir, b_meta)
+        c_incidents = evidence.incident_document(c_dir, c_meta)
+        return compare_bundles(
+            b_dir,
+            b_meta,
+            c_dir,
+            c_meta,
+            baseline_incidents=b_incidents,
+            candidate_incidents=c_incidents,
+            rate_drop_ratio_warn=rate_drop_ratio,
+            gap_increase_ratio_warn=gap_increase_ratio,
+            min_gap_increase_ms=min_gap_increase_ms,
+        )
+
+    def _load_for_compare(
+        dataset_id: str, analysis_id: str | None = None
+    ) -> tuple[Path, dict[str, Any]]:
+        specs = evidence.resolve_specs(root, **_dynamic_kwargs())
+        spec = specs.get(dataset_id)
+        if spec is None:
+            raise HTTPException(404, f"Unknown recording dataset: {dataset_id}")
+        try:
+            return evidence.load_bundle(
+                root, output, dataset_id, analysis_id, spec=spec, **_bundle_kwargs()
+            )
+        except ValueError as exc:
+            if analysis_id is not None and "Analysis changed" in str(exc):
+                raise HTTPException(
+                    409,
+                    detail=(
+                        "Analysis changed for this recording; "
+                        "reload the comparison before exporting."
+                    ),
+                    headers={"X-Error-Code": "analysis_changed"},
+                ) from exc
+            raise HTTPException(
+                409, f"Recording evidence for {dataset_id} is not prepared or is stale"
+            ) from exc
+        except (FileNotFoundError, OSError, KeyError) as exc:
+            raise HTTPException(
+                409, f"Recording evidence for {dataset_id} is not prepared or is stale"
+            ) from exc
+
+    def _run_compare(
+        baseline: str,
+        candidate: str,
+        rate_drop_ratio: float,
+        gap_increase_ratio: float,
+        min_gap_increase_ms: float,
+        *,
+        baseline_analysis_id: str | None = None,
+        candidate_analysis_id: str | None = None,
+    ) -> dict[str, Any]:
+        if baseline == candidate:
+            raise HTTPException(422, "Baseline and candidate must be different recordings")
+        # Always enforce registration, allowlist and freshness before consulting the cache.
+        b_dir, b_meta = _load_for_compare(baseline, baseline_analysis_id)
+        c_dir, c_meta = _load_for_compare(candidate, candidate_analysis_id)
+        try:
+            result = cached_compare(
+                baseline,
+                str(b_meta["analysis_id"]),
+                str(b_dir),
+                candidate,
+                str(c_meta["analysis_id"]),
+                str(c_dir),
+                COMPARISON_VERSION,
+                float(rate_drop_ratio),
+                float(gap_increase_ratio),
+                float(min_gap_increase_ms),
+            )
+        except (ValueError, FileNotFoundError, OSError, KeyError) as exc:
+            raise HTTPException(
+                409,
+                _sanitize_error(
+                    exc,
+                    "Comparison could not be computed from the prepared recording bundles",
+                ),
+            ) from exc
+        return evidence.clean(result)
+
     @routes.get("")
     def collection():
         return evidence.collection(root, output, **_bundle_kwargs())
+
+    # Register literal collection-level routes BEFORE /{dataset_id} so FastAPI
+    # never matches "search" or "compare" as a dataset identifier.
+    @routes.get("/search")
+    def search(
+        q: str | None = Query(default=None, max_length=256),
+        topic: str | None = Query(default=None, max_length=512),
+        event_type: str | None = Query(default=None, max_length=128),
+        family: str | None = Query(default=None, max_length=128),
+        severity: str | None = Query(default=None, max_length=32),
+        domain: str | None = Query(default=None, max_length=64),
+        metric: str | None = Query(default=None, max_length=128),
+        op: str | None = Query(default=None, max_length=8),
+        threshold: float | None = Query(default=None, allow_inf_nan=False),
+        limit: int = Query(default=50, ge=1, le=100),
+    ):
+        snapshot = corpus_index.load_for_workspace(root, output, **_bundle_kwargs())
+        try:
+            payload = search_corpus(
+                snapshot,
+                q=q,
+                topic=topic,
+                event_type=event_type,
+                family=family,
+                severity=severity,
+                domain=domain,
+                metric=metric,
+                op=op,
+                threshold=threshold,
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                400, _sanitize_error(exc, "Invalid corpus search parameters")
+            ) from exc
+        return evidence.clean(payload)
+
+    @routes.get("/compare")
+    def compare(
+        baseline: str = Query(min_length=1, max_length=256),
+        candidate: str = Query(min_length=1, max_length=256),
+        baseline_analysis_id: str | None = Query(default=None, min_length=32, max_length=32),
+        candidate_analysis_id: str | None = Query(default=None, min_length=32, max_length=32),
+        rate_drop_ratio: float = Query(default=0.2, ge=0.0, le=1.0, allow_inf_nan=False),
+        gap_increase_ratio: float = Query(default=1.5, gt=0.0, le=100.0, allow_inf_nan=False),
+        min_gap_increase_ms: float = Query(default=25.0, ge=0.0, le=60000.0, allow_inf_nan=False),
+    ):
+        return _run_compare(
+            baseline,
+            candidate,
+            rate_drop_ratio,
+            gap_increase_ratio,
+            min_gap_increase_ms,
+            baseline_analysis_id=baseline_analysis_id,
+            candidate_analysis_id=candidate_analysis_id,
+        )
+
+    @routes.get("/compare/markdown")
+    def compare_markdown(
+        baseline: str = Query(min_length=1, max_length=256),
+        candidate: str = Query(min_length=1, max_length=256),
+        baseline_analysis_id: str | None = Query(default=None, min_length=32, max_length=32),
+        candidate_analysis_id: str | None = Query(default=None, min_length=32, max_length=32),
+        rate_drop_ratio: float = Query(default=0.2, ge=0.0, le=1.0, allow_inf_nan=False),
+        gap_increase_ratio: float = Query(default=1.5, gt=0.0, le=100.0, allow_inf_nan=False),
+        min_gap_increase_ms: float = Query(default=25.0, ge=0.0, le=60000.0, allow_inf_nan=False),
+    ):
+        comparison = _run_compare(
+            baseline,
+            candidate,
+            rate_drop_ratio,
+            gap_increase_ratio,
+            min_gap_increase_ms,
+            baseline_analysis_id=baseline_analysis_id,
+            candidate_analysis_id=candidate_analysis_id,
+        )
+        return Response(
+            content=render_comparison_markdown(comparison),
+            media_type="text/markdown; charset=utf-8",
+        )
 
     @routes.get("/{dataset_id}")
     def detail(dataset_id: str):
@@ -146,6 +355,25 @@ def router(
         source_path = _resolve_source_path(dataset_id, metadata)
         payload["clip_export_available"] = bool(source_path is not None and source_path.exists())
         return evidence.clean(payload)
+
+    @routes.get("/{dataset_id}/tf-qos")
+    def tf_qos_audit(
+        dataset_id: str,
+        analysis_id: str | None = Query(default=None, min_length=32, max_length=32),
+    ):
+        directory, metadata = load(dataset_id, analysis_id)
+        try:
+            audit = evidence.tf_qos_audit_document(directory, metadata)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "TF/QoS audit is not prepared for this recording") from exc
+        except (ValueError, OSError, KeyError) as exc:
+            raise HTTPException(
+                409,
+                _sanitize_error(
+                    exc, "TF/QoS audit is unavailable or invalid; prepare this recording again"
+                ),
+            ) from exc
+        return evidence.clean(audit)
 
     @routes.get("/{dataset_id}/interval")
     def interval(
@@ -162,7 +390,16 @@ def router(
                 str(directory), json.dumps(metadata, sort_keys=True), start_s, end_s, topic, field
             )
         except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+            raise HTTPException(
+                400, _sanitize_error(exc, "Invalid interval query parameters")
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                409,
+                _sanitize_error(
+                    exc, "Recording interval data is unavailable; prepare this recording again"
+                ),
+            ) from exc
 
     @routes.get("/{dataset_id}/incidents")
     def incidents(
@@ -176,9 +413,16 @@ def router(
         directory, metadata = load(dataset_id, analysis_id)
         try:
             return evidence.incident_list(directory, metadata, offset, limit, start_s, end_s)
-        except (ValueError, OSError, KeyError) as exc:
+        except (OSError, KeyError) as exc:
             raise HTTPException(
-                409 if isinstance(exc, (OSError, KeyError)) else 400, str(exc)
+                409,
+                _sanitize_error(
+                    exc, "Recording incident evidence is unavailable; prepare this recording again"
+                ),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                400, _sanitize_error(exc, "Invalid incident query or evidence")
             ) from exc
 
     @routes.get("/{dataset_id}/incidents/{incident_id}")
@@ -197,7 +441,12 @@ def router(
         except KeyError as exc:
             raise HTTPException(404, "Unknown recording incident") from exc
         except (ValueError, OSError) as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise HTTPException(
+                409,
+                _sanitize_error(
+                    exc, "Recording incident detail is unavailable; prepare this recording again"
+                ),
+            ) from exc
 
     @routes.get("/{dataset_id}/incidents/{incident_id}/clip")
     def incident_clip(
@@ -212,7 +461,12 @@ def router(
         except KeyError as exc:
             raise HTTPException(404, "Unknown recording incident") from exc
         except (ValueError, OSError) as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise HTTPException(
+                409,
+                _sanitize_error(
+                    exc, "Recording incident detail is unavailable; prepare this recording again"
+                ),
+            ) from exc
 
         source_path = _resolve_source_path(dataset_id, metadata)
         if source_path is None:
@@ -236,11 +490,18 @@ def router(
                 start_ns, end_ns = end_ns, start_ns
             clip = export_incident_clip(source_path, start_ns, end_ns, pad_s=pad_s)
         except ClipLimitError as exc:
-            raise HTTPException(413, str(exc)) from exc
+            raise HTTPException(
+                413, _sanitize_error(exc, "Requested clip exceeds export limits")
+            ) from exc
         except FileNotFoundError as exc:
             raise HTTPException(404, "Recording source is missing") from exc
         except (ValueError, OSError) as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise HTTPException(
+                409,
+                _sanitize_error(
+                    exc, "Incident clip could not be exported from the recording source"
+                ),
+            ) from exc
 
         safe_stem = (
             re.sub(r"[^A-Za-z0-9._-]+", "_", f"{dataset_id}_{incident_id}").strip("._-")

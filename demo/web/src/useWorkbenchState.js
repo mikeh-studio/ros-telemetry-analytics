@@ -13,6 +13,22 @@ import {
   EMPTY_LOCALIZATION,
 } from "./workbenchConfig";
 
+const RECORDING_DEEP_LINK_PARAMS = ["dataset", "incident", "t", "end"];
+
+export function clearRecordingDeepLinkParams() {
+  const url = new URL(window.location.href);
+  let changed = false;
+  for (const param of RECORDING_DEEP_LINK_PARAMS) {
+    if (url.searchParams.has(param)) {
+      url.searchParams.delete(param);
+      changed = true;
+    }
+  }
+  if (changed) {
+    window.history.replaceState(null, "", url);
+  }
+}
+
 // Owns replay connection, catalog selection, upload and authority state.
 export default function useWorkbenchState({ onUploaded } = {}) {
   const [snapshot, setSnapshot] = useState(EMPTY);
@@ -28,14 +44,21 @@ export default function useWorkbenchState({ onUploaded } = {}) {
   const [datasetsLoaded, setDatasetsLoaded] = useState(false);
   const [localization, setLocalization] = useState(EMPTY_LOCALIZATION);
   const [datasetCatalog, setDatasetCatalog] = useState(EMPTY_DATASETS);
-  const [selectedDatasetId, setSelectedDatasetId] = useState(() =>
-    saved("workbench.dataset", EMPTY_DATASETS.default_dataset_id),
+  const initialUrlDatasetRef = useRef(
+    new URLSearchParams(window.location.search).get("dataset") || "",
+  );
+  const [selectedDatasetId, setSelectedDatasetId] = useState(
+    () =>
+      initialUrlDatasetRef.current ||
+      saved("workbench.dataset", EMPTY_DATASETS.default_dataset_id),
   );
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const uploadDialog = useRef(null);
   const datasetSelectionTouched = useRef(
-    Boolean(saved("workbench.dataset", "")),
+    Boolean(
+      initialUrlDatasetRef.current || saved("workbench.dataset", ""),
+    ),
   );
   const [catalogNotice, setCatalogNotice] = useState("");
   const currentRunId = useRef(null);
@@ -74,18 +97,25 @@ export default function useWorkbenchState({ onUploaded } = {}) {
             (d) => d.dataset_id === current && d.catalog_visible !== false,
           ) ||
           current === currentLiveId.current
-        )
+        ) {
+          if (initialUrlDatasetRef.current && current === initialUrlDatasetRef.current) {
+            remember("workbench.dataset", current);
+            initialUrlDatasetRef.current = "";
+          }
           return current;
+        }
         const next =
           payload.default_dataset_id ||
           entries.find((d) => d.catalog_visible !== false)?.dataset_id ||
           entries[0]?.dataset_id ||
           EMPTY_DATASETS.default_dataset_id;
-        if (datasetSelectionTouched.current)
+        if (datasetSelectionTouched.current) {
           setCatalogNotice(
             "The previous dataset is no longer available. Selected the catalog default.",
           );
-        remember("workbench.dataset", next);
+          remember("workbench.dataset", next);
+          clearRecordingDeepLinkParams();
+        }
         return next;
       });
       setDatasetCatalog({
@@ -399,7 +429,21 @@ export default function useWorkbenchState({ onUploaded } = {}) {
       snapshot.run?.payload?.status,
     ) && !snapshot.completion?.verified;
 
+  const readyRecordingCount = availableDatasets.filter((dataset) =>
+    ["ready", "limited"].includes(capability(dataset, "recordings")),
+  ).length;
+
   function tabAvailability(view) {
+    if (view === "corpus") {
+      if (!datasetsLoaded) return "Loading";
+      return readyRecordingCount === 1
+        ? "1 recording"
+        : `${readyRecordingCount} recordings`;
+    }
+    if (view === "compare") {
+      if (!datasetsLoaded) return "Loading";
+      return readyRecordingCount >= 2 ? "Side-by-side" : "Needs 2+ runs";
+    }
     const state = capability(selectedDataset, view);
     if (state === "loading") return "Loading";
     if (view === "health") {
@@ -458,6 +502,7 @@ export default function useWorkbenchState({ onUploaded } = {}) {
     remember("workbench.dataset", id);
     setCatalogNotice("");
     setScenario("clean");
+    clearRecordingDeepLinkParams();
   }
 
   async function uploadDataset(event) {

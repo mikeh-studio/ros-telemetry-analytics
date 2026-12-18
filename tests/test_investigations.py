@@ -729,3 +729,78 @@ def test_compressed_mcap_segments_participate_in_source_fingerprint_and_digest(
 
     assert fp1 != fp2
     assert sha1 != sha2
+
+
+def test_bundle_artifact_validation_does_not_evict_source_digest_cache(
+    tmp_path: Path, write_serialized_bag, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "profile.yaml").write_text(
+        "pipeline:\n  project_root: ..\nanalytics:\n  domain_analyzers:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    datasets: dict[str, dict] = {}
+    sources: dict[str, Path] = {}
+    for idx in range(3):
+        bag_dir = write_serialized_bag(
+            tmp_path / f"rec_{idx}",
+            [("/camera", image(i + idx, str(1000 + i)), i * 1_000_000_000) for i in range(4)],
+            storage_plugin=StoragePlugin.MCAP,
+        )
+        source = next(bag_dir.glob("*.mcap"))
+        ds_id = f"rec_{idx}"
+        sources[ds_id] = source.resolve()
+        datasets[ds_id] = {
+            "name": f"Recording {idx}",
+            "input": str(source.relative_to(tmp_path)),
+            "profile": "configs/profile.yaml",
+            "role": "real_recording",
+            "purpose": "cache separation test",
+            "source": "https://example.test/data",
+            "license": "test",
+            "image_frame_semantics": "exposure_ns",
+        }
+    (configs / "investigations.yaml").write_text(
+        yaml.safe_dump({"datasets": datasets}), encoding="utf-8"
+    )
+    output = tmp_path / "evidence"
+    for ds_id in datasets:
+        evidence.build_bundle(tmp_path, ds_id, output)
+
+    evidence.checked_digest.cache_clear()
+    evidence._checked_artifact_digest.cache_clear()
+
+    real_sha256 = evidence.sha256
+    hashed_paths: list[Path] = []
+
+    def spy_sha256(path: Path) -> str:
+        hashed_paths.append(path.resolve())
+        return real_sha256(path)
+
+    monkeypatch.setattr(evidence, "sha256", spy_sha256)
+
+    # First load hashes each raw source once plus all v2 bundle artifacts (39+ artifact files).
+    for ds_id in datasets:
+        evidence.load_bundle(tmp_path, output, ds_id)
+
+    source_set = set(sources.values())
+    first_pass_sources = [p for p in hashed_paths if p in source_set]
+    first_pass_artifacts = [p for p in hashed_paths if p not in source_set]
+    assert set(first_pass_sources) == source_set
+    assert len(first_pass_artifacts) >= 30
+
+    # Second load must hit the dedicated source digest cache (0 raw source re-hashes).
+    hashed_paths.clear()
+    for ds_id in datasets:
+        evidence.load_bundle(tmp_path, output, ds_id)
+    assert [p for p in hashed_paths if p in source_set] == []
+    assert hashed_paths == []
+
+    # Even if the artifact cache is cleared, raw source digests stay warm in checked_digest.
+    evidence._checked_artifact_digest.cache_clear()
+    hashed_paths.clear()
+    for ds_id in datasets:
+        evidence.load_bundle(tmp_path, output, ds_id)
+    assert [p for p in hashed_paths if p in source_set] == []
+    assert len(hashed_paths) >= 30
