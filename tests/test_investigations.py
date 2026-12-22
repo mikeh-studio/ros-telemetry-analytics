@@ -656,3 +656,76 @@ def test_collection_resolves_specs_once_and_skips_unsupported_local_files(
     result = evidence.collection(root, tmp_path / "evidence", local_roots=(notes_file, local_dir))
     assert len(result["datasets"]) == 3
     assert resolve_calls == 1
+
+
+def test_resolve_specs_deduplicates_overlapping_parent_and_nested_local_roots(
+    tmp_path: Path, write_serialized_bag
+) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    parent_dir = tmp_path / "recordings"
+    nested_dir = parent_dir / "nested"
+    nested_dir.mkdir(parents=True)
+    bag_path = write_serialized_bag(
+        nested_dir / "run_one",
+        [("/camera", image(i), i * 1_000_000_000) for i in range(2)],
+        storage_plugin=StoragePlugin.MCAP,
+    )
+
+    specs = evidence.resolve_specs(root, local_roots=(parent_dir, nested_dir))
+    local_entries = [
+        (dataset_id, spec) for dataset_id, spec in specs.items() if dataset_id.startswith("local:")
+    ]
+    assert len(local_entries) == 1
+    assert Path(local_entries[0][1]["input"]).resolve() == bag_path.resolve()
+
+
+def test_compressed_mcap_segments_participate_in_source_fingerprint_and_digest(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    import yaml
+    import zstandard
+    from mcap.writer import Writer as McapWriter
+
+    from ros_telemetry_analytics.discovery import discover_bags
+
+    comp = zstandard.ZstdCompressor()
+    bag_dir = tmp_path / "zstd_bag"
+    bag_dir.mkdir()
+    seg = bag_dir / "zstd_bag_0.mcap.zstd"
+    (bag_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _write_seg(payload: bytes) -> None:
+        buf = io.BytesIO()
+        writer = McapWriter(buf)
+        writer.start(profile="ros2")
+        cid = writer.register_channel("/ch", "cdr", 0)
+        writer.add_message(cid, 1_000_000_000, payload, 1_000_000_000, 1)
+        writer.finish()
+        seg.write_bytes(comp.compress(buf.getvalue()))
+
+    _write_seg(b"first-payload")
+    fp1 = discover_bags([bag_dir])[0].fingerprint
+    sha1 = evidence._source_sha256(bag_dir)
+
+    _write_seg(b"second-payload-longer")
+    fp2 = discover_bags([bag_dir])[0].fingerprint
+    sha2 = evidence._source_sha256(bag_dir)
+
+    assert fp1 != fp2
+    assert sha1 != sha2

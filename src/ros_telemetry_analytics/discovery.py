@@ -13,6 +13,7 @@ import yaml
 from ros_telemetry_analytics.models import BagSource
 
 BAG_SUFFIXES = {".bag": "rosbag1", ".db3": "rosbag2_sqlite3", ".mcap": "rosbag2_mcap"}
+COMPRESSED_BAG_SUFFIXES = (".mcap.zstd", ".db3.zstd")
 INVENTORY_SCHEMA = {
     "bag_id": pl.Utf8,
     "path": pl.Utf8,
@@ -43,14 +44,31 @@ def _directory_format(path: Path) -> str:
     return "rosbag2"
 
 
+def _is_bag_segment_name(name: str) -> bool:
+    lower = name.lower()
+    return Path(lower).suffix in BAG_SUFFIXES or lower.endswith(COMPRESSED_BAG_SUFFIXES)
+
+
 def _source_files(path: Path) -> list[Path]:
     if path.is_file():
         return [path]
-    files = [path / "metadata.yaml"]
+    resolved_root = path.resolve()
+    metadata_path = resolved_root / "metadata.yaml"
+    files = [metadata_path]
+    try:
+        payload = yaml.safe_load(metadata_path.read_text(encoding="utf-8")) or {}
+        declared = payload.get("rosbag2_bagfile_information", {}).get("relative_file_paths", [])
+        if isinstance(declared, list):
+            for relative in declared:
+                if not isinstance(relative, str) or Path(relative).is_absolute():
+                    continue
+                candidate = (resolved_root / relative).resolve()
+                if candidate.is_relative_to(resolved_root) and candidate.is_file():
+                    files.append(candidate)
+    except (OSError, yaml.YAMLError, AttributeError):
+        pass
     for current, _directories, names in os.walk(path, onerror=_raise_walk_error):
-        files.extend(
-            Path(current) / name for name in names if Path(name).suffix.lower() in BAG_SUFFIXES
-        )
+        files.extend(Path(current) / name for name in names if _is_bag_segment_name(name))
     return sorted({child.resolve() for child in files})
 
 

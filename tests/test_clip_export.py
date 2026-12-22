@@ -465,3 +465,817 @@ def test_export_incident_clip_preserves_mcap_publish_time_and_sequence(tmp_path:
     part_b.rename(bag_dir / "unrelated.mcap")
     with pytest.raises(ValueError, match="Missing or duplicate MCAP segment"):
         export_incident_clip(bag_dir, base_ns, base_ns + 10_000, pad_s=0.0)
+
+
+def test_export_incident_clip_decompresses_message_and_file_compressed_ros2_mcap(
+    tmp_path: Path,
+) -> None:
+    import yaml
+    import zstandard
+    from mcap.writer import Writer as McapWriter
+
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    string_type = typestore.types["std_msgs/msg/String"]
+    base_ns = 1_700_000_000_000_000_000
+    msg_payload = bytes(
+        typestore.serialize_cdr(string_type(data="hello-compressed"), "std_msgs/msg/String")
+    )
+    compressed_payload = zstandard.ZstdCompressor().compress(msg_payload)
+
+    # 1. ROS 2 MCAP directory with compression_mode: message (zstd)
+    msg_dir = tmp_path / "msg_compressed_bag"
+    msg_dir.mkdir()
+    msg_seg = msg_dir / "msg_compressed_bag_0.mcap"
+    with msg_seg.open("wb") as stream:
+        writer = McapWriter(stream)
+        writer.start(profile="ros2", library="test-writer")
+        sid = writer.register_schema(
+            name="std_msgs/msg/String",
+            encoding="ros2msg",
+            data=b"string data\n",
+        )
+        cid = writer.register_channel(
+            topic="/chatter",
+            message_encoding="cdr",
+            schema_id=sid,
+        )
+        writer.add_message(
+            channel_id=cid,
+            log_time=base_ns,
+            data=compressed_payload,
+            publish_time=base_ns - 2500,
+            sequence=77,
+        )
+        writer.finish()
+
+    (msg_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "message",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [msg_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    msg_clip = export_incident_clip(msg_dir, base_ns, base_ns, pad_s=0.0)
+    assert msg_clip.message_count == 1
+    msg_records = list(make_reader(io.BytesIO(msg_clip.data)).iter_messages())
+    assert len(msg_records) == 1
+    _, _, exported_msg = msg_records[0]
+    assert exported_msg.publish_time == base_ns - 2500
+    assert exported_msg.sequence == 77
+    decoded = typestore.deserialize_cdr(exported_msg.data, "std_msgs/msg/String")
+    assert decoded.data == "hello-compressed"
+
+    # 2. ROS 2 MCAP directory with compression_mode: file (zstd -> .mcap.zstd)
+    file_dir = tmp_path / "file_compressed_bag"
+    file_dir.mkdir()
+    raw_buf = io.BytesIO()
+    writer = McapWriter(raw_buf)
+    writer.start(profile="ros2", library="test-writer")
+    sid = writer.register_schema(
+        name="std_msgs/msg/String",
+        encoding="ros2msg",
+        data=b"string data\n",
+    )
+    cid = writer.register_channel(
+        topic="/chatter",
+        message_encoding="cdr",
+        schema_id=sid,
+    )
+    file_payload = bytes(
+        typestore.serialize_cdr(string_type(data="hello-file-compressed"), "std_msgs/msg/String")
+    )
+    writer.add_message(
+        channel_id=cid,
+        log_time=base_ns + 1_000,
+        data=file_payload,
+        publish_time=base_ns - 500,
+        sequence=88,
+    )
+    writer.finish()
+
+    zstd_seg = file_dir / "file_compressed_bag_0.mcap.zstd"
+    zstd_seg.write_bytes(zstandard.ZstdCompressor().compress(raw_buf.getvalue()))
+    (file_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [zstd_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    file_clip = export_incident_clip(file_dir, base_ns, base_ns + 5_000, pad_s=0.0)
+    assert file_clip.message_count == 1
+    file_records = list(make_reader(io.BytesIO(file_clip.data)).iter_messages())
+    assert len(file_records) == 1
+    _, _, exported_file_msg = file_records[0]
+    assert exported_file_msg.publish_time == base_ns - 500
+    assert exported_file_msg.sequence == 88
+    decoded_file = typestore.deserialize_cdr(exported_file_msg.data, "std_msgs/msg/String")
+    assert decoded_file.data == "hello-file-compressed"
+
+
+def test_export_incident_clip_handles_unindexed_and_non_repeated_schema_mcaps_bounded(
+    tmp_path: Path,
+) -> None:
+    import tracemalloc
+
+    from mcap.writer import Writer as McapWriter
+
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    string_type = typestore.types["std_msgs/msg/String"]
+    base_ns = 1_700_000_000_000_000_000
+    payload = bytes(
+        typestore.serialize_cdr(string_type(data="no-repeat-schema"), "std_msgs/msg/String")
+    )
+
+    # 1. MCAP written with repeat_schemas=False (summary omits schemas)
+    no_repeat_mcap = tmp_path / "no_repeat_schemas.mcap"
+    with no_repeat_mcap.open("wb") as stream:
+        writer = McapWriter(stream, repeat_schemas=False)
+        writer.start(profile="ros2", library="test-writer")
+        sid = writer.register_schema(
+            name="std_msgs/msg/String",
+            encoding="ros2msg",
+            data=b"string data\n",
+        )
+        cid = writer.register_channel(
+            topic="/chatter",
+            message_encoding="cdr",
+            schema_id=sid,
+        )
+        writer.add_message(
+            channel_id=cid,
+            log_time=base_ns,
+            data=payload,
+            publish_time=base_ns - 1234,
+            sequence=55,
+        )
+        writer.finish()
+
+    clip = export_incident_clip(no_repeat_mcap, base_ns, base_ns, pad_s=0.0)
+    assert clip.message_count == 1
+    records = list(make_reader(io.BytesIO(clip.data)).iter_messages())
+    assert len(records) == 1
+    schema, _, message = records[0]
+    assert schema is not None and schema.name == "std_msgs/msg/String"
+    assert message.publish_time == base_ns - 1234
+    assert message.sequence == 55
+    assert typestore.deserialize_cdr(message.data, "std_msgs/msg/String").data == "no-repeat-schema"
+
+    # 2. Unindexed (unchunked) large MCAP must fail fast on max_bytes without buffering the file
+    unindexed_mcap = tmp_path / "unindexed_large.mcap"
+    chunk_payload = b"X" * 16_384
+    with unindexed_mcap.open("wb") as stream:
+        writer = McapWriter(stream, use_chunking=False)
+        writer.start(profile="ros2", library="test-writer")
+        sid = writer.register_schema(
+            name="std_msgs/msg/String",
+            encoding="ros2msg",
+            data=b"string data\n",
+        )
+        cid = writer.register_channel(
+            topic="/big",
+            message_encoding="cdr",
+            schema_id=sid,
+        )
+        for i in range(256):  # ~4 MiB total
+            writer.add_message(
+                channel_id=cid,
+                log_time=base_ns + i * 1_000_000,
+                data=chunk_payload,
+                publish_time=base_ns + i * 1_000_000,
+                sequence=i,
+            )
+        writer.finish()
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ClipLimitError, match="maximum size budget"):
+            export_incident_clip(
+                unindexed_mcap,
+                base_ns,
+                base_ns + 500_000_000,
+                pad_s=0.0,
+                max_bytes=8192,
+            )
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000  # strictly bounded well below the 4 MiB file size
+
+
+def test_export_incident_clip_bounds_chunks_concatenated_zstd_truncated_frames_and_missing_schemas(
+    tmp_path: Path,
+) -> None:
+    import struct
+    import tracemalloc
+
+    import yaml
+    import zstandard
+    from mcap.records import Opcode
+    from mcap.writer import CompressionType
+    from mcap.writer import Writer as McapWriter
+
+    comp = zstandard.ZstdCompressor()
+
+    # 1. Concatenated zstd frames + 4 MiB out-of-window message (both chunked and unchunked)
+    for chunking in (True, False):
+        bag_dir = tmp_path / f"concat_zstd_{chunking}"
+        bag_dir.mkdir()
+        seg = bag_dir / "seg.mcap.zstd"
+        (bag_dir / "metadata.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "rosbag2_bagfile_information": {
+                        "version": 5,
+                        "storage_identifier": "mcap",
+                        "compression_mode": "file",
+                        "compression_format": "zstd",
+                        "relative_file_paths": [seg.name],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        raw_buf = io.BytesIO()
+        writer = McapWriter(raw_buf, use_chunking=chunking, compression=CompressionType.ZSTD)
+        writer.start(profile="ros2")
+        cid = writer.register_channel("/thing", "cdr", 0)
+        writer.add_message(cid, 1, b"x" * (4 * 1024 * 1024), 1, 1)
+        writer.add_message(cid, 2, b"hello", 2, 2)
+        writer.finish()
+        raw = raw_buf.getvalue()
+        mid = len(raw) // 2
+        seg.write_bytes(comp.compress(raw[:mid]) + comp.compress(raw[mid:]))
+
+        tracemalloc.start()
+        try:
+            clip = export_incident_clip(bag_dir, 2, 2, max_bytes=8192, pad_s=0.0)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert clip.message_count == 1
+        assert peak < 1_000_000
+
+    # 2. Truncated Zstandard message frame must be rejected (not silently truncated)
+    trunc_dir = tmp_path / "trunc_msg_bag"
+    trunc_dir.mkdir()
+    trunc_seg = trunc_dir / "trunc_0.mcap"
+    truncated_zstd = comp.compress(b"123456789")[:-1]
+    with trunc_seg.open("wb") as stream:
+        writer = McapWriter(stream)
+        writer.start(profile="ros2")
+        cid = writer.register_channel("/chatter", "cdr", 0)
+        writer.add_message(cid, 100, truncated_zstd, 100, 1)
+        writer.finish()
+    (trunc_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "message",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [trunc_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="incomplete zstd frame|Failed to decompress"):
+        export_incident_clip(trunc_dir, 100, 100, pad_s=0.0)
+
+    # 3. Missing nonzero schema ID in unchunked MCAP must fail instead of writing schema_id=0
+    missing_schema_mcap = tmp_path / "missing_schema.mcap"
+    buf = io.BytesIO()
+    buf.write(b"\x89MCAP0\r\n")
+    # Header record (profile="ros2", library="")
+    hdr_body = struct.pack("<I", 4) + b"ros2" + struct.pack("<I", 0)
+    buf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+    # Channel record referencing missing schema_id=99
+    topic_b = b"/bad"
+    enc_b = b"cdr"
+    ch_body = (
+        struct.pack("<HH", 1, 99)
+        + struct.pack("<I", len(topic_b))
+        + topic_b
+        + struct.pack("<I", len(enc_b))
+        + enc_b
+        + struct.pack("<I", 0)
+    )
+    buf.write(struct.pack("<BQ", Opcode.CHANNEL, len(ch_body)) + ch_body)
+    # Message record on channel 1
+    msg_body = struct.pack("<HIQQ", 1, 1, 100, 100) + b"abc"
+    buf.write(struct.pack("<BQ", Opcode.MESSAGE, len(msg_body)) + msg_body)
+    buf.write(struct.pack("<BQ", Opcode.DATA_END, 4) + struct.pack("<I", 0))
+    buf.write(struct.pack("<BQ", Opcode.FOOTER, 20) + struct.pack("<QQI", 0, 0, 0))
+    buf.write(b"\x89MCAP0\r\n")
+    missing_schema_mcap.write_bytes(buf.getvalue())
+
+    with pytest.raises(ValueError, match="missing schema id 99"):
+        export_incident_clip(missing_schema_mcap, 100, 100, pad_s=0.0)
+
+    # 4. Overlapping message-compressed segments decompress lazily after heapq.merge
+    multi_dir = tmp_path / "multi_msg_compressed"
+    multi_dir.mkdir()
+    rel_paths: list[str] = []
+    big_compressed = comp.compress(b"B" * (512 * 1024))
+    small_compressed = comp.compress(b"ok")
+    for idx in range(16):
+        seg_name = f"seg_{idx:02d}.mcap"
+        rel_paths.append(seg_name)
+        with (multi_dir / seg_name).open("wb") as stream:
+            writer = McapWriter(stream)
+            writer.start(profile="ros2")
+            cid = writer.register_channel("/data", "cdr", 0)
+            writer.add_message(
+                cid,
+                1000 + idx,
+                small_compressed if idx == 0 else big_compressed,
+                1000 + idx,
+                idx,
+            )
+            writer.finish()
+    (multi_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "message",
+                    "compression_format": "zstd",
+                    "relative_file_paths": rel_paths,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracemalloc.start()
+    try:
+        clip = export_incident_clip(multi_dir, 1000, 1000, max_bytes=16_384, pad_s=0.0)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert clip.message_count == 1
+    assert peak < 1_000_000  # must not eagerly decompress all 16 segments (8 MiB)
+
+
+def test_export_incident_clip_rejects_truncated_data_chunks_multi_zstd_and_bounds_schemas_and_fds(
+    tmp_path: Path,
+) -> None:
+    import resource
+    import struct
+    import tracemalloc
+
+    import yaml
+    import zstandard
+    from mcap.records import Opcode
+    from mcap.writer import CompressionType
+    from mcap.writer import Writer as McapWriter
+
+    comp = zstandard.ZstdCompressor()
+
+    # 1. Truncated unindexed MCAP (missing DATA_END) must raise ValueError.
+    trunc_mcap = tmp_path / "truncated_data.mcap"
+    buf = io.BytesIO()
+    buf.write(b"\x89MCAP0\r\n")
+    hdr_body = struct.pack("<I", 4) + b"ros2" + struct.pack("<I", 0)
+    buf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+    topic_b, enc_b = b"/ch", b"cdr"
+    ch_body = (
+        struct.pack("<HH", 1, 0)
+        + struct.pack("<I", len(topic_b))
+        + topic_b
+        + struct.pack("<I", len(enc_b))
+        + enc_b
+        + struct.pack("<I", 0)
+    )
+    buf.write(struct.pack("<BQ", Opcode.CHANNEL, len(ch_body)) + ch_body)
+    msg_body = struct.pack("<HIQQ", 1, 1, 100, 100) + b"first"
+    buf.write(struct.pack("<BQ", Opcode.MESSAGE, len(msg_body)) + msg_body)
+    trunc_mcap.write_bytes(buf.getvalue())
+    with pytest.raises(ValueError, match="missing DATA_END"):
+        export_incident_clip(trunc_mcap, 100, 100, pad_s=0.0)
+
+    # 2. Truncated zstd MCAP chunk (declared uncompressed_size > actual bytes) must raise.
+    trunc_chunk_mcap = tmp_path / "truncated_chunk.mcap"
+    cbuf = io.BytesIO()
+    cbuf.write(b"\x89MCAP0\r\n")
+    cbuf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+    # Chunk declares 106 uncompressed bytes, but compressed payload is an empty zstd frame (0 bytes)
+    empty_zstd = comp.compress(b"")
+    comp_name = b"zstd"
+    chunk_body = (
+        struct.pack("<QQQII", 100, 100, 106, 0, len(comp_name))
+        + comp_name
+        + struct.pack("<Q", len(empty_zstd))
+        + empty_zstd
+    )
+    cbuf.write(struct.pack("<BQ", Opcode.CHUNK, len(chunk_body)) + chunk_body)
+    cbuf.write(struct.pack("<BQ", Opcode.DATA_END, 4) + struct.pack("<I", 0))
+    cbuf.write(struct.pack("<BQ", Opcode.FOOTER, 20) + struct.pack("<QQI", 0, 0, 0))
+    cbuf.write(b"\x89MCAP0\r\n")
+    trunc_chunk_mcap.write_bytes(cbuf.getvalue())
+    with pytest.raises(ValueError, match="Truncated or mismatched zstd MCAP chunk"):
+        export_incident_clip(trunc_chunk_mcap, 100, 100, pad_s=0.0)
+
+    # 3. Concatenated zstd message frame where second frame is truncated must be rejected
+    concat_trunc_dir = tmp_path / "concat_trunc_msg"
+    concat_trunc_dir.mkdir()
+    concat_seg = concat_trunc_dir / "seg_0.mcap"
+    bad_concat = comp.compress(b"abc") + comp.compress(b"def")[:-1]
+    with concat_seg.open("wb") as stream:
+        writer = McapWriter(stream)
+        writer.start(profile="ros2")
+        cid = writer.register_channel("/ch", "cdr", 0)
+        writer.add_message(cid, 100, bad_concat, 100, 1)
+        writer.finish()
+    (concat_trunc_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "message",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [concat_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="incomplete zstd frame|Failed to decompress"):
+        export_incident_clip(concat_trunc_dir, 100, 100, pad_s=0.0)
+
+    # 4. Twelve 1 MiB unrelated schemas in a file-compressed MCAP must not allocate 12 MiB
+    many_schemas_dir = tmp_path / "many_schemas"
+    many_schemas_dir.mkdir()
+    many_seg = many_schemas_dir / "seg.mcap.zstd"
+    sbuf = io.BytesIO()
+    sw = McapWriter(sbuf, use_chunking=False, compression=CompressionType.ZSTD)
+    sw.start(profile="ros2")
+    big_schema = b"A" * (1024 * 1024)
+    for idx in range(12):
+        sw.register_schema(f"pkg/msg/Big{idx}", "ros2msg", big_schema)
+    cid = sw.register_channel("/tiny", "cdr", 0)
+    sw.add_message(cid, 100, b"hello", 100, 1)
+    sw.finish()
+    many_seg.write_bytes(comp.compress(sbuf.getvalue()))
+    (many_schemas_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [many_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracemalloc.start()
+    try:
+        clip = export_incident_clip(many_schemas_dir, 100, 100, max_bytes=8192, pad_s=0.0)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert clip.message_count == 1
+    assert peak < 1_000_000
+
+    # 5. Closing file-compressed segments immediately avoids FD exhaustion across 40 segments
+    fd_dir = tmp_path / "many_zstd_segments"
+    fd_dir.mkdir()
+    tiny_buf = io.BytesIO()
+    tw = McapWriter(tiny_buf, use_chunking=False)
+    tw.start(profile="ros2")
+    tcid = tw.register_channel("/hello", "cdr", 0)
+    tw.add_message(tcid, 100, b"hi", 100, 1)
+    tw.finish()
+    compressed_tiny = comp.compress(tiny_buf.getvalue())
+    seg_names = [f"seg_{i:02d}.mcap.zstd" for i in range(40)]
+    for name in seg_names:
+        (fd_dir / name).write_bytes(compressed_tiny)
+    (fd_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": seg_names,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    import gc
+
+    gc.collect()
+    probe_fd = os.open(os.devnull, os.O_RDONLY)
+    os.close(probe_fd)
+    soft_fd, hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target_limit = min(soft_fd, probe_fd + 16)
+    try:
+        if soft_fd > target_limit:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target_limit, hard_fd))
+        fd_clip = export_incident_clip(fd_dir, 100, 101, pad_s=0.0)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft_fd, hard_fd))
+    assert fd_clip.message_count == 40
+
+
+def test_export_incident_clip_interns_schemas_separates_channel_budget_and_checks_data_end(
+    tmp_path: Path,
+) -> None:
+    import struct
+    import tracemalloc
+
+    import yaml
+    import zstandard
+    from mcap.records import Opcode
+    from mcap.writer import Writer as McapWriter
+
+    comp = zstandard.ZstdCompressor()
+
+    # 1. Cross-segment identical 500 KB schemas are interned across 20 file-compressed segments
+    shared_dir = tmp_path / "shared_schemas"
+    shared_dir.mkdir()
+    big_schema = b"X" * (500 * 1024)
+    seg_names: list[str] = []
+    for idx in range(20):
+        buf = io.BytesIO()
+        w = McapWriter(buf, use_chunking=False)
+        w.start(profile="ros2")
+        sid = w.register_schema("pkg/msg/Shared", "ros2msg", big_schema)
+        cid = w.register_channel("/shared", "cdr", sid)
+        w.add_message(cid, 100 + idx, b"ok", 100 + idx, idx)
+        w.finish()
+        name = f"seg_{idx:02d}.mcap.zstd"
+        seg_names.append(name)
+        (shared_dir / name).write_bytes(comp.compress(buf.getvalue()))
+    (shared_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": seg_names,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracemalloc.start()
+    try:
+        shared_clip = export_incident_clip(shared_dir, 100, 120, max_bytes=1024 * 1024, pad_s=0.0)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert shared_clip.message_count == 20
+    assert peak < 3 * 1024 * 1024  # nowhere near 20 * 500 KB = 10 MB
+
+    # 2. Unrelated schemas preceding channel & repeated schema IDs do not block valid clip
+    ordered_mcap = tmp_path / "schemas_before_channel.mcap"
+    obuf = io.BytesIO()
+    obuf.write(b"\x89MCAP0\r\n")
+    hdr_body = struct.pack("<I", 4) + b"ros2" + struct.pack("<I", 0)
+    obuf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+
+    def _schema_rec(sid: int, name: bytes, data: bytes) -> bytes:
+        enc = b"ros2msg"
+        body = (
+            struct.pack("<H", sid)
+            + struct.pack("<I", len(name))
+            + name
+            + struct.pack("<I", len(enc))
+            + enc
+            + struct.pack("<I", len(data))
+            + data
+        )
+        return struct.pack("<BQ", Opcode.SCHEMA, len(body)) + body
+
+    for i in range(1, 35):
+        obuf.write(_schema_rec(i, f"pkg/msg/Unrelated{i}".encode(), b"Z" * 10_000))
+    # Valid schema id 99 repeated twice (must not evict itself or charge twice)
+    s99 = _schema_rec(99, b"pkg/msg/Used", b"A" * 4000)
+    obuf.write(s99)
+    obuf.write(s99)
+    topic_b, enc_b = b"/used", b"cdr"
+    ch_body = (
+        struct.pack("<HH", 1, 99)
+        + struct.pack("<I", len(topic_b))
+        + topic_b
+        + struct.pack("<I", len(enc_b))
+        + enc_b
+        + struct.pack("<I", 0)
+    )
+    obuf.write(struct.pack("<BQ", Opcode.CHANNEL, len(ch_body)) + ch_body)
+    msg_body = struct.pack("<HIQQ", 1, 1, 100, 100) + b"hi"
+    obuf.write(struct.pack("<BQ", Opcode.MESSAGE, len(msg_body)) + msg_body)
+    obuf.write(struct.pack("<BQ", Opcode.DATA_END, 4) + struct.pack("<I", 0))
+    obuf.write(struct.pack("<BQ", Opcode.FOOTER, 20) + struct.pack("<QQI", 0, 0, 0))
+    obuf.write(b"\x89MCAP0\r\n")
+    ordered_mcap.write_bytes(obuf.getvalue())
+
+    clip = export_incident_clip(ordered_mcap, 100, 100, max_bytes=8192, pad_s=0.0)
+    assert clip.message_count == 1
+
+    # 3. Truncated DATA_END (header present, 4-byte CRC missing) must be rejected
+    trunc_de_mcap = tmp_path / "trunc_data_end.mcap"
+    tbuf = io.BytesIO()
+    tbuf.write(b"\x89MCAP0\r\n")
+    tbuf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+    ch0 = (
+        struct.pack("<HH", 1, 0)
+        + struct.pack("<I", len(topic_b))
+        + topic_b
+        + struct.pack("<I", len(enc_b))
+        + enc_b
+        + struct.pack("<I", 0)
+    )
+    tbuf.write(struct.pack("<BQ", Opcode.CHANNEL, len(ch0)) + ch0)
+    tbuf.write(struct.pack("<BQ", Opcode.MESSAGE, len(msg_body)) + msg_body)
+    tbuf.write(struct.pack("<BQ", Opcode.DATA_END, 4))  # missing 4-byte CRC!
+    trunc_de_mcap.write_bytes(tbuf.getvalue())
+    with pytest.raises(ValueError, match="Unexpected EOF"):
+        export_incident_clip(trunc_de_mcap, 100, 100, pad_s=0.0)
+
+    # 4. Unrelated 20 MiB schema under default 64 MiB limit is skipped before allocation
+    huge_schema_dir = tmp_path / "huge_unrelated_schema"
+    huge_schema_dir.mkdir()
+    huge_seg = huge_schema_dir / "seg.mcap.zstd"
+    hbuf = io.BytesIO()
+    hw = McapWriter(hbuf, use_chunking=False)
+    hw.start(profile="ros2")
+    hw.register_schema("pkg/msg/Huge", "ros2msg", b"H" * (20 * 1024 * 1024))
+    hcid = hw.register_channel("/small", "cdr", 0)
+    hw.add_message(hcid, 100, b"ok", 100, 1)
+    hw.finish()
+    huge_seg.write_bytes(comp.compress(hbuf.getvalue()))
+    (huge_schema_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": [huge_seg.name],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracemalloc.start()
+    try:
+        huge_clip = export_incident_clip(huge_schema_dir, 100, 100, pad_s=0.0)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert huge_clip.message_count == 1
+    assert peak < 2 * 1024 * 1024  # skipped before reading 20 MiB body
+
+    # 5. Identical 140 KB channel across two segments succeeds under 8 KiB (unused) & 200 KB (used)
+    dup_ch_dir = tmp_path / "dup_big_channel"
+    dup_ch_dir.mkdir()
+    big_meta = {"blob": "M" * (140 * 1024)}
+    dup_names: list[str] = []
+    for idx in range(2):
+        dbuf = io.BytesIO()
+        dw = McapWriter(dbuf, use_chunking=False)
+        dw.start(profile="ros2")
+        dcid = dw.register_channel("/meta", "cdr", 0, metadata=big_meta)
+        ocid = dw.register_channel("/other", "cdr", 0)
+        dw.add_message(dcid, 100 + idx, b"hi", 100 + idx, idx)
+        dw.add_message(ocid, 200 + idx, b"ok", 200 + idx, idx)
+        dw.finish()
+        name = f"seg_{idx}.mcap.zstd"
+        dup_names.append(name)
+        (dup_ch_dir / name).write_bytes(comp.compress(dbuf.getvalue()))
+    (dup_ch_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": dup_names,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert export_incident_clip(dup_ch_dir, 200, 200, max_bytes=8192, pad_s=0.0).message_count == 1
+    assert (
+        export_incident_clip(dup_ch_dir, 100, 101, max_bytes=200_000, pad_s=0.0).message_count == 2
+    )
+
+    # 6. Unused schemas from segment 1 are freed before scanning segment 2
+    two_seg_dir = tmp_path / "release_unused_schemas"
+    two_seg_dir.mkdir()
+    two_names: list[str] = []
+    for seg_idx in range(2):
+        sbuf = io.BytesIO()
+        sw = McapWriter(sbuf, use_chunking=False)
+        sw.start(profile="ros2")
+        for i in range(19):
+            sw.register_schema(
+                f"pkg/msg/Unused_{seg_idx}_{i}",
+                "ros2msg",
+                f"{seg_idx}-{i}-".encode() + b"U" * 7000,
+            )
+        if seg_idx == 1:
+            used_sid = sw.register_schema("pkg/msg/Selected", "ros2msg", b"S" * 4000)
+            used_cid = sw.register_channel("/selected", "cdr", used_sid)
+            sw.add_message(used_cid, 200, b"ok", 200, 1)
+        sw.finish()
+        name = f"seg_{seg_idx}.mcap.zstd"
+        two_names.append(name)
+        (two_seg_dir / name).write_bytes(comp.compress(sbuf.getvalue()))
+    (two_seg_dir / "metadata.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rosbag2_bagfile_information": {
+                    "version": 5,
+                    "storage_identifier": "mcap",
+                    "compression_mode": "file",
+                    "compression_format": "zstd",
+                    "relative_file_paths": two_names,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    two_clip = export_incident_clip(two_seg_dir, 200, 200, max_bytes=8192, pad_s=0.0)
+    assert two_clip.message_count == 1
+
+    # 7. Identical 7 KB schemas under 40 distinct IDs within one segment share one budget charge
+    dup_ids_mcap = tmp_path / "identical_schemas_distinct_ids.mcap"
+    ibuf = io.BytesIO()
+    ibuf.write(b"\x89MCAP0\r\n")
+    ibuf.write(struct.pack("<BQ", Opcode.HEADER, len(hdr_body)) + hdr_body)
+    same_body = b"D" * 7000
+    for sid in range(1, 41):
+        ibuf.write(_schema_rec(sid, b"pkg/msg/Same", same_body))
+    ch40 = (
+        struct.pack("<HH", 1, 40)
+        + struct.pack("<I", len(topic_b))
+        + topic_b
+        + struct.pack("<I", len(enc_b))
+        + enc_b
+        + struct.pack("<I", 0)
+    )
+    ibuf.write(struct.pack("<BQ", Opcode.CHANNEL, len(ch40)) + ch40)
+    ibuf.write(struct.pack("<BQ", Opcode.MESSAGE, len(msg_body)) + msg_body)
+    ibuf.write(struct.pack("<BQ", Opcode.DATA_END, 4) + struct.pack("<I", 0))
+    ibuf.write(struct.pack("<BQ", Opcode.FOOTER, 20) + struct.pack("<QQI", 0, 0, 0))
+    ibuf.write(b"\x89MCAP0\r\n")
+    dup_ids_mcap.write_bytes(ibuf.getvalue())
+
+    assert (
+        export_incident_clip(dup_ids_mcap, 100, 100, max_bytes=8192, pad_s=0.0).message_count == 1
+    )
+
+    # 8. 60 identical 500 KB schemas under distinct IDs stay bounded in memory (canonical key reuse)
+    many_dup_ids_mcap = tmp_path / "many_identical_large_schemas.mcap"
+    mbuf = io.BytesIO()
+    mw = McapWriter(mbuf, use_chunking=False, repeat_schemas=False, repeat_channels=False)
+    mw.start(profile="ros2")
+    for _ in range(60):
+        mw.register_schema("pkg/msg/SameLarge", "ros2msg", b"D" * (512 * 1024))
+    mcid = mw.register_channel("/used", "cdr", 1)
+    mw.add_message(mcid, 100, b"hi", 100, 1)
+    mw.finish()
+    many_dup_ids_mcap.write_bytes(mbuf.getvalue())
+
+    tracemalloc.start()
+    try:
+        dup_large_clip = export_incident_clip(
+            many_dup_ids_mcap, 100, 100, max_bytes=1024 * 1024, pad_s=0.0
+        )
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert dup_large_clip.message_count == 1
+    assert peak < 6 * 1024 * 1024  # nowhere near 60 * 512 KB = 30 MB
