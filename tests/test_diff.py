@@ -9,7 +9,8 @@ import pytest
 from rosbags.rosbag2 import StoragePlugin
 from rosbags.typesys import Stores, get_typestore
 
-from ros_telemetry_analytics.analysis import TOPIC_HEALTH_SCHEMA
+from ros_telemetry_analytics.analysis import TOPIC_HEALTH_SCHEMA, measure_end_silence
+from ros_telemetry_analytics.config import AnalyticsConfig
 from ros_telemetry_analytics.diff import compare_recordings, render_diff_markdown
 from ros_telemetry_analytics.domain_analysis import EVENT_SCHEMA, METRIC_SCHEMA
 
@@ -651,3 +652,62 @@ def test_diff_allows_multiple_message_types_per_topic(tmp_path: Path) -> None:
         }
     ).write_parquet(directory / "topic_manifest.parquet")
     assert compare_recordings(directory, directory)["status"] == "PASS"
+
+
+def _write_run(
+    directory: Path, bag_id: str, *, scan_end_s: float, scan_status: str = "ok", old: bool = False
+) -> Path:
+    """Write a 60 s analyzed run whose 10 Hz /scan ends at scan_end_s."""
+    _write_analyzed_dir(
+        directory,
+        bag_id=bag_id,
+        topics=[
+            {"topic": "/imu", "message_count": 6001},
+            {"topic": "/scan", "message_count": round(scan_end_s * 10) + 1, "status": scan_status},
+        ],
+    )
+    path = directory / "topic_health.parquet"
+    ends = {"/imu": 60.0, "/scan": scan_end_s}
+    intervals = {"/imu": 0.01, "/scan": 0.1}
+    rows = [
+        row
+        | {
+            "last_timestamp_ns": 1_000_000_000 + round(ends[row["topic"]] * 1e9),
+            "duration_s": ends[row["topic"]],
+            "mean_rate_hz": 1 / intervals[row["topic"]],
+            "max_inter_message_gap_s": intervals[row["topic"]],
+        }
+        for row in pl.read_parquet(path).to_dicts()
+    ]
+    measure_end_silence(rows, AnalyticsConfig(rate_rules=()))
+    frame = pl.DataFrame(rows, schema=TOPIC_HEALTH_SCHEMA)
+    if old:
+        frame = frame.drop("end_silence_s", "end_silence_threshold_s")
+    frame.write_parquet(path)
+    return directory
+
+
+# "warn" on both sides hides the status change; the last case uses directories written
+# before the end-silence columns existed; 0.5 s leaves too few messages to infer a cadence.
+@pytest.mark.parametrize(
+    ("scan_end_s", "status", "old"),
+    [(20.0, "ok", False), (20.0, "warn", False), (0.5, "ok", False), (20.0, "ok", True)],
+)
+def test_diff_detects_topic_that_stops_mid_run(tmp_path: Path, scan_end_s, status, old) -> None:
+    base = _write_run(tmp_path / "base", "base", scan_end_s=60, scan_status=status, old=old)
+    cand = _write_run(tmp_path / "cand", "cand", scan_end_s=scan_end_s, scan_status=status, old=old)
+
+    diff = compare_recordings(base, cand)
+
+    assert diff["status"] == "REGRESSION"
+    stopped = f"stopped {60 - scan_end_s:.1f} s before the candidate recording ended"
+    assert f"Topic /scan: {stopped}" in diff["reasons"]
+    assert stopped in render_diff_markdown(diff)
+    _validator().validate(diff)
+
+
+def test_diff_accepts_topic_that_also_stops_early_in_the_baseline(tmp_path: Path) -> None:
+    base = _write_run(tmp_path / "base", "base", scan_end_s=30, scan_status="warn")
+    cand = _write_run(tmp_path / "cand", "cand", scan_end_s=20, scan_status="warn")
+
+    assert compare_recordings(base, cand)["status"] == "PASS"

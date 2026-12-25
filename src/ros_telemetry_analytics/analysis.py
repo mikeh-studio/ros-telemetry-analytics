@@ -11,6 +11,11 @@ import polars as pl
 from ros_telemetry_analytics.config import AnalyticsConfig, TopicRelationshipRule
 
 NS_PER_SECOND = 1_000_000_000
+# A cadence is only inferred from topics with enough history to show one. This keeps
+# latched and startup-burst topics such as /tf_static out of the end-of-recording check.
+MIN_CADENCE_MESSAGES = 10
+MIN_CADENCE_SPAN_S = 5.0
+SILENT_INTERVALS = 3.0
 LEFT_TOPIC_PATTERN = re.compile(r"^(?P<prefix>.*)/left/(?P<suffix>.+)$")
 
 TOPIC_HEALTH_SCHEMA = {
@@ -28,6 +33,8 @@ TOPIC_HEALTH_SCHEMA = {
     "gap_threshold_s": pl.Float64,
     "gap_event_count": pl.Int64,
     "estimated_dropped_messages": pl.Int64,
+    "end_silence_s": pl.Float64,
+    "end_silence_threshold_s": pl.Float64,
     "status": pl.Utf8,
 }
 
@@ -98,6 +105,46 @@ def _status_rank(status: str) -> int:
 
 def overall_status(statuses: list[str]) -> str:
     return max(statuses, key=_status_rank, default="error")
+
+
+def stopped_early(silence_s: float | None, threshold_s: float | None) -> bool:
+    return silence_s is not None and threshold_s is not None and silence_s > threshold_s
+
+
+def measure_end_silence(rows: list[dict[str, Any]], config: AnalyticsConfig) -> None:
+    """Add how long each topic of one bag was silent before the recording ended.
+
+    Rates and gaps only cover the span between a topic's own first and last message, so
+    they cannot see a sensor that stops and never returns. The end of the recording is the
+    last message of any steady topic, so a stray late log line does not make every other
+    topic look dead. The threshold is null when the topic has no cadence to judge against.
+    """
+    minimum = config.end_silence_warn_s
+    steady_ends = [
+        row["last_timestamp_ns"]
+        for row in rows
+        if row["message_count"] >= MIN_CADENCE_MESSAGES
+        and row["mean_rate_hz"]
+        and row["max_inter_message_gap_s"] <= max(minimum, SILENT_INTERVALS / row["mean_rate_hz"])
+    ]
+    recording_end = max(steady_ends, default=None)
+    for row in rows:
+        row["end_silence_s"] = None
+        row["end_silence_threshold_s"] = None
+        if recording_end is None or not row["message_count"]:
+            continue
+        row["end_silence_s"] = max(0, recording_end - row["last_timestamp_ns"]) / NS_PER_SECOND
+        if row["expected_rate_hz"]:
+            interval_s = 1 / row["expected_rate_hz"]
+        elif (
+            row["message_count"] >= MIN_CADENCE_MESSAGES
+            and row["duration_s"] >= MIN_CADENCE_SPAN_S
+            and not config.domain.is_command_topic(row["topic"])
+        ):
+            interval_s = row["max_inter_message_gap_s"]
+        else:
+            continue
+        row["end_silence_threshold_s"] = max(minimum, SILENT_INTERVALS * interval_s)
 
 
 def _zero_message_rows(
@@ -215,6 +262,13 @@ def compute_topic_health(
             }
         )
     rows.extend(_zero_message_rows(topic_manifest, observed_topics, config))
+    for bag_id in {row["bag_id"] for row in rows}:
+        measure_end_silence([row for row in rows if row["bag_id"] == bag_id], config)
+    for row in rows:
+        if row["status"] == "ok" and stopped_early(
+            row["end_silence_s"], row["end_silence_threshold_s"]
+        ):
+            row["status"] = "warn"
     return (
         pl.DataFrame(rows, schema=TOPIC_HEALTH_SCHEMA).sort(["bag_id", "topic"])
         if rows
@@ -563,6 +617,8 @@ def build_analysis_summary(
                 f"{row['gap_event_count']} gap events and approximately "
                 f"{row['estimated_dropped_messages']} dropped messages"
             )
+        if stopped_early(row["end_silence_s"], row["end_silence_threshold_s"]):
+            details.append(f"stopped {row['end_silence_s']:.1f} s before the recording ended")
         findings.append(
             {
                 "source": "topic_health",

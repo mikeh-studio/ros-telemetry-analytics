@@ -148,7 +148,8 @@ Compare a baseline recording against a candidate recording (raw `.mcap`, `.bag`,
 - Outputs `diff_out/diff.json` ([`schemas/bag-diff-v1.schema.json`](../schemas/bag-diff-v1.schema.json))
   and a PR-ready `diff_out/diff_report.md`, and prints a concise JSON status
   summary to stdout.
-- Evaluates missing topics, per-topic rate drops, max-gap increases, topic
+- Evaluates missing topics, topics that stop before the candidate ends when they
+  ran to the end of the baseline, per-topic rate drops, max-gap increases, topic
   health status regressions, new or increased anomaly groups, and degraded
   domain metrics (including `CompressedImage` quality metrics and
   `header_receive_skew_p95_ms` / `header_receive_skew_max_abs_ms`).

@@ -32,6 +32,7 @@ analytics:
   gap_threshold_multiplier: 1.5
   minimum_rate_ratio: 0.8
   maximum_rate_ratio: 1.2
+  end_silence_warn_s: 2.0
   continuity_topic_patterns:
     - ^/tf$
     - ^/tf_static$

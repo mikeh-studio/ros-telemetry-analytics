@@ -15,7 +15,12 @@ from typing import Any
 
 import polars as pl
 
-from ros_telemetry_analytics.config import PACKAGED_CONFIG_PATH, load_pipeline_config
+from ros_telemetry_analytics.analysis import measure_end_silence, stopped_early
+from ros_telemetry_analytics.config import (
+    PACKAGED_CONFIG_PATH,
+    AnalyticsConfig,
+    load_pipeline_config,
+)
 from ros_telemetry_analytics.discovery import BAG_SUFFIXES, discover_bags
 from ros_telemetry_analytics.pipeline import run_pipeline
 
@@ -202,6 +207,9 @@ def _load_analyzed_directory(directory: Path, role: str, input_kind: str) -> _Re
         for field, table in (("metric_count", domain_metrics), ("event_count", anomaly_events)):
             if field in domain:
                 check_count(field, domain[field], len(table))
+    # Directories analyzed before this check existed still hold everything it needs.
+    if topic_health and "end_silence_s" not in topic_health[0]:
+        measure_end_silence(topic_health, AnalyticsConfig(rate_rules=()))
     return _RecordingArtifacts(
         path=directory.resolve(),
         input_kind=input_kind,
@@ -382,6 +390,18 @@ def compare_recordings(
             ratio_suffix = f" ({gap_ratio:.2f}x)" if gap_ratio is not None else ""
             topic_reasons.append(
                 f"max gap increased {b_gap_ms:.1f} -> {c_gap_ms:.1f} ms{ratio_suffix}"
+            )
+
+        # Judge the candidate by the baseline's cadence: a topic that ran to the end of the
+        # baseline is expected to do the same, however few messages the candidate has.
+        silence_limit_s = b_row["end_silence_threshold_s"]
+        if (
+            silence_limit_s is not None
+            and not stopped_early(b_row["end_silence_s"], silence_limit_s)
+            and stopped_early(c_row["end_silence_s"], silence_limit_s)
+        ):
+            topic_reasons.append(
+                f"stopped {c_row['end_silence_s']:.1f} s before the candidate recording ended"
             )
 
         regressed = bool(topic_reasons)
