@@ -379,3 +379,43 @@ def test_end_silence_limit_is_configurable(analytics_config) -> None:
     assert _health_by_topic(samples, analytics_config)["/scan"]["status"] == "warn"
     relaxed = replace(analytics_config, end_silence_warn_s=15.0)
     assert _health_by_topic(samples, relaxed)["/scan"]["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "imu",
+    [
+        pytest.param([(0, 5), (8, 60)], id="recovered-pause"),
+        pytest.param([(0, 56), (59, 60)], id="pause-just-before-the-end"),
+    ],
+)
+def test_stopped_topic_is_found_when_the_surviving_stream_once_paused(
+    analytics_config, imu
+) -> None:
+    samples = [sample for start, end in imu for sample in _every("/imu", 0.01, start, end)]
+    rows = _health_by_topic(samples + _every("/scan", 0.1, 0, 20), analytics_config)
+
+    assert rows["/scan"]["end_silence_s"] > 35
+    assert rows["/scan"]["status"] == "warn"
+    assert rows["/imu"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("earlier", [[], [1, 14, 30, 50]], ids=["quiet", "sporadic"])
+def test_late_log_burst_does_not_make_every_topic_look_stopped(analytics_config, earlier) -> None:
+    logs = [("/rosout", second * 10**9) for second in earlier]
+    logs += [("/rosout", 63 * 10**9 + i * 1_000_000) for i in range(10)]
+    rows = _health_by_topic(
+        _every("/imu", 0.01, 0, 60) + _every("/scan", 0.1, 0, 60) + logs, analytics_config
+    )
+
+    assert rows["/imu"]["status"] == rows["/scan"]["status"] == "ok"
+
+
+def test_stopped_topic_is_found_in_a_recording_shorter_than_the_cadence_span(
+    analytics_config,
+) -> None:
+    rows = _health_by_topic(
+        _every("/imu", 0.01, 0, 4.5) + _every("/camera/left/image_raw", 1 / 30, 0, 1),
+        analytics_config,
+    )
+
+    assert rows["/camera/left/image_raw"]["status"] == "warn"

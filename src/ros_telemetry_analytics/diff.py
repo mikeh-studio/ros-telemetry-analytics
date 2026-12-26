@@ -15,7 +15,14 @@ from typing import Any
 
 import polars as pl
 
-from ros_telemetry_analytics.analysis import measure_end_silence, stopped_early
+from ros_telemetry_analytics.analysis import (
+    measure_end_silence,
+    set_end_silence_thresholds,
+    stopped_early,
+    timing_status,
+    topic_timestamps,
+    warn_stopped_topics,
+)
 from ros_telemetry_analytics.config import (
     PACKAGED_CONFIG_PATH,
     AnalyticsConfig,
@@ -97,7 +104,45 @@ def _read_parquet_rows(path: Path, required_columns: set[str], label: str) -> li
     return frame.to_dicts()
 
 
-def _load_analyzed_directory(directory: Path, role: str, input_kind: str) -> _RecordingArtifacts:
+def _judge_end_silence(
+    directory: Path, role: str, rows: list[dict[str, Any]], config: AnalyticsConfig | None
+) -> None:
+    """Bring an analyzed directory's end-of-recording check in line with this comparison.
+
+    Directories written before the check existed are measured from their message index. An
+    explicit config replaces the silence limits that were stored with either recording.
+    """
+    if not rows:
+        return
+    if "end_silence_s" not in rows[0]:
+        index_path = directory / "message_index.parquet"
+        if not index_path.is_file():
+            for row in rows:
+                row["end_silence_s"] = row["end_silence_threshold_s"] = None
+            return
+        try:
+            index = pl.read_parquet(index_path, columns=["topic", "timestamp_ns"])
+        except Exception as exc:
+            raise ValueError(
+                f"Could not read {role} message_index.parquet at {index_path}: {exc}"
+            ) from exc
+        if config is None:
+            config = load_pipeline_config(PACKAGED_CONFIG_PATH).analytics
+        measure_end_silence(rows, topic_timestamps(index), config)
+    elif config is not None:
+        for row in rows:
+            # Withdraw a warning that came only from the stored silence limit.
+            if row["status"] == "warn" and stopped_early(
+                row["end_silence_s"], row["end_silence_threshold_s"]
+            ):
+                row["status"] = timing_status(row, config)
+        set_end_silence_thresholds(rows, config)
+    warn_stopped_topics(rows)
+
+
+def _load_analyzed_directory(
+    directory: Path, role: str, input_kind: str, config: AnalyticsConfig | None = None
+) -> _RecordingArtifacts:
     missing = [name for name in REQUIRED_ANALYZED_ARTIFACTS if not (directory / name).is_file()]
     if missing:
         raise ValueError(
@@ -207,9 +252,7 @@ def _load_analyzed_directory(directory: Path, role: str, input_kind: str) -> _Re
         for field, table in (("metric_count", domain_metrics), ("event_count", anomaly_events)):
             if field in domain:
                 check_count(field, domain[field], len(table))
-    # Directories analyzed before this check existed still hold everything it needs.
-    if topic_health and "end_silence_s" not in topic_health[0]:
-        measure_end_silence(topic_health, AnalyticsConfig(rate_rules=()))
+    _judge_end_silence(directory, role, topic_health, config)
     return _RecordingArtifacts(
         path=directory.resolve(),
         input_kind=input_kind,
@@ -233,7 +276,8 @@ def _load_recording(path: Path, role: str, config_path: Path | None) -> _Recordi
     resolved = resolved.resolve()
 
     if resolved.is_dir() and _is_analyzed_candidate(resolved):
-        return _load_analyzed_directory(resolved, role, input_kind="analyzed_dir")
+        config = load_pipeline_config(config_path).analytics if config_path is not None else None
+        return _load_analyzed_directory(resolved, role, input_kind="analyzed_dir", config=config)
 
     if resolved.is_file() and resolved.suffix.lower() not in BAG_SUFFIXES:
         raise ValueError(f"{role} file is not a supported ROS recording: {path}")

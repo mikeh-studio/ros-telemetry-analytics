@@ -148,6 +148,10 @@ Compare a baseline recording against a candidate recording (raw `.mcap`, `.bag`,
 - Outputs `diff_out/diff.json` ([`schemas/bag-diff-v1.schema.json`](../schemas/bag-diff-v1.schema.json))
   and a PR-ready `diff_out/diff_report.md`, and prints a concise JSON status
   summary to stdout.
+- With `--config`, its silence limit (`analytics.end_silence_warn_s`) also applies to
+  directories that were already analyzed. Directories from before the
+  end-of-recording check are measured from their `message_index.parquet`; without
+  that file the check is skipped for them.
 - Evaluates missing topics, topics that stop before the candidate ends when they
   ran to the end of the baseline, per-topic rate drops, max-gap increases, topic
   health status regressions, new or increased anomaly groups, and degraded

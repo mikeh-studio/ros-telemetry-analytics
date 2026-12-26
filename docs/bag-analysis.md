@@ -88,9 +88,12 @@ message intervals. The interval is the configured expected rate or, without one,
 the longest gap already seen on that topic. Without a configured rate, topics
 with fewer than 10 messages or less than 5 s of activity are not judged, nor are
 command topics, because latched, startup, and command topics go quiet normally.
-The recording end is the last message of any steadily publishing topic, so the
-check needs at least one stream that kept running. Topics that start late are
-not reported.
+The recording end is the latest end of a sustained run of messages on any topic: at
+least 10 messages over 5 s (or half of a shorter recording) without a long pause;
+topics with a configured rate need only the 10 messages. An earlier pause in the
+surviving stream does not matter, and a late burst of log messages is ignored. The
+check needs at least one stream that kept running. Topics that start late are not
+reported.
 
 Relationships are configured in [`configs/pipeline.yaml`](../configs/pipeline.yaml)
 and can be required or optional. One configuration may cover heterogeneous bags;

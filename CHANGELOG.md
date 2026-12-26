@@ -10,6 +10,8 @@ All notable changes to this project are documented here.
 - `topic_health.parquet` gains `end_silence_s` and `end_silence_threshold_s`.
   Existing analyses are recomputed on the next run, and prepared Workbench
   evidence shows as stale until it is rebuilt.
+- `diff --config` now applies its silence limit to directories that were already
+  analyzed.
 
 ## 0.2.0 - 2026-10-07
 

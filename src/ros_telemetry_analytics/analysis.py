@@ -16,6 +16,9 @@ NS_PER_SECOND = 1_000_000_000
 MIN_CADENCE_MESSAGES = 10
 MIN_CADENCE_SPAN_S = 5.0
 SILENT_INTERVALS = 3.0
+# A longer pause than this (or than SILENT_INTERVALS of a slower topic) splits a topic
+# into separate runs of activity when looking for the end of the recording.
+RUN_BREAK_S = 2.0
 LEFT_TOPIC_PATTERN = re.compile(r"^(?P<prefix>.*)/left/(?P<suffix>.+)$")
 
 TOPIC_HEALTH_SCHEMA = {
@@ -111,29 +114,78 @@ def stopped_early(silence_s: float | None, threshold_s: float | None) -> bool:
     return silence_s is not None and threshold_s is not None and silence_s > threshold_s
 
 
-def measure_end_silence(rows: list[dict[str, Any]], config: AnalyticsConfig) -> None:
+def topic_timestamps(message_index: pl.DataFrame) -> dict[str, list[int]]:
+    """Return the sorted receive timestamps of each topic of one bag."""
+    return {
+        partition.item(0, "topic"): partition.get_column("timestamp_ns")
+        .cast(pl.Int64)
+        .sort()
+        .to_list()
+        for partition in message_index.partition_by("topic", maintain_order=True)
+    }
+
+
+def _last_sustained_end(timestamps: list[int], minimum_span_ns: float) -> int | None:
+    """Return when a topic's last sustained run of messages ended, if it had one."""
+    gaps = [
+        current - previous for previous, current in zip(timestamps, timestamps[1:], strict=False)
+    ]
+    if len(timestamps) < MIN_CADENCE_MESSAGES:
+        return None
+    break_ns = max(RUN_BREAK_S * NS_PER_SECOND, SILENT_INTERVALS * _quantile(gaps, 0.5))
+    end = len(timestamps) - 1
+    for index in range(len(gaps) - 1, -2, -1):
+        if index >= 0 and gaps[index] <= break_ns:
+            continue
+        start = index + 1
+        if (
+            end - start + 1 >= MIN_CADENCE_MESSAGES
+            and timestamps[end] - timestamps[start] >= minimum_span_ns
+        ):
+            return timestamps[end]
+        end = index
+    return None
+
+
+def measure_end_silence(
+    rows: list[dict[str, Any]], timestamps: dict[str, list[int]], config: AnalyticsConfig
+) -> None:
     """Add how long each topic of one bag was silent before the recording ended.
 
     Rates and gaps only cover the span between a topic's own first and last message, so
-    they cannot see a sensor that stops and never returns. The end of the recording is the
-    last message of any steady topic, so a stray late log line does not make every other
-    topic look dead. The threshold is null when the topic has no cadence to judge against.
+    they cannot see a sensor that stops and never returns. The recording end is the latest
+    end of a sustained run on any topic: an earlier pause does not disqualify a stream, and
+    a late burst of log lines does not make every other topic look dead.
     """
-    minimum = config.end_silence_warn_s
-    steady_ends = [
-        row["last_timestamp_ns"]
-        for row in rows
-        if row["message_count"] >= MIN_CADENCE_MESSAGES
-        and row["mean_rate_hz"]
-        and row["max_inter_message_gap_s"] <= max(minimum, SILENT_INTERVALS / row["mean_rate_hz"])
+    observed = [values for values in timestamps.values() if values]
+    extent_ns = (
+        max(values[-1] for values in observed) - min(values[0] for values in observed)
+        if observed
+        else 0
+    )
+    # Recordings too short for a full cadence span can still show a run for half their length.
+    minimum_span_ns = min(MIN_CADENCE_SPAN_S * NS_PER_SECOND, extent_ns / 2)
+    expected = {row["topic"] for row in rows if row["expected_rate_hz"]}
+    ends = [
+        _last_sustained_end(values, 0 if topic in expected else minimum_span_ns)
+        for topic, values in timestamps.items()
     ]
-    recording_end = max(steady_ends, default=None)
+    recording_end = max((end for end in ends if end is not None), default=None)
     for row in rows:
-        row["end_silence_s"] = None
+        row["end_silence_s"] = (
+            max(0, recording_end - row["last_timestamp_ns"]) / NS_PER_SECOND
+            if recording_end is not None and row["message_count"]
+            else None
+        )
+    set_end_silence_thresholds(rows, config)
+
+
+def set_end_silence_thresholds(rows: list[dict[str, Any]], config: AnalyticsConfig) -> None:
+    """Add the silence limit of each topic; null when it has no cadence to judge against."""
+    for row in rows:
         row["end_silence_threshold_s"] = None
-        if recording_end is None or not row["message_count"]:
+        if row["end_silence_s"] is None:
             continue
-        row["end_silence_s"] = max(0, recording_end - row["last_timestamp_ns"]) / NS_PER_SECOND
         if row["expected_rate_hz"]:
             interval_s = 1 / row["expected_rate_hz"]
         elif (
@@ -144,7 +196,33 @@ def measure_end_silence(rows: list[dict[str, Any]], config: AnalyticsConfig) -> 
             interval_s = row["max_inter_message_gap_s"]
         else:
             continue
-        row["end_silence_threshold_s"] = max(minimum, SILENT_INTERVALS * interval_s)
+        row["end_silence_threshold_s"] = max(
+            config.end_silence_warn_s, SILENT_INTERVALS * interval_s
+        )
+
+
+def timing_status(row: dict[str, Any], config: AnalyticsConfig) -> str:
+    """Judge an observed topic between its own first and last message only."""
+    if row["message_count"] > 1 and row["duration_s"] == 0:
+        return "error"
+    if (
+        row["message_count"] == 1
+        or row["gap_event_count"]
+        or (
+            row["rate_ratio"] is not None
+            and not (config.minimum_rate_ratio <= row["rate_ratio"] <= config.maximum_rate_ratio)
+        )
+    ):
+        return "warn"
+    return "ok"
+
+
+def warn_stopped_topics(rows: list[dict[str, Any]]) -> None:
+    for row in rows:
+        if row["status"] == "ok" and stopped_early(
+            row["end_silence_s"], row["end_silence_threshold_s"]
+        ):
+            row["status"] = "warn"
 
 
 def _zero_message_rows(
@@ -228,18 +306,6 @@ def compute_topic_health(
             else 0
         )
 
-        if message_count > 1 and duration_ns == 0:
-            status = "error"
-        elif message_count == 1:
-            status = "warn"
-        elif gap_events or (
-            rate_ratio is not None
-            and not (config.minimum_rate_ratio <= rate_ratio <= config.maximum_rate_ratio)
-        ):
-            status = "warn"
-        else:
-            status = "ok"
-
         rows.append(
             {
                 "bag_id": bag_id,
@@ -258,17 +324,17 @@ def compute_topic_health(
                 "gap_threshold_s": gap_threshold_s,
                 "gap_event_count": gap_events,
                 "estimated_dropped_messages": estimated_drops,
-                "status": status,
             }
         )
+        rows[-1]["status"] = timing_status(rows[-1], config)
     rows.extend(_zero_message_rows(topic_manifest, observed_topics, config))
     for bag_id in {row["bag_id"] for row in rows}:
-        measure_end_silence([row for row in rows if row["bag_id"] == bag_id], config)
-    for row in rows:
-        if row["status"] == "ok" and stopped_early(
-            row["end_silence_s"], row["end_silence_threshold_s"]
-        ):
-            row["status"] = "warn"
+        measure_end_silence(
+            [row for row in rows if row["bag_id"] == bag_id],
+            topic_timestamps(message_index.filter(pl.col("bag_id") == bag_id)),
+            config,
+        )
+    warn_stopped_topics(rows)
     return (
         pl.DataFrame(rows, schema=TOPIC_HEALTH_SCHEMA).sort(["bag_id", "topic"])
         if rows
