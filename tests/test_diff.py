@@ -781,3 +781,68 @@ def test_diff_config_keeps_warnings_that_have_another_cause(tmp_path: Path) -> N
 
     reasons = compare_recordings(base, cand, config_path=config)["reasons"]
     assert reasons == ["Topic /scan: status degraded (ok -> warn)"]
+
+
+def _write_faulty_run(
+    directory: Path, *, faults: int, run_s: float, imu_s: float | None = None
+) -> Path:
+    """Write an analyzed run with acceleration faults on /imu, active for imu_s of run_s."""
+    active_s = {"/imu": run_s if imu_s is None else imu_s, "/odom": run_s}
+    _write_analyzed_dir(
+        directory,
+        bag_id=directory.name,
+        topics=[{"topic": topic, "message_count": 100} for topic in active_s],
+        anomalies=[{"topic": "/imu", "event_type": "high_acceleration", "severity": "warn"}]
+        * faults,
+    )
+    path = directory / "topic_health.parquet"
+    rows = [
+        row
+        | {
+            "last_timestamp_ns": 1_000_000_000 + round(active_s[row["topic"]] * 1e9),
+            "duration_s": active_s[row["topic"]],
+        }
+        for row in pl.read_parquet(path).to_dicts()
+    ]
+    pl.DataFrame(rows, schema=TOPIC_HEALTH_SCHEMA).write_parquet(path)
+    return directory
+
+
+@pytest.mark.parametrize(
+    ("base", "cand", "status"),
+    [
+        pytest.param((3, 60), (9, 179.9), "PASS", id="same-rate-longer-run"),
+        pytest.param((3, 60), (10, 180), "REGRESSION", id="higher-rate-longer-run"),
+        pytest.param((3, 60), (4, 60.3), "REGRESSION", id="same-length"),
+        pytest.param((0, 60), (1, 600), "REGRESSION", id="fault-new-to-the-longer-run"),
+        pytest.param((3, 180), (4, 60), "REGRESSION", id="more-faults-in-a-shorter-run"),
+        pytest.param((3, 60, 1), (9, 60, 60), "REGRESSION", id="topic-briefly-active-in-baseline"),
+        pytest.param((3, 60, 60), (9, 6000, 60), "REGRESSION", id="only-the-recording-is-longer"),
+    ],
+)
+def test_diff_scales_anomaly_counts_to_run_length(tmp_path: Path, base, cand, status) -> None:
+    runs = [
+        _write_faulty_run(tmp_path / name, faults=run[0], run_s=run[1], imu_s=(*run, None)[2])
+        for name, run in (("base", base), ("cand", cand))
+    ]
+
+    diff = compare_recordings(*runs)
+
+    assert diff["status"] == status
+    assert len(diff["anomalies"]["new_anomalies"]) == (status == "REGRESSION")
+    assert len(diff["anomalies"]["length_adjusted_anomalies"]) == (status == "PASS")
+    heading = "## Increases Explained by a Longer Run"
+    assert (heading in render_diff_markdown(diff)) == (status == "PASS")
+    _validator().validate(diff)
+
+
+def test_diff_explains_how_many_faults_a_longer_run_should_have(tmp_path: Path) -> None:
+    diff = compare_recordings(
+        _write_faulty_run(tmp_path / "base", faults=3, run_s=60),
+        _write_faulty_run(tmp_path / "cand", faults=20, run_s=180),
+    )
+
+    assert diff["reasons"] == [
+        "Anomaly high_acceleration (warn) on /imu increased from 3 to 20 "
+        "(about 9 expected for a 3.0x longer run)"
+    ]

@@ -252,6 +252,13 @@
             "$ref": "#/$defs/anomalyGroupDelta"
           }
         },
+        "length_adjusted_anomalies": {
+          "description": "Groups whose count rose no more than the longer candidate run explains.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/anomalyGroupDelta"
+          }
+        },
         "resolved_anomalies": {
           "type": "array",
           "items": {
