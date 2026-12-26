@@ -12,6 +12,9 @@ All notable changes to this project are documented here.
   evidence shows as stale until it is rebuilt.
 - `diff --config` now applies its silence limit to directories that were already
   analyzed.
+- `diff` no longer reports a regression when a longer candidate run has
+  proportionally more of a fault the baseline already had. Those groups are listed
+  in the new `anomalies.length_adjusted_anomalies` field of `diff.json`.
 
 ## 0.2.0 - 2026-10-07
 
