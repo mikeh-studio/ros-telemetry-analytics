@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import polars as pl
+import pytest
 
 from ros_telemetry_analytics.analysis import (
     build_analysis_summary,
@@ -10,6 +11,7 @@ from ros_telemetry_analytics.analysis import (
     compute_topic_health,
     compute_vslam_quality,
     pair_timestamps,
+    stopped_early,
 )
 from ros_telemetry_analytics.config import TopicRelationshipRule
 
@@ -298,3 +300,122 @@ def test_analysis_rejects_missing_columns(analytics_config) -> None:
         assert "required columns" in str(exc)
     else:
         raise AssertionError("missing message-index columns were accepted")
+
+
+def _every(topic: str, interval_s: float, start_s: float, end_s: float) -> list[tuple[str, int]]:
+    count = round((end_s - start_s) / interval_s)
+    return [(topic, round((start_s + i * interval_s) * 1e9)) for i in range(count)]
+
+
+def _health_by_topic(rows: list[tuple[str, int]], config) -> dict[str, dict]:
+    health = compute_topic_health(_index(rows), config)
+    return {row["topic"]: row for row in health.iter_rows(named=True)}
+
+
+@pytest.mark.parametrize("topic", ["/scan", "/camera/left/image_raw"])
+def test_topic_that_stops_mid_recording_is_a_warning(analytics_config, topic) -> None:
+    # /scan has no configured rate; the camera topic is configured at 30 Hz.
+    frame = _index(_every("/imu", 0.01, 0, 60) + _every(topic, 1 / 30, 0, 20))
+
+    health = compute_topic_health(frame, analytics_config)
+    rows = {row["topic"]: row for row in health.iter_rows(named=True)}
+
+    assert rows[topic]["gap_event_count"] == 0
+    assert rows[topic]["end_silence_s"] == pytest.approx(40, abs=0.1)
+    assert rows[topic]["status"] == "warn"
+    assert rows["/imu"]["status"] == "ok"
+    quality = compute_vslam_quality(frame, analytics_config)
+    findings = [
+        finding
+        for finding in build_analysis_summary(health, quality)["health_findings"]
+        if finding["source"] == "topic_health"
+    ]
+    assert [finding["topic"] for finding in findings] == [topic]
+    assert "stopped 40.0 s before the recording ended" in findings[0]["detail"]
+
+
+def test_configured_topic_that_dies_after_one_message_is_reported(analytics_config) -> None:
+    rows = _health_by_topic(
+        _every("/imu", 0.01, 0, 20) + [("/camera/left/image_raw", 0)], analytics_config
+    )
+
+    assert rows["/camera/left/image_raw"]["end_silence_s"] > 19
+    assert rows["/camera/left/image_raw"]["end_silence_threshold_s"] == 2.0
+
+
+@pytest.mark.parametrize(
+    "quiet_topic",
+    [
+        pytest.param([("/tf_static", i * 1_000_000) for i in range(20)], id="startup-burst"),
+        pytest.param([("/map", 0)], id="latched"),
+        pytest.param(_every("/cmd_vel", 0.05, 0, 20), id="finished-command"),
+        pytest.param(_every("/scan", 0.1, 0, 58.5), id="shutdown-order"),
+        pytest.param(_every("/events", 15, 0, 180)[:3], id="sparse-events"),
+        pytest.param(_every("/slow_status", 5, 0, 50), id="slow-periodic"),
+    ],
+)
+def test_topics_that_normally_go_quiet_are_not_reported_as_stopped(
+    analytics_config, quiet_topic
+) -> None:
+    rows = _health_by_topic(_every("/imu", 0.01, 0, 60) + quiet_topic, analytics_config)
+    row = rows[quiet_topic[0][0]]
+
+    assert not stopped_early(row["end_silence_s"], row["end_silence_threshold_s"])
+
+
+def test_stray_late_message_does_not_make_every_topic_look_stopped(analytics_config) -> None:
+    rows = _health_by_topic(
+        _every("/imu", 0.01, 0, 60) + _every("/rosout", 0.1, 0, 2) + [("/rosout", 90 * 10**9)],
+        analytics_config,
+    )
+
+    assert rows["/imu"]["status"] == "ok"
+    assert rows["/imu"]["end_silence_s"] == 0
+
+
+def test_end_silence_limit_is_configurable(analytics_config) -> None:
+    samples = _every("/imu", 0.01, 0, 60) + _every("/scan", 0.1, 0, 50)
+
+    assert _health_by_topic(samples, analytics_config)["/scan"]["status"] == "warn"
+    relaxed = replace(analytics_config, end_silence_warn_s=15.0)
+    assert _health_by_topic(samples, relaxed)["/scan"]["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "imu",
+    [
+        pytest.param([(0, 5), (8, 60)], id="recovered-pause"),
+        pytest.param([(0, 56), (59, 60)], id="pause-just-before-the-end"),
+    ],
+)
+def test_stopped_topic_is_found_when_the_surviving_stream_once_paused(
+    analytics_config, imu
+) -> None:
+    samples = [sample for start, end in imu for sample in _every("/imu", 0.01, start, end)]
+    rows = _health_by_topic(samples + _every("/scan", 0.1, 0, 20), analytics_config)
+
+    assert rows["/scan"]["end_silence_s"] > 35
+    assert rows["/scan"]["status"] == "warn"
+    assert rows["/imu"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("earlier", [[], [1, 14, 30, 50]], ids=["quiet", "sporadic"])
+def test_late_log_burst_does_not_make_every_topic_look_stopped(analytics_config, earlier) -> None:
+    logs = [("/rosout", second * 10**9) for second in earlier]
+    logs += [("/rosout", 63 * 10**9 + i * 1_000_000) for i in range(10)]
+    rows = _health_by_topic(
+        _every("/imu", 0.01, 0, 60) + _every("/scan", 0.1, 0, 60) + logs, analytics_config
+    )
+
+    assert rows["/imu"]["status"] == rows["/scan"]["status"] == "ok"
+
+
+def test_stopped_topic_is_found_in_a_recording_shorter_than_the_cadence_span(
+    analytics_config,
+) -> None:
+    rows = _health_by_topic(
+        _every("/imu", 0.01, 0, 4.5) + _every("/camera/left/image_raw", 1 / 30, 0, 1),
+        analytics_config,
+    )
+
+    assert rows["/camera/left/image_raw"]["status"] == "warn"

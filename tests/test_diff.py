@@ -9,7 +9,8 @@ import pytest
 from rosbags.rosbag2 import StoragePlugin
 from rosbags.typesys import Stores, get_typestore
 
-from ros_telemetry_analytics.analysis import TOPIC_HEALTH_SCHEMA
+from ros_telemetry_analytics.analysis import TOPIC_HEALTH_SCHEMA, compute_topic_health
+from ros_telemetry_analytics.config import PACKAGED_CONFIG_PATH, AnalyticsConfig
 from ros_telemetry_analytics.diff import compare_recordings, render_diff_markdown
 from ros_telemetry_analytics.domain_analysis import EVENT_SCHEMA, METRIC_SCHEMA
 
@@ -651,3 +652,132 @@ def test_diff_allows_multiple_message_types_per_topic(tmp_path: Path) -> None:
         }
     ).write_parquet(directory / "topic_manifest.parquet")
     assert compare_recordings(directory, directory)["status"] == "PASS"
+
+
+def _write_run(
+    directory: Path,
+    bag_id: str,
+    *,
+    scan_end_s: float,
+    scan_status: str = "ok",
+    old: bool = False,
+    end_silence_warn_s: float = 2.0,
+) -> Path:
+    """Write a 60 s analyzed run whose 10 Hz /scan ends at scan_end_s.
+
+    old=True writes it the way versions without the end-of-recording check did.
+    """
+    ends = {"/imu": (60.0, 100), "/scan": (scan_end_s, 10)}
+    index = pl.DataFrame(
+        [
+            {
+                "bag_id": bag_id,
+                "sequence": i,
+                "topic": topic,
+                "timestamp_ns": 1_000_000_000 + round(i * 1e9 / rate_hz),
+            }
+            for topic, (end_s, rate_hz) in ends.items()
+            for i in range(round(end_s * rate_hz) + 1)
+        ]
+    )
+    health = compute_topic_health(
+        index, AnalyticsConfig(rate_rules=(), end_silence_warn_s=end_silence_warn_s)
+    )
+    _write_analyzed_dir(
+        directory, bag_id=bag_id, topics=health.select("topic", "message_count").to_dicts()
+    )
+    if old or scan_status == "warn":
+        health = health.with_columns(
+            status=pl.when(pl.col("topic") == "/scan")
+            .then(pl.lit(scan_status))
+            .otherwise(pl.col("status"))
+        )
+    if old:
+        health = health.drop("end_silence_s", "end_silence_threshold_s")
+    health.write_parquet(directory / "topic_health.parquet")
+    index.write_parquet(directory / "message_index.parquet")
+    return directory
+
+
+# "warn" on both sides hides the status change; the last case uses directories written
+# before the end-silence columns existed; 0.5 s leaves too few messages to infer a cadence.
+@pytest.mark.parametrize(
+    ("scan_end_s", "status", "old"),
+    [(20.0, "ok", False), (20.0, "warn", False), (0.5, "ok", False), (20.0, "ok", True)],
+)
+def test_diff_detects_topic_that_stops_mid_run(tmp_path: Path, scan_end_s, status, old) -> None:
+    base = _write_run(tmp_path / "base", "base", scan_end_s=60, scan_status=status, old=old)
+    cand = _write_run(tmp_path / "cand", "cand", scan_end_s=scan_end_s, scan_status=status, old=old)
+
+    diff = compare_recordings(base, cand)
+
+    assert diff["status"] == "REGRESSION"
+    stopped = f"stopped {60 - scan_end_s:.1f} s before the candidate recording ended"
+    assert f"Topic /scan: {stopped}" in diff["reasons"]
+    assert stopped in render_diff_markdown(diff)
+    _validator().validate(diff)
+
+
+def test_diff_accepts_topic_that_also_stops_early_in_the_baseline(tmp_path: Path) -> None:
+    base = _write_run(tmp_path / "base", "base", scan_end_s=30, scan_status="warn")
+    cand = _write_run(tmp_path / "cand", "cand", scan_end_s=20, scan_status="warn")
+
+    assert compare_recordings(base, cand)["status"] == "PASS"
+
+
+@pytest.mark.parametrize(("base_old", "cand_old"), [(True, False), (False, True)])
+def test_diff_accepts_same_recording_analyzed_before_and_after_the_check(
+    tmp_path: Path, base_old, cand_old
+) -> None:
+    base = _write_run(tmp_path / "base", "base", scan_end_s=20, old=base_old)
+    cand = _write_run(tmp_path / "cand", "cand", scan_end_s=20, old=cand_old)
+
+    assert compare_recordings(base, cand)["status"] == "PASS"
+
+
+def test_diff_accepts_old_directory_without_a_message_index(tmp_path: Path) -> None:
+    base = _write_run(tmp_path / "base", "base", scan_end_s=60, old=True)
+    (base / "message_index.parquet").unlink()
+    cand = _write_run(tmp_path / "cand", "cand", scan_end_s=60)
+
+    assert compare_recordings(base, cand)["status"] == "PASS"
+
+
+@pytest.mark.parametrize("base_old", [True, False])
+@pytest.mark.parametrize("cand_limit_s", [2.0, 10.0])
+def test_diff_config_sets_the_silence_limit_for_analyzed_directories(
+    tmp_path: Path, base_old, cand_limit_s
+) -> None:
+    base = _write_run(tmp_path / "base", "base", scan_end_s=60, old=base_old)
+    cand = _write_run(tmp_path / "cand", "cand", scan_end_s=55, end_silence_warn_s=cand_limit_s)
+    text = PACKAGED_CONFIG_PATH.read_text(encoding="utf-8")
+    assert "end_silence_warn_s: 2.0" in text
+    configs = {}
+    for limit in (2, 10):
+        configs[limit] = tmp_path / f"limit-{limit}.yaml"
+        configs[limit].write_text(
+            text.replace("end_silence_warn_s: 2.0", f"end_silence_warn_s: {limit}"),
+            encoding="utf-8",
+        )
+
+    assert compare_recordings(base, cand, config_path=configs[10])["status"] == "PASS"
+    assert compare_recordings(base, cand, config_path=configs[2])["status"] == "REGRESSION"
+
+
+def test_diff_config_keeps_warnings_that_have_another_cause(tmp_path: Path) -> None:
+    base = _write_run(tmp_path / "base", "base", scan_end_s=60)
+    cand = _write_run(tmp_path / "cand", "cand", scan_end_s=55)
+    path = cand / "topic_health.parquet"
+    pl.read_parquet(path).with_columns(
+        gap_event_count=pl.when(pl.col("topic") == "/scan").then(3).otherwise(0).cast(pl.Int64)
+    ).write_parquet(path)
+    config = tmp_path / "relaxed.yaml"
+    config.write_text(
+        PACKAGED_CONFIG_PATH.read_text(encoding="utf-8").replace(
+            "end_silence_warn_s: 2.0", "end_silence_warn_s: 10"
+        ),
+        encoding="utf-8",
+    )
+
+    reasons = compare_recordings(base, cand, config_path=config)["reasons"]
+    assert reasons == ["Topic /scan: status degraded (ok -> warn)"]

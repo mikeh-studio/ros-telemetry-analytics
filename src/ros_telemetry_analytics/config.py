@@ -69,6 +69,7 @@ class AnalyticsConfig:
     gap_threshold_multiplier: float = 1.5
     minimum_rate_ratio: float = 0.8
     maximum_rate_ratio: float = 1.2
+    end_silence_warn_s: float = 2.0
     continuity_topic_patterns: tuple[str, ...] = (
         r"^/tf$",
         r"^/tf_static$",
@@ -104,7 +105,7 @@ class PipelineConfig:
 def analytics_fingerprint(config: AnalyticsConfig) -> str:
     """Return a stable cache key for every setting that affects analytics output."""
     payload = {
-        "analysis_engine_version": 6,
+        "analysis_engine_version": 7,
         "config": asdict(config),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -382,6 +383,10 @@ def load_pipeline_config(
         maximum_rate_ratio=_positive_number(
             analytics_raw.get("maximum_rate_ratio", 1.2),
             "maximum_rate_ratio",
+        ),
+        end_silence_warn_s=_positive_number(
+            analytics_raw.get("end_silence_warn_s", 2.0),
+            "end_silence_warn_s",
         ),
         continuity_topic_patterns=continuity_patterns,
         continuity_gap_ratio_warn=_positive_number(

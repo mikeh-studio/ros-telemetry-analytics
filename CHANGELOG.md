@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+- `analyze` and `diff` now detect a topic that stops before the recording ends.
+  Previously a sensor that died partway through a run was reported as `ok`, and
+  `diff` returned `PASS`. The limit is `analytics.end_silence_warn_s` (default 2 s).
+- `topic_health.parquet` gains `end_silence_s` and `end_silence_threshold_s`.
+  Existing analyses are recomputed on the next run, and prepared Workbench
+  evidence shows as stale until it is rebuilt.
+- `diff --config` now applies its silence limit to directories that were already
+  analyzed.
+
 ## 0.2.0 - 2026-10-07
 
 Upgrade notes:
