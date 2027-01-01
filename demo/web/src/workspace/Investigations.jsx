@@ -4,6 +4,7 @@ import {
   imageFinding,
   localizationMetrics,
   reading,
+  formatLimit,
   POSITION_LIMIT,
   HEADING_LIMIT,
 } from "./metrics";
@@ -17,7 +18,7 @@ import {
   SkipBack,
   SkipForward,
 } from "@phosphor-icons/react";
-import { Trace, MapView, nearest, EventBands } from "./Plots";
+import { Trace, MapView, nearest, EventBands, TimeRange } from "./Plots";
 
 function Frames({ cameras, cam = 0, pick, active = 1 }) {
   const { samples, rows } = cameras[cam];
@@ -48,7 +49,7 @@ function Frames({ cameras, cam = 0, pick, active = 1 }) {
 export function CameraCase({ data: { cameras, study }, dataset }) {
   const [cam, setCam] = useState(0),
     [pos, setPos] = useState(cameras[0].samples[1].index);
-  const { rows, samples, maxGap, threshold } = cameras[cam],
+  const { rows, samples } = cameras[cam],
     index = Math.min(pos, rows.length - 1);
   const row = rows[index];
   const signals = cameraMetrics(cameras[cam]);
@@ -85,8 +86,7 @@ export function CameraCase({ data: { cameras, study }, dataset }) {
           active={active}
         />
         <p className="hint">
-          The charts include measurements between saved images. Those times mark
-          the start of each time bucket.
+          Times between saved frames mark the start of each measurement bucket.
         </p>
         {signals.map((signal) => (
           <Trace
@@ -120,7 +120,12 @@ export function CameraCase({ data: { cameras, study }, dataset }) {
                   <th scope="row">
                     <span className="withHelp">
                       {name}
-                      <MetricHelp metric={signal} />
+                      <span className="stackedHelp">
+                        <MetricHelp
+                          metric={signal}
+                          value={reading(row[field], limit, digits) + unit}
+                        />
+                      </span>
                     </span>
                   </th>
                   <td>
@@ -137,21 +142,7 @@ export function CameraCase({ data: { cameras, study }, dataset }) {
             })}
           </tbody>
         </table>
-        <p>
-          {imageFinding(row)} The frame interval was{" "}
-          {reading(row[3], threshold, 2)} ms, within the {threshold} ms limit.
-        </p>
-        <h3>Frame delivery</h3>
-        <p>
-          On cam{cam}, the longest interval in the recording was{" "}
-          {maxGap.toFixed(2)} ms. No gap crossed the {threshold} ms threshold.
-        </p>
-        <h3>How to read the warning</h3>
-        <p>
-          These thresholds flag frames for review. A dark or soft image can
-          reflect lighting, motion or a plain surface. The measurements alone
-          cannot establish a camera fault.
-        </p>
+        <p className="finding">{imageFinding(row)}</p>
         <details>
           <summary>Original cam0 finding</summary>
           <p>{study.observation}</p>
@@ -185,38 +176,40 @@ function Source({ dataset, run }) {
 function labelReason(sample) {
   if (!sample.label_failure)
     return Number.isFinite(sample.heading_error_rad)
-      ? "Both errors within limits"
-      : "Nominal in the saved labels";
-  const reasons = [];
-  if (sample.position_error_m >= POSITION_LIMIT) reasons.push("Position error");
-  if (Math.abs(sample.heading_error_rad) >= HEADING_LIMIT)
-    reasons.push("Heading error");
-  return reasons.length
-    ? reasons.join(" + ") + " at or above limit"
-    : "Failure in the saved labels";
+      ? "Both below limits"
+      : "Nominal in dataset";
+  const position = sample.position_error_m >= POSITION_LIMIT;
+  const heading = Math.abs(sample.heading_error_rad) >= HEADING_LIMIT;
+  if (position && heading) return "Position and heading";
+  if (position) return `Position ≥ ${formatLimit(POSITION_LIMIT)} m`;
+  if (heading) return `Heading ≥ ${formatLimit(HEADING_LIMIT)} rad`;
+  return "Failure in dataset";
 }
 
 function detectorReason(sample, thresholds) {
-  if (!sample.detector_failure) return "Signals within limits";
+  if (!sample.detector_failure) return "Within limits";
+  const {
+    particle_spread_warn_m: spread,
+    pose_jump_warn_m: jump,
+    heading_spread_warn_rad: heading,
+  } = thresholds;
   const reasons = [];
-  if (sample.particle_position_spread_m > thresholds.particle_spread_warn_m)
-    reasons.push("Spread");
-  if (sample.estimated_pose_jump_m > thresholds.pose_jump_warn_m)
-    reasons.push("Pose jump");
-  if (
-    thresholds.heading_spread_warn_rad &&
-    sample.particle_heading_spread_rad > thresholds.heading_spread_warn_rad
-  )
-    reasons.push("Heading spread");
-  if (reasons.length) return reasons.join(" + ") + " above limit";
-  return thresholds.recovery_hold_ms
-    ? "Recovery hold"
-    : "Alert in the saved evaluation";
+  if (sample.particle_position_spread_m > spread)
+    reasons.push(["Spread", `${formatLimit(spread)} m`]);
+  if (sample.estimated_pose_jump_m > jump)
+    reasons.push(["Pose jump", `${formatLimit(jump)} m`]);
+  if (heading && sample.particle_heading_spread_rad > heading)
+    reasons.push(["Heading spread", `${formatLimit(heading)} rad`]);
+  if (reasons.length === 1) return reasons[0].join(" > ");
+  if (reasons.length) return reasons.map(([name]) => name).join(" + ");
+  return thresholds.recovery_hold_ms ? "Recovery hold" : "Saved alert";
 }
 
 function ReplayStatus({ sample, metrics, thresholds }) {
   const label = sample.label_failure,
     alert = sample.detector_failure;
+  const measured = (value, limit, unit = "m") =>
+    Number.isFinite(value) ? reading(value, limit) + " " + unit : "Unavailable";
   const heading = sample.heading_error_rad;
   return (
     <div className="status">
@@ -226,14 +219,12 @@ function ReplayStatus({ sample, metrics, thresholds }) {
           <MetricHelp
             metric={metrics.label}
             readings={[
-              "Position error " +
-                reading(sample.position_error_m, POSITION_LIMIT) +
-                " m",
-              Number.isFinite(heading)
-                ? "Heading error " +
-                  reading(Math.abs(heading), HEADING_LIMIT) +
-                  " rad"
-                : "Heading error unavailable",
+              measured(sample.position_error_m, POSITION_LIMIT),
+              measured(
+                Number.isFinite(heading) ? Math.abs(heading) : NaN,
+                HEADING_LIMIT,
+                "rad",
+              ),
             ]}
           />
         </span>
@@ -248,20 +239,19 @@ function ReplayStatus({ sample, metrics, thresholds }) {
           <MetricHelp
             metric={metrics.detector}
             readings={[
-              "Particle spread " +
-                reading(
-                  sample.particle_position_spread_m,
-                  thresholds.particle_spread_warn_m,
-                ) +
-                " m",
-              Number.isFinite(sample.estimated_pose_jump_m)
-                ? "Pose jump " +
-                  reading(
-                    sample.estimated_pose_jump_m,
-                    thresholds.pose_jump_warn_m,
-                  ) +
-                  " m"
-                : "Pose jump unavailable",
+              measured(
+                sample.particle_position_spread_m,
+                thresholds.particle_spread_warn_m,
+              ),
+              measured(
+                sample.estimated_pose_jump_m,
+                thresholds.pose_jump_warn_m,
+              ),
+              measured(
+                sample.particle_heading_spread_rad,
+                thresholds.heading_spread_warn_rad,
+                "rad",
+              ),
             ]}
           />
         </span>
@@ -271,6 +261,51 @@ function ReplayStatus({ sample, metrics, thresholds }) {
     </div>
   );
 }
+
+// Describe the whole recording or the missed event, independent of the cursor.
+export function GuideSummary({ data }) {
+  if (data.cameras) {
+    const { threshold } = data.cameras[0];
+    const longest = Math.max(...data.cameras.map((c) => c.maxGap));
+    if (!data.cameras.every((c) => c.threshold === threshold))
+      return "Neither camera exceeded its configured frame interval limit.";
+    return (
+      <>
+        The longest gap across both cameras was{" "}
+        <strong>{reading(longest, threshold, 2)} ms</strong>,{" "}
+        {longest < threshold ? "below" : longest > threshold ? "above" : "at"}{" "}
+        the {threshold} ms limit.
+      </>
+    );
+  }
+  const { samples, focus, start, overlap, thresholds } = data;
+  const onset = samples[focus];
+  const error = onset.position_error_m;
+  const spreadAlert =
+    onset.detector_failure &&
+    onset.particle_position_spread_m > thresholds.particle_spread_warn_m;
+  return (
+    <>
+      At <strong>{start.toFixed(3)} s</strong>,{" "}
+      {error >= POSITION_LIMIT ? (
+        <>
+          position error reached{" "}
+          <strong>{reading(error, POSITION_LIMIT)} m</strong>,{" "}
+          {error > POSITION_LIMIT ? "above" : "at"} the{" "}
+          {formatLimit(POSITION_LIMIT)} m limit.
+        </>
+      ) : (
+        `the dataset marked a failure (${labelReason(onset)}).`
+      )}{" "}
+      Each alert counts once. The{" "}
+      {spreadAlert ? "spread alert" : "grouped alert"} matched the first failure
+      at {overlap[0].start.toFixed(3)} s.
+    </>
+  );
+}
+
+const BEFORE_FAILURE = "Before second failure";
+const FAILURE_START = "Second failure starts";
 
 export function Localization({ data, dataset }) {
   const { focus, replay, samples, thresholds } = data;
@@ -319,6 +354,11 @@ export function Localization({ data, dataset }) {
             </button>
           </div>
         </div>
+        <ReplayStatus
+          sample={samples[i]}
+          metrics={metrics}
+          thresholds={thresholds}
+        />
         <MapView event={data} index={i} zoom={zoom} />
         <div className="player">
           <button aria-label="Restart replay" onClick={() => seek(0)}>
@@ -361,21 +401,33 @@ export function Localization({ data, dataset }) {
           </select>
           <b>{t.toFixed(3)} s</b>
         </div>
-        <input
+        <TimeRange
           className="scrub"
-          type="range"
-          min={0}
-          max={last}
-          value={i}
+          rows={replay}
+          index={i}
+          select={seek}
+          event={data}
           aria-label="Replay time"
           aria-valuetext={t.toFixed(3) + " seconds"}
-          onChange={(e) => seek(+e.target.value)}
         />
-        <ReplayStatus
-          sample={samples[i]}
-          metrics={metrics}
-          thresholds={thresholds}
-        />
+        {focus > 0 && (
+          <div
+            className="onsetPair"
+            role="group"
+            aria-label="Compare the second failure"
+          >
+            {[focus - 1, focus].map((sample) => (
+              <button
+                key={sample}
+                aria-pressed={i === sample}
+                onClick={() => seek(sample)}
+              >
+                {sample === focus ? FAILURE_START : BEFORE_FAILURE}
+                <b>{replay[sample][0].toFixed(3)} s</b>
+              </button>
+            ))}
+          </div>
+        )}
         <Trace
           event={data}
           rows={replay}
@@ -397,6 +449,7 @@ export function Localization({ data, dataset }) {
           index={i}
           jump={jump}
           scoring={metrics.scoring}
+          studied={metrics.studied}
         />
         <Source dataset={dataset} run={data.item} />
       </aside>
@@ -404,105 +457,85 @@ export function Localization({ data, dataset }) {
   );
 }
 
-// The event explanation stays at the failure onset as the sample cursor moves.
-function FailureExplanation({ data, index, jump, scoring }) {
+function FailureExplanation({ data, index, jump, scoring, studied }) {
   const { replay, samples, focus, peak, start, end, overlap, thresholds } =
     data;
-  const onset = samples[focus];
-  const prior = samples[focus - 1];
-  const first = overlap[0].start;
-  const alreadyAlert = prior?.detector_failure && onset.detector_failure;
   const events = [
-    [data.first, "First failure", "Matched to the grouped alert"],
-    ...(prior
-      ? [
-          [
-            focus - 1,
-            "Previous sample",
-            `${prior.detector_failure ? "Alert active" : "Detector quiet"}, ${prior.label_failure ? "failure" : "nominal"} label`,
-          ],
-        ]
-      : []),
-    [
-      focus,
-      "Second failure starts",
-      onset.detector_failure
-        ? "Alert active, no separate match"
-        : "No separate match",
-    ],
+    [data.first, "First failure matched"],
+    ...(focus > 0 ? [[focus - 1, BEFORE_FAILURE]] : []),
+    [focus, FAILURE_START],
     [
       peak,
       "Peak position error",
-      reading(samples[peak].position_error_m, POSITION_LIMIT) +
-        " m during the second failure",
+      reading(samples[peak].position_error_m, POSITION_LIMIT) + " m",
     ],
-    [data.third, "Third failure starts", "Same grouped alert"],
-    [data.lastAlert, "Last alert sample", "End of the grouped alert"],
+    [data.third, "Third failure missed"],
+    [data.lastAlert, "Alert ends"],
   ];
   const gap = thresholds.event_merge_gap_ms / 1000;
   return (
     <>
       <h2 className="withHelp">
-        Why it counts as missed
+        Event scoring
         <MetricHelp metric={scoring} />
       </h2>
-      <p>
-        At <strong>{start.toFixed(3)} s</strong>, the position estimate was{" "}
-        <strong>{reading(onset.position_error_m, POSITION_LIMIT)} m</strong>{" "}
-        from the true position.{" "}
-        {onset.position_error_m >= POSITION_LIMIT
-          ? `That ${onset.position_error_m > POSITION_LIMIT ? "exceeds" : "reaches"} TUHH’s ${POSITION_LIMIT.toFixed(3)} m failure threshold.`
-          : labelReason(onset) + "."}{" "}
-        {alreadyAlert &&
-        prior.particle_position_spread_m > thresholds.particle_spread_warn_m
-          ? "Particle spread had already triggered an alert."
-          : alreadyAlert
-            ? "An alert was already active."
-            : detectorReason(onset, thresholds) + "."}
-      </p>
-      <p>
-        One grouped alert overlapped three failures. Each alert can count only
-        once. It matched the first failure at {first.toFixed(3)} s, leaving the
-        other two unmatched.
-      </p>
       <EventBands t={replay[index][0]} event={data} />
       <div className="eventKey">
         <span>Grouped alert</span>
         <span>Matched</span>
         <span>Missed</span>
       </div>
-      <h3>Compare samples</h3>
       <div className="moments">
-        {events.map(([sample, title, sub]) => (
+        {events.map(([sample, title, value]) => (
           <button
             key={title}
             aria-pressed={index === sample}
-            className={sample === focus ? "missed" : ""}
+            className={
+              focus > 0 && (title === FAILURE_START || title === BEFORE_FAILURE)
+                ? "onsetJump"
+                : ""
+            }
             onClick={() => jump(sample)}
           >
             <b>{replay[sample][0].toFixed(3)} s</b>
             <span>
               {title}
-              <small>{sub}</small>
+              {value && <small> {value}</small>}
             </span>
             <ArrowRight />
           </button>
         ))}
       </div>
       <details className="grouping">
-        <summary>Why one alert and three failures?</summary>
+        <summary>How events are matched</summary>
         <p>
-          The evaluator joins gaps up to {gap} s separately for alerts and
-          failure labels.{" "}
+          Workbench groups alerts and failures separately, joining gaps up to{" "}
+          {gap} s.{" "}
           {data.pause > 0 &&
-            `The detector went quiet for about ${+data.pause.toFixed(3)} s within this alert. `}
-          The gaps between the three failures were{" "}
-          {(start - overlap[0].end).toFixed(3)} s and{" "}
-          {(overlap[2].start - end).toFixed(3)} s.
+            `The alert includes a quiet period of about ${+data.pause.toFixed(3)} s. `}
+          The gaps between failures were {(start - overlap[0].end).toFixed(3)} s
+          and {(overlap[2].start - end).toFixed(3)} s.
         </p>
         <p>
-          The shaded interval runs from {start.toFixed(3)} to {end.toFixed(3)}{" "}
-          s. Short gaps can include nominal samples.
+          The shaded interval covers the second failure from {start.toFixed(3)}{" "}
+          to {end.toFixed(3)} s. It can include brief returns to nominal.
+        </p>
+      </details>
+      <details>
+        <summary>Where the limits come from</summary>
+        <p>
+          <strong>Dataset-defined.</strong> TUHH chose the position and heading
+          tolerances for its simulation. The detector uses neither error.
+        </p>
+        {studied && (
+          <p>
+            <strong>Experiment-evaluated.</strong> A 21-run study compared
+            spread limits. The pose jump limit stayed fixed at 0.500 m.
+          </p>
+        )}
+        <p>
+          <strong>Configurable heuristic.</strong> Workbench uses settings for
+          sudden pose changes and brief gaps between events.
         </p>
       </details>
     </>

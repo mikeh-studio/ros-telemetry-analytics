@@ -25,8 +25,11 @@ function place(button, panel) {
     (up ? rect.top - panel.offsetHeight - 7 : rect.bottom + 7) + "px";
 }
 
-export default function MetricHelp({ metric, readings }) {
+export default function MetricHelp({ metric, value, readings }) {
   const id = useId();
+  const sharedSource =
+    readings &&
+    metric.rules.every(([, origin]) => origin === metric.rules[0][1]);
   const button = useRef(null),
     tip = useRef(null),
     timer = useRef(null);
@@ -116,28 +119,38 @@ export default function MetricHelp({ metric, readings }) {
         onPointerEnter={cancel}
         onPointerLeave={leave}
       >
-        <span className="tipTitle">{metric.name}</span>
-        <span>{metric.meaning}</span>
-        <span className="tipFormula">
-          <span className="tipHeading">Calculation</span>
-          {metric.calculation}
-        </span>
-        {metric.rules.map(([label, origin, reason]) => (
-          <span className="tipRule" key={label}>
-            <span className="tipRow">
-              <span className="tipHeading">{label}</span>
-              <span className={"origin " + origin}>{origins[origin]}</span>
+        {readings ? (
+          metric.rules.map(([rule, origin], i) => (
+            <span key={rule}>
+              <span className="tipRow">
+                <strong>{rule}</strong>
+                <b>{readings[i]}</b>
+              </span>
+              {!sharedSource && (
+                <span className="origin">{origins[origin]}</span>
+              )}
             </span>
-            {reason}
-          </span>
-        ))}
-        {readings && (
-          <span className="tipReadings">
-            {readings.map((value) => (
-              <span key={value}>{value}</span>
-            ))}
+          ))
+        ) : (
+          <span className="tipRow">
+            <strong>{metric.name}</strong>
+            {value && <b>{value}</b>}
           </span>
         )}
+        {sharedSource && (
+          <span className="origin">{origins[metric.rules[0][1]]}</span>
+        )}
+        <span>{metric.calculation}</span>
+        {!readings &&
+          metric.rules.map(([rule, origin, reason]) => (
+            <span className="tipRule" key={rule}>
+              <span className="tipRow">
+                <strong>{rule}</strong>
+                <span className="origin">{origins[origin]}</span>
+              </span>
+              {reason}
+            </span>
+          ))}
       </span>
     </span>
   );

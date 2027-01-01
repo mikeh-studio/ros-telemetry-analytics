@@ -6,9 +6,9 @@ const DARK_LIMIT = 20;
 const DETAIL_LIMIT = 2;
 
 export const origins = {
-  dataset: "Dataset-defined",
-  study: "Experiment-evaluated",
-  setting: "Configurable heuristic",
+  dataset: "TUHH rule",
+  study: "Tested in 21 runs",
+  setting: "Workbench setting",
 };
 
 export function formatLimit(limit) {
@@ -32,8 +32,8 @@ export function reading(value, limit, digits = 3) {
 export function cameraMetrics({ threshold, expectedRate }) {
   const timing =
     expectedRate > 0
-      ? `At ${expectedRate} frames per second, a frame is due every ${+(1000 / expectedRate).toFixed(2)} ms. Workbench allows ${+((threshold * expectedRate) / 1000).toFixed(2)} times that interval for timing variation.`
-      : "Workbench uses the gap limit configured for this camera to allow for timing variation.";
+      ? `At ${expectedRate} fps, frames are due every ${+(1000 / expectedRate).toFixed(2)} ms. The limit allows ${+((threshold * expectedRate) / 1000).toFixed(2)} times that interval for timing variation.`
+      : "The configured gap limit allows for variation in frame timing.";
   return [
     {
       name: "Mean intensity",
@@ -41,14 +41,13 @@ export function cameraMetrics({ threshold, expectedRate }) {
       limit: DARK_LIMIT,
       digits: 2,
       rule: "Dark below",
-      meaning: "Average image brightness, from 0 (black) to 255 (white).",
       calculation:
-        "Sample every other pixel in every other row. Divide each 16-bit value by 257, then average.",
+        "Average brightness from 0 to 255. Sample every other pixel in every other row and divide each 16-bit value by 257 before averaging.",
       rules: [
         [
-          `Why below ${DARK_LIMIT}?`,
+          `Dark below ${DARK_LIMIT}`,
           "setting",
-          "This is about 8% of the brightness scale. Workbench flags very dark frames for review. A dim scene alone can trigger it.",
+          "This flags roughly the darkest 8% of the brightness scale. Dim lighting alone can cause a warning.",
         ],
       ],
     },
@@ -58,15 +57,13 @@ export function cameraMetrics({ threshold, expectedRate }) {
       limit: DETAIL_LIMIT,
       digits: 3,
       rule: "Low detail below",
-      meaning:
-        "How much brightness changes between neighboring pixels. Larger changes suggest stronger edges.",
       calculation:
-        "Find the mean absolute change across sampled pixels horizontally and vertically. Average those two results.",
+        "Find the mean absolute change in brightness between adjacent samples in each direction. Average the horizontal and vertical results.",
       rules: [
         [
-          `Why below ${DETAIL_LIMIT}?`,
+          `Low detail below ${DETAIL_LIMIT}`,
           "setting",
-          "An average change below two brightness levels suggests very little edge detail. A plain surface can score this low even in sharp focus.",
+          "Changes under two brightness levels suggest few edges. A plain surface can score this low even in focus.",
         ],
       ],
     },
@@ -77,10 +74,9 @@ export function cameraMetrics({ threshold, expectedRate }) {
       digits: 2,
       unit: " ms",
       rule: "Gap above",
-      meaning: "Time between consecutive frames received from the same camera.",
       calculation:
-        "Subtract the previous frame’s recorded receive time from the current one and convert to milliseconds.",
-      rules: [[`Why above ${threshold} ms?`, "setting", timing]],
+        "Subtract the previous frame’s receive time from this one on the same camera. Convert the difference to milliseconds.",
+      rules: [[`Gap above ${threshold} ms`, "setting", timing]],
     },
   ];
 }
@@ -88,9 +84,11 @@ export function cameraMetrics({ threshold, expectedRate }) {
 export function imageFinding(row) {
   const dark = row[1] < DARK_LIMIT,
     soft = row[2] < DETAIL_LIMIT;
-  if (dark && soft) return "The image is dark and has little edge detail.";
-  if (dark) return "The image is dark.";
-  if (soft) return "The image has little edge detail.";
+  if (dark && soft)
+    return "Brightness and edge detail are low. Dim lighting or a plain surface can cause both warnings.";
+  if (dark) return "Brightness is low. Dim lighting can cause this warning.";
+  if (soft)
+    return "There is little edge detail. Motion or a plain surface can cause this warning.";
   return "Brightness and edge detail are within the review limits.";
 }
 
@@ -114,11 +112,13 @@ export function localizationMetrics(thresholds) {
     thresholds.event_tolerance_ms === 100;
   const origin = studied ? "study" : "setting";
   const spreadReason = studied
-    ? "In a 21-run study, lowering the limit from 0.400 m to 0.360 m caught more failures but raised false alarms per hour by 47% on six held-out runs."
-    : "This saved evaluation uses a spread limit to flag uncertainty in the estimated position.";
-  const positionLimit = POSITION_LIMIT.toFixed(3);
+    ? "Lowering the limit from 0.400 m to 0.360 m caught more failures but raised false alarms per hour by 47% on six held-out runs."
+    : "The saved evaluation uses this limit to flag uncertainty in the estimated position.";
+  const positionLimit = formatLimit(POSITION_LIMIT);
+  const headingLimit = formatLimit(HEADING_LIMIT);
   const spreadLimit = formatLimit(spread);
   return {
+    studied,
     position: {
       name: "Position error",
       field: 5,
@@ -126,15 +126,13 @@ export function localizationMetrics(thresholds) {
       limit: POSITION_LIMIT,
       unit: " m",
       rule: "Failure ≥",
-      meaning:
-        "How far the estimated position is from the robot’s true position in the simulation.",
       calculation:
-        "Square the differences in x and y, add them, then take the square root.",
+        "Distance from the estimated position to ground truth. Square the x and y errors, add them and take the square root.",
       rules: [
         [
-          `Why ${positionLimit} m?`,
+          `Failure ≥ ${positionLimit} m`,
           "dataset",
-          `TUHH chose this tolerance for its simulation. At ${positionLimit} m or more, the dataset marks a failure. The detector never sees this error.`,
+          "TUHH chose this tolerance for the simulation. The detector has no access to ground truth.",
         ],
       ],
     },
@@ -145,70 +143,42 @@ export function localizationMetrics(thresholds) {
       limit: spread,
       unit: " m",
       rule: "Alert above",
-      meaning:
-        "Each particle represents a possible robot position. Spread measures how far apart those positions are.",
       calculation:
-        "Take the weighted average of squared distances from the particles’ weighted center, then take the square root.",
-      rules: [
-        [
-          `Why ${spreadLimit} m?`,
-          origin,
-          `Spread above ${spreadLimit} m triggers an alert. ${spreadReason}`,
-        ],
-      ],
+        "Each particle is a possible position. Take the square root of the weighted mean squared distance from their weighted center.",
+      rules: [[`Alert above ${spreadLimit} m`, origin, spreadReason]],
     },
     label: {
       name: "Dataset label",
-      meaning:
-        "TUHH compares the robot’s estimate with its true position and direction in the simulation.",
-      calculation: `A sample fails if position error is ≥ ${positionLimit} m or heading error is ≥ ${HEADING_LIMIT.toFixed(3)} rad (about 23°). Heading error is the absolute difference in direction.`,
+      calculation:
+        "Reaching either limit marks a failure. TUHH compares the estimate to the simulated position and direction. Heading error is the absolute angle difference.",
       rules: [
-        [
-          "Why these limits?",
-          "dataset",
-          "TUHH chose both limits for this simulation. Workbench uses the published labels so every detector faces the same test.",
-        ],
+        [`Position ≥ ${positionLimit} m`, "dataset"],
+        [`Heading ≥ ${headingLimit} rad`, "dataset"],
       ],
     },
     detector: {
       name: "Detector",
-      meaning:
-        "The robot can raise an alert without knowing its true position.",
       calculation:
-        "Any condition below triggers an alert. Pose jump is the distance between consecutive estimated positions." +
-        (hold ? ` Alerts persist for ${hold} ms after the last crossing.` : ""),
+        (heading ? "Any signal" : "Either signal") +
+        " above its limit triggers an alert. Pose jump measures the distance between successive position estimates." +
+        (hold ? ` Alerts persist for ${hold} ms after a crossing.` : ""),
       rules: [
-        [`Spread > ${spreadLimit} m`, origin, spreadReason],
-        [
-          `Pose jump > ${formatLimit(jump)} m`,
-          "setting",
-          "This setting flags sudden shifts." +
-            (studied
-              ? " The study kept it fixed while testing spread limits."
-              : ""),
-        ],
+        [`Spread > ${spreadLimit} m`, origin],
+        [`Pose jump > ${formatLimit(jump)} m`, "setting"],
         ...(heading
-          ? [
-              [
-                `Heading spread > ${heading} rad`,
-                "setting",
-                "This setting flags disagreement about the robot’s direction.",
-              ],
-            ]
+          ? [[`Heading spread > ${formatLimit(heading)} rad`, "setting"]]
           : []),
       ],
     },
     scoring: {
       name: "Event scoring",
-      meaning:
-        "A failure counts as missed if it has no alert of its own, even when an earlier alert overlaps it.",
       calculation:
-        "Group alerts and failures separately. Match each alert to at most one failure, maximizing matches and then favoring closer start times.",
+        "The evaluator pairs as many alerts and failures as possible, using each once. It favors closer start times when several pairings are possible.",
       rules: [
         [
-          `Why ${gap} s?`,
+          `Merge gaps ≤ ${gap} s`,
           "setting",
-          `Workbench joins gaps of up to ${gap} s so brief interruptions don’t split an event.`,
+          "Brief interruptions stay in one event. Alerts and failures are grouped separately.",
         ],
       ],
     },
