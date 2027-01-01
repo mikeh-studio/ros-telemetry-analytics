@@ -51,6 +51,19 @@ test("guided investigations open the same evidence in the full tools", async ({
   await expect(
     measurements.locator("tbody tr").first().locator("td").first(),
   ).toHaveText(await page.locator(".trace b").first().innerText());
+  const tip = page.getByRole("tooltip");
+  const explain = (name) =>
+    page.getByRole("button", { name: "Explain " + name, exact: true });
+  await explain("Frame interval").first().hover();
+  await expect(tip).toContainText("Configurable heuristic");
+  await expect(tip).toContainText("1.5 times");
+  const frameHelp = await tip.innerText();
+  await measurements
+    .getByRole("button", { name: "Explain Frame interval" })
+    .click();
+  await expect(tip).toHaveText(frameHelp, { useInnerText: true });
+  await page.keyboard.press("Escape");
+  await expect(tip).toBeHidden();
   await expect(page.getByText(/The sampled cam0 image/)).toBeHidden();
   await page.getByLabel("Mean intensity time").press("ArrowLeft");
   await expect(
@@ -70,12 +83,34 @@ test("guided investigations open the same evidence in the full tools", async ({
   await page.keyboard.press("Enter");
   const time = page.getByRole("slider", { name: "Replay time" });
   await expect(time).toBeVisible();
+  await expect(time).toHaveAttribute("aria-valuetext", "33.050 seconds");
+  await expect(page.locator(".status")).toContainText(
+    "Position error at or above limit",
+  );
+  await page
+    .getByRole("button", { name: /Previous sample.*Alert active/ })
+    .click();
+  await expect(page.locator(".status")).toContainText("Nominal");
+  await expect(page.locator(".status")).toContainText("Spread above limit");
+  await page.getByRole("button", { name: /Peak position error/ }).click();
+  await expect(time).toHaveAttribute("aria-valuetext", "34.550 seconds");
   const initial = await time.inputValue();
   await page.getByLabel("Next sample", { exact: true }).click();
   await expect(time).not.toHaveValue(initial);
-  await page.getByRole("button", { name: /Selected failure/ }).click();
+  await page.getByRole("button", { name: /Second failure starts/ }).click();
   await expect(time).toHaveAttribute("aria-valuetext", /33\.05/);
+  await page.keyboard.press("Tab");
+  await explain("Position error").focus();
+  await expect(tip).toContainText("Dataset-defined");
+  await page.keyboard.press("Escape");
+  await explain("Particle spread").click();
+  await expect(tip).toContainText("Experiment-evaluated");
+  await expect(tip).toContainText("47%");
+  await explain("Detector").click();
+  await expect(tip).toContainText("0.130 m");
+  await expect(tip).toContainText("Configurable heuristic");
   await page.getByRole("button", { name: "Play replay" }).click();
+  await expect(tip).toBeHidden();
   await page.getByRole("button", { name: "Pause replay" }).click();
   await page.getByRole("button", { name: "Segment", exact: true }).click();
   await page.getByRole("button", { name: "All localization events" }).click();

@@ -19,7 +19,8 @@ export function cameraEvidence(detail, interval, study) {
       !health ||
       health.gap_event_count !== 0 ||
       !Number.isFinite(health.max_inter_message_gap_s) ||
-      !Number.isFinite(health.gap_threshold_s)
+      !Number.isFinite(health.gap_threshold_s) ||
+      health.gap_threshold_s <= 0
     )
       return;
     const [intensity, sharpness, gap] = [
@@ -58,6 +59,7 @@ export function cameraEvidence(detail, interval, study) {
     return {
       rows,
       samples,
+      expectedRate: health.expected_rate_hz,
       maxGap: health.max_inter_message_gap_s * 1000,
       threshold: health.gap_threshold_s * 1000,
     };
@@ -96,7 +98,10 @@ export function missedEvent(cases) {
   for (const item of cases) {
     if (item.outcome !== "missed") continue;
     const segment = cases.filter(
-      (c) => c.run_id === item.run_id && c.segment_id === item.segment_id,
+      (c) =>
+        c.run_id === item.run_id &&
+        c.source_file === item.source_file &&
+        c.segment_id === item.segment_id,
     );
     const origin = item.start_timestamp_ns - item.start_ms * 1e6;
     const alerts = segment
@@ -158,7 +163,7 @@ async function loadMissed(id, signal) {
     return;
   const event = missedEvent(meta.cases);
   if (!event) return;
-  const { item, alert, start, end } = event;
+  const { item } = event;
   const query = new URLSearchParams({
     case_id: item.case_id,
     evaluation_id: meta.evaluation_id,
@@ -170,9 +175,22 @@ async function loadMissed(id, signal) {
     data.run_id !== item.run_id
   )
     return;
+  return localizationEvidence(event, data, evaluation.summary.thresholds);
+}
+
+export function localizationEvidence(event, data, thresholds) {
+  const { item, alert, start, end } = event;
   if (
+    ![thresholds?.particle_spread_warn_m, thresholds?.pose_jump_warn_m].every(
+      (v) => Number.isFinite(v) && v > 0,
+    ) ||
+    !Number.isFinite(thresholds.event_merge_gap_ms) ||
+    thresholds.event_merge_gap_ms < 0 ||
     data.samples.some(
-      (s, i) => s.segment_id !== item.segment_id || (i && s.break_before),
+      (s, i) =>
+        s.segment_id !== item.segment_id ||
+        s.source_file !== item.source_file ||
+        (i && s.break_before),
     ) ||
     data.route.some(
       (p) => p.invalid || p.continuity !== data.route[0].continuity,
@@ -183,8 +201,6 @@ async function loadMissed(id, signal) {
     ...coordinates(s),
     s.position_error_m,
     s.particle_position_spread_m,
-    s.detector_failure,
-    s.label_failure,
   ]);
   const route = data.route.map(coordinates);
   if (
@@ -192,11 +208,17 @@ async function loadMissed(id, signal) {
     route.length < 2 ||
     replay[0][0] > alert.start ||
     replay.at(-1)[0] < alert.end ||
-    replay.some((row) => !row.slice(0, 7).every(Number.isFinite)) ||
+    replay.some((row) => !row.every(Number.isFinite)) ||
     route.some((row) => !row.every(Number.isFinite))
   )
     return;
-  const focus = replay.reduce(
+  // Times can repeat. Keep the actual sample indices for the onset and peak.
+  const [first, focus, third] = event.overlap.map((label) =>
+    data.samples.findIndex(
+      (s) => s.label_failure && s.elapsed_ms / 1000 === label.start,
+    ),
+  );
+  const peak = replay.reduce(
     (best, row, i) =>
       row[0] >= start &&
       row[0] <= end &&
@@ -205,14 +227,35 @@ async function loadMissed(id, signal) {
         : best,
     -1,
   );
-  if (focus >= 0)
-    return {
-      ...event,
-      replay,
-      route,
-      focus,
-      threshold: evaluation.summary.thresholds.particle_spread_warn_m,
-    };
+  const lastAlert = data.samples.findLastIndex(
+    (s) =>
+      s.detector_failure && Math.abs(s.elapsed_ms / 1000 - alert.end) < 1e-6,
+  );
+  if ([first, focus, third, peak, lastAlert].some((i) => i < 0)) return;
+  const quiet = data.samples.findIndex(
+    (s, i) =>
+      i < lastAlert &&
+      s.elapsed_ms / 1000 >= alert.start &&
+      !s.detector_failure,
+  );
+  const resumed =
+    quiet < 0
+      ? -1
+      : data.samples.findIndex((s, i) => i > quiet && s.detector_failure);
+  const pause = resumed < 0 ? 0 : replay[resumed][0] - replay[quiet][0];
+  return {
+    first,
+    third,
+    lastAlert,
+    pause,
+    ...event,
+    replay,
+    route,
+    focus,
+    peak,
+    samples: data.samples,
+    thresholds,
+  };
 }
 
 function useEvidence(dataset, load) {
@@ -247,14 +290,14 @@ export function useRecommendations(catalog) {
     {
       id: "camera",
       name: "Camera image degradation",
-      question: "Why did the image go dark while frames kept arriving?",
+      question: "Did frame delivery slow down when the image went dark?",
       dataset: room,
       ...camera,
     },
     {
       id: "missed",
       name: "Missed localization failure",
-      question: "Why was this failure missed despite an alert?",
+      question: "Why did this count as a miss even with an active alert?",
       dataset: evaluation,
       ...missed,
     },

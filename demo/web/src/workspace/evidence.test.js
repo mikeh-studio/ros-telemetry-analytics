@@ -1,5 +1,11 @@
 import { expect, it } from "vitest";
-import { cameraEvidence, missedEvent } from "./evidence";
+import {
+  cameraMetrics,
+  imageFinding,
+  localizationMetrics,
+  reading,
+} from "./metrics";
+import { cameraEvidence, localizationEvidence, missedEvent } from "./evidence";
 
 function recording() {
   const topics = ["/cam0/image_raw", "/cam1/image_raw"];
@@ -95,4 +101,80 @@ it("requires a shared alert matched to a different label in the same run and seg
       ...labels.slice(1),
     ]),
   ).toBeUndefined();
+});
+
+const thresholds = {
+  particle_spread_warn_m: 0.4,
+  pose_jump_warn_m: 0.5,
+  event_merge_gap_ms: 500,
+  event_tolerance_ms: 100,
+};
+
+it("keeps the actual onset, previous sample and peak distinct on repeated timestamps", () => {
+  const item = { start_ms: 2000, segment_id: 1, source_file: "one" };
+  const event = {
+    item,
+    start: 2,
+    end: 2.5,
+    alert: { start: 1, end: 4 },
+    overlap: [{ start: 1 }, { start: 2 }, { start: 3 }],
+  };
+  const samples = [1, 2, 2, 2.5, 3, 4, 4].map((t, i) => ({
+    elapsed_ms: t * 1000,
+    segment_id: 1,
+    source_file: "one",
+    estimated_x: 0,
+    estimated_y: 0,
+    ground_truth_x: 0,
+    ground_truth_y: 0,
+    position_error_m: i === 3 ? 0.51 : 0.39,
+    particle_position_spread_m: 0.42,
+    label_failure: [0, 2, 3, 4].includes(i),
+    detector_failure: i !== 3 && i !== 6,
+  }));
+  const data = { samples, route: samples };
+  expect(localizationEvidence(event, data, thresholds)).toMatchObject({
+    first: 0,
+    focus: 2,
+    peak: 3,
+    third: 4,
+    lastAlert: 5,
+    pause: 0.5,
+  });
+  samples[2].label_failure = false;
+  expect(localizationEvidence(event, data, thresholds)).toBeUndefined();
+});
+
+it("keeps the TUHH label limits separate from the saved alert settings", () => {
+  const baseline = localizationMetrics(thresholds);
+  expect(baseline.spread.rules[0]).toContain("study");
+  expect(baseline.detector.rules[1]).toContain("setting");
+  const changed = localizationMetrics({
+    ...thresholds,
+    particle_spread_warn_m: 0.32,
+    pose_jump_warn_m: 0.7,
+    event_merge_gap_ms: 250,
+  });
+  expect(changed.position.limit).toBe(0.4);
+  expect(changed.label).toEqual(baseline.label);
+  expect(changed.spread.limit).toBe(0.32);
+  expect(changed.spread.rules[0]).toContain("setting");
+  expect(changed.detector.rules[1][0]).toContain("0.700 m");
+  expect(changed.scoring.rules[0][0]).toContain("0.25 s");
+  expect(JSON.stringify(changed)).not.toContain("47%");
+});
+
+it("preserves threshold direction when rounding would hide a crossing", () => {
+  expect(reading(0.3997, 0.4)).toBe("0.39970");
+  expect(reading(0.4001, 0.4)).toBe("0.40010");
+  expect(reading(0.4, 0.4)).toBe("0.400");
+  expect(imageFinding([0, 20, 2])).toMatch(/within/);
+  expect(imageFinding([0, 19.9999, 1.9999])).toMatch(/dark and has little/);
+});
+
+it("explains frame gaps from each camera’s own timing settings", () => {
+  const interval = cameraMetrics({ threshold: 80, expectedRate: 25 })[2];
+  expect(interval.limit).toBe(80);
+  expect(interval.rules[0][2]).toContain("40 ms");
+  expect(interval.rules[0][2]).toContain("2 times");
 });

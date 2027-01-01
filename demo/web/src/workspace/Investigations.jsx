@@ -1,4 +1,13 @@
-import { useEffect, useState, useRef } from "react";
+import MetricHelp from "./MetricHelp";
+import {
+  cameraMetrics,
+  imageFinding,
+  localizationMetrics,
+  reading,
+  POSITION_LIMIT,
+  HEADING_LIMIT,
+} from "./metrics";
+import { useEffect, useState, useRef, useMemo } from "react";
 import {
   ArrowRight,
   ArrowUpRight,
@@ -42,17 +51,7 @@ export function CameraCase({ data: { cameras, study }, dataset }) {
   const { rows, samples, maxGap, threshold } = cameras[cam],
     index = Math.min(pos, rows.length - 1);
   const row = rows[index];
-  const signals = [
-    { name: "Mean intensity", field: 1, limit: 20, digits: 2 },
-    { name: "Sharpness", field: 2, limit: 2, digits: 3 },
-    {
-      name: "Frame interval",
-      field: 3,
-      limit: threshold,
-      digits: 2,
-      unit: " ms",
-    },
-  ];
+  const signals = cameraMetrics(cameras[cam]);
   const active = samples.findIndex((s) => s.index === index);
   function switchCamera(c) {
     setPos(
@@ -86,12 +85,13 @@ export function CameraCase({ data: { cameras, study }, dataset }) {
           active={active}
         />
         <p className="hint">
-          Times between saved frames mark the start of each measurement bucket.
+          The charts include measurements between saved images. Those times mark
+          the start of each time bucket.
         </p>
         {signals.map((signal) => (
           <Trace
             key={signal.field}
-            {...signal}
+            metric={signal}
             select={setPos}
             rows={rows}
             index={index}
@@ -109,25 +109,38 @@ export function CameraCase({ data: { cameras, study }, dataset }) {
             <tr>
               <th scope="col">Signal</th>
               <th scope="col">Value</th>
-              <th scope="col">Threshold</th>
+              <th scope="col">Flag if</th>
             </tr>
           </thead>
           <tbody>
-            {signals.map(({ name, field, limit, digits, unit = "" }) => (
-              <tr key={field}>
-                <th scope="row">{name}</th>
-                <td>
-                  {row[field].toFixed(digits)}
-                  {unit}
-                </td>
-                <td>
-                  {limit}
-                  {unit}
-                </td>
-              </tr>
-            ))}
+            {signals.map((signal) => {
+              const { name, field, limit, digits, unit = "" } = signal;
+              return (
+                <tr key={field}>
+                  <th scope="row">
+                    <span className="withHelp">
+                      {name}
+                      <MetricHelp metric={signal} />
+                    </span>
+                  </th>
+                  <td>
+                    {reading(row[field], limit, digits)}
+                    {unit}
+                  </td>
+                  <td>
+                    {field === 3 ? "> " : "< "}
+                    {limit}
+                    {unit}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
+        <p>
+          {imageFinding(row)} The frame interval was{" "}
+          {reading(row[3], threshold, 2)} ms, within the {threshold} ms limit.
+        </p>
         <h3>Frame delivery</h3>
         <p>
           On cam{cam}, the longest interval in the recording was{" "}
@@ -169,18 +182,108 @@ function Source({ dataset, run }) {
     </div>
   );
 }
+function labelReason(sample) {
+  if (!sample.label_failure)
+    return Number.isFinite(sample.heading_error_rad)
+      ? "Both errors within limits"
+      : "Nominal in the saved labels";
+  const reasons = [];
+  if (sample.position_error_m >= POSITION_LIMIT) reasons.push("Position error");
+  if (Math.abs(sample.heading_error_rad) >= HEADING_LIMIT)
+    reasons.push("Heading error");
+  return reasons.length
+    ? reasons.join(" + ") + " at or above limit"
+    : "Failure in the saved labels";
+}
+
+function detectorReason(sample, thresholds) {
+  if (!sample.detector_failure) return "Signals within limits";
+  const reasons = [];
+  if (sample.particle_position_spread_m > thresholds.particle_spread_warn_m)
+    reasons.push("Spread");
+  if (sample.estimated_pose_jump_m > thresholds.pose_jump_warn_m)
+    reasons.push("Pose jump");
+  if (
+    thresholds.heading_spread_warn_rad &&
+    sample.particle_heading_spread_rad > thresholds.heading_spread_warn_rad
+  )
+    reasons.push("Heading spread");
+  if (reasons.length) return reasons.join(" + ") + " above limit";
+  return thresholds.recovery_hold_ms
+    ? "Recovery hold"
+    : "Alert in the saved evaluation";
+}
+
+function ReplayStatus({ sample, metrics, thresholds }) {
+  const label = sample.label_failure,
+    alert = sample.detector_failure;
+  const heading = sample.heading_error_rad;
+  return (
+    <div className="status">
+      <div>
+        <span className="withHelp">
+          Dataset label
+          <MetricHelp
+            metric={metrics.label}
+            readings={[
+              "Position error " +
+                reading(sample.position_error_m, POSITION_LIMIT) +
+                " m",
+              Number.isFinite(heading)
+                ? "Heading error " +
+                  reading(Math.abs(heading), HEADING_LIMIT) +
+                  " rad"
+                : "Heading error unavailable",
+            ]}
+          />
+        </span>
+        <b className={label ? "failure" : ""}>
+          {label ? "Failure" : "Nominal"}
+        </b>
+        <span className="cause">{labelReason(sample)}</span>
+      </div>
+      <div>
+        <span className="withHelp">
+          Detector
+          <MetricHelp
+            metric={metrics.detector}
+            readings={[
+              "Particle spread " +
+                reading(
+                  sample.particle_position_spread_m,
+                  thresholds.particle_spread_warn_m,
+                ) +
+                " m",
+              Number.isFinite(sample.estimated_pose_jump_m)
+                ? "Pose jump " +
+                  reading(
+                    sample.estimated_pose_jump_m,
+                    thresholds.pose_jump_warn_m,
+                  ) +
+                  " m"
+                : "Pose jump unavailable",
+            ]}
+          />
+        </span>
+        <b className={alert ? "alarming" : ""}>{alert ? "Alert" : "Quiet"}</b>
+        <span className="cause">{detectorReason(sample, thresholds)}</span>
+      </div>
+    </div>
+  );
+}
+
 export function Localization({ data, dataset }) {
-  const { focus, replay, alert, overlap, start, threshold } = data;
+  const { focus, replay, samples, thresholds } = data;
+  const metrics = useMemo(() => localizationMetrics(thresholds), [thresholds]);
   const [i, set] = useState(focus),
     [playing, play] = useState(false),
     [zoom, toggle] = useState(true),
     [speed, rate] = useState(1);
   const last = replay.length - 1,
-    row = replay[i],
-    t = row[0];
+    t = replay[i][0];
   const scene = useRef(null);
-  function jump(time) {
-    seek(nearest(replay, time));
+  function jump(index) {
+    seek(index);
     if (scene.current.getBoundingClientRect().top < 0)
       scene.current.scrollIntoView({ block: "start" });
   }
@@ -268,74 +371,140 @@ export function Localization({ data, dataset }) {
           aria-valuetext={t.toFixed(3) + " seconds"}
           onChange={(e) => seek(+e.target.value)}
         />
-        <div className="status">
-          <span>
-            Detector <b>{row[7] ? "Alert" : "Quiet"}</b>
-          </span>
-          <span>
-            Sample label <b>{row[8] ? "Failure" : "Nominal"}</b>
-          </span>
-        </div>
+        <ReplayStatus
+          sample={samples[i]}
+          metrics={metrics}
+          thresholds={thresholds}
+        />
         <Trace
           event={data}
           rows={replay}
           index={i}
-          name="Position error"
-          digits={3}
-          field={5}
-          unit=" m"
+          metric={metrics.position}
           select={seek}
         />
         <Trace
           event={data}
           rows={replay}
           index={i}
-          name="Particle spread"
-          field={6}
-          limit={threshold}
-          unit=" m"
+          metric={metrics.spread}
           select={seek}
         />
       </section>
       <aside>
-        <h2>Why the failure was missed</h2>
-        <p>
-          One alert covered three failures. The evaluator matched it to the
-          first at {overlap[0].start.toFixed(2)} s. Each alert can count only
-          once.
-        </p>
-        <EventBands t={t} event={data} />
-        <h3>Replay events</h3>
-        <div className="moments">
-          {[
-            [alert.start, "Alert begins", "First failure matched"],
-            [start, "Selected failure", "No separate match"],
-            [overlap[2].start, "Third failure", "Same alert continues"],
-            [alert.end, "Alert ends", "End of grouped alert"],
-          ].map(([time, title, sub], j) => (
-            <button
-              key={time}
-              aria-pressed={Math.abs(t - time) < 0.001}
-              className={j === 1 ? "missed" : ""}
-              onClick={() => jump(time)}
-            >
-              <b>{time.toFixed(2)} s</b>
-              <span>
-                {title}
-                <small>{sub}</small>
-              </span>
-              <ArrowRight />
-            </button>
-          ))}
-        </div>
-        <h3>How scoring works</h3>
-        <p>
-          Particle spread and changes in estimated pose trigger alerts. The
-          evaluator uses ground truth to measure position error. An alert can be
-          active during a failure that scores as missed.
-        </p>
+        <FailureExplanation
+          data={data}
+          index={i}
+          jump={jump}
+          scoring={metrics.scoring}
+        />
         <Source dataset={dataset} run={data.item} />
       </aside>
     </div>
+  );
+}
+
+// The event explanation stays at the failure onset as the sample cursor moves.
+function FailureExplanation({ data, index, jump, scoring }) {
+  const { replay, samples, focus, peak, start, end, overlap, thresholds } =
+    data;
+  const onset = samples[focus];
+  const prior = samples[focus - 1];
+  const first = overlap[0].start;
+  const alreadyAlert = prior?.detector_failure && onset.detector_failure;
+  const events = [
+    [data.first, "First failure", "Matched to the grouped alert"],
+    ...(prior
+      ? [
+          [
+            focus - 1,
+            "Previous sample",
+            `${prior.detector_failure ? "Alert active" : "Detector quiet"}, ${prior.label_failure ? "failure" : "nominal"} label`,
+          ],
+        ]
+      : []),
+    [
+      focus,
+      "Second failure starts",
+      onset.detector_failure
+        ? "Alert active, no separate match"
+        : "No separate match",
+    ],
+    [
+      peak,
+      "Peak position error",
+      reading(samples[peak].position_error_m, POSITION_LIMIT) +
+        " m during the second failure",
+    ],
+    [data.third, "Third failure starts", "Same grouped alert"],
+    [data.lastAlert, "Last alert sample", "End of the grouped alert"],
+  ];
+  const gap = thresholds.event_merge_gap_ms / 1000;
+  return (
+    <>
+      <h2 className="withHelp">
+        Why it counts as missed
+        <MetricHelp metric={scoring} />
+      </h2>
+      <p>
+        At <strong>{start.toFixed(3)} s</strong>, the position estimate was{" "}
+        <strong>{reading(onset.position_error_m, POSITION_LIMIT)} m</strong>{" "}
+        from the true position.{" "}
+        {onset.position_error_m >= POSITION_LIMIT
+          ? `That ${onset.position_error_m > POSITION_LIMIT ? "exceeds" : "reaches"} TUHH’s ${POSITION_LIMIT.toFixed(3)} m failure threshold.`
+          : labelReason(onset) + "."}{" "}
+        {alreadyAlert &&
+        prior.particle_position_spread_m > thresholds.particle_spread_warn_m
+          ? "Particle spread had already triggered an alert."
+          : alreadyAlert
+            ? "An alert was already active."
+            : detectorReason(onset, thresholds) + "."}
+      </p>
+      <p>
+        One grouped alert overlapped three failures. Each alert can count only
+        once. It matched the first failure at {first.toFixed(3)} s, leaving the
+        other two unmatched.
+      </p>
+      <EventBands t={replay[index][0]} event={data} />
+      <div className="eventKey">
+        <span>Grouped alert</span>
+        <span>Matched</span>
+        <span>Missed</span>
+      </div>
+      <h3>Compare samples</h3>
+      <div className="moments">
+        {events.map(([sample, title, sub]) => (
+          <button
+            key={title}
+            aria-pressed={index === sample}
+            className={sample === focus ? "missed" : ""}
+            onClick={() => jump(sample)}
+          >
+            <b>{replay[sample][0].toFixed(3)} s</b>
+            <span>
+              {title}
+              <small>{sub}</small>
+            </span>
+            <ArrowRight />
+          </button>
+        ))}
+      </div>
+      <details className="grouping">
+        <summary>Why one alert and three failures?</summary>
+        <p>
+          The evaluator joins gaps up to {gap} s separately for alerts and
+          failure labels.{" "}
+          {data.pause > 0 &&
+            `The detector went quiet for about ${+data.pause.toFixed(3)} s within this alert. `}
+          The gaps between the three failures were{" "}
+          {(start - overlap[0].end).toFixed(3)} s and{" "}
+          {(overlap[2].start - end).toFixed(3)} s.
+        </p>
+        <p>
+          The shaded interval runs from {start.toFixed(3)} to {end.toFixed(3)}{" "}
+          s. Short gaps can include nominal samples.
+        </p>
+      </details>
+    </>
   );
 }
