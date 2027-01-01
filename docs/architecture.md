@@ -360,7 +360,8 @@ compare_recordings() -> topic rates/gaps + anomaly group counts + domain metrics
 Regressions trigger on missing candidate topics, topic rate drops exceeding
 `--rate-drop-ratio` (default `0.2`), max-gap increases exceeding
 `--gap-increase-ratio` (default `1.5`), topic health status degradations, new or
-increased anomaly groups, or degraded domain metric statuses (`ok -> warn/error`,
+increased anomaly groups (after allowing for a longer candidate run), or degraded
+domain metric statuses (`ok -> warn/error`,
 `warn -> error`).
 
 ## Offline navigation comparisons

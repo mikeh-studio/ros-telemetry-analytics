@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 import polars as pl
 
 from ros_telemetry_analytics.analysis import (
+    NS_PER_SECOND,
     measure_end_silence,
     set_end_silence_thresholds,
     stopped_early,
@@ -336,6 +338,34 @@ def _recording_summary_block(artifacts: _RecordingArtifacts) -> dict[str, Any]:
     }
 
 
+def _recording_span_s(rows: Iterable[dict[str, Any]]) -> float | None:
+    observed = [row for row in rows if row.get("first_timestamp_ns") is not None]
+    if not observed:
+        return None
+    first = min(row["first_timestamp_ns"] for row in observed)
+    return (max(row["last_timestamp_ns"] for row in observed) - first) / NS_PER_SECOND
+
+
+def _length_ratio(
+    topic: str, baseline: dict[str, dict[str, Any]], candidate: dict[str, dict[str, Any]]
+) -> float:
+    """Return how many times longer the candidate observed a topic, and never less than 1.
+
+    The topic's own span is limited by the span of the whole recording, so neither a topic
+    that was only briefly active in the baseline nor one stray timestamp can excuse faults.
+    """
+    spans = (
+        (
+            _finite_float(baseline.get(topic, {}).get("duration_s")),
+            _finite_float(candidate.get(topic, {}).get("duration_s")),
+        ),
+        (_recording_span_s(baseline.values()), _recording_span_s(candidate.values())),
+    )
+    if any(not b_span or not c_span for b_span, c_span in spans):
+        return 1.0
+    return max(1.0, min(c_span / b_span for b_span, c_span in spans))
+
+
 def compare_recordings(
     baseline: Path,
     candidate: Path,
@@ -479,38 +509,40 @@ def compare_recordings(
     )
 
     new_anomalies: list[dict[str, Any]] = []
+    length_adjusted_anomalies: list[dict[str, Any]] = []
     resolved_anomalies: list[dict[str, Any]] = []
     for key in sorted(set(baseline_anomalies) | set(candidate_anomalies)):
         topic, event_type, severity = key
         b_count = baseline_anomalies.get(key, 0)
         c_count = candidate_anomalies.get(key, 0)
         delta = c_count - b_count
-        if delta > 0:
-            new_anomalies.append(
-                {
-                    "topic": topic,
-                    "event_type": event_type,
-                    "severity": severity,
-                    "baseline_count": b_count,
-                    "candidate_count": c_count,
-                    "delta": delta,
-                }
+        group = {
+            "topic": topic,
+            "event_type": event_type,
+            "severity": severity,
+            "baseline_count": b_count,
+            "candidate_count": c_count,
+            "delta": delta,
+        }
+        # A longer run is allowed proportionally more of a fault the baseline already had.
+        # A fault the baseline never had scales to zero, so it is always reported.
+        length_ratio = _length_ratio(topic, baseline_topics, candidate_topics)
+        expected_count = math.floor(b_count * length_ratio + 0.5)
+        if c_count > expected_count:
+            new_anomalies.append(group)
+            expectation = (
+                f" (about {expected_count} expected for a {length_ratio:.1f}x longer run)"
+                if expected_count > b_count
+                else ""
             )
             reasons.append(
                 f"Anomaly {event_type} ({severity}) on {topic} "
-                f"increased from {b_count} to {c_count}"
+                f"increased from {b_count} to {c_count}{expectation}"
             )
+        elif delta > 0:
+            length_adjusted_anomalies.append(group)
         elif delta < 0:
-            resolved_anomalies.append(
-                {
-                    "topic": topic,
-                    "event_type": event_type,
-                    "severity": severity,
-                    "baseline_count": b_count,
-                    "candidate_count": c_count,
-                    "delta": delta,
-                }
-            )
+            resolved_anomalies.append(group)
 
     baseline_anomaly_total = sum(baseline_anomalies.values())
     candidate_anomaly_total = sum(candidate_anomalies.values())
@@ -601,6 +633,7 @@ def compare_recordings(
             "candidate_total": candidate_anomaly_total,
             "net_delta": candidate_anomaly_total - baseline_anomaly_total,
             "new_anomalies": new_anomalies,
+            "length_adjusted_anomalies": length_adjusted_anomalies,
             "resolved_anomalies": resolved_anomalies,
         },
         "domain_metrics": domain_metric_diffs,
@@ -722,18 +755,22 @@ def render_diff_markdown(diff: dict[str, Any]) -> str:
                 + " |"
             )
 
-    new_anomalies = anomalies.get("new_anomalies", [])
-    if new_anomalies:
+    for heading, groups in (
+        ("New or Increased Anomalies", anomalies.get("new_anomalies", [])),
+        ("Increases Explained by a Longer Run", anomalies.get("length_adjusted_anomalies", [])),
+    ):
+        if not groups:
+            continue
         lines.extend(
             [
                 "",
-                "## New or Increased Anomalies",
+                f"## {heading}",
                 "",
                 "| Topic | Event Type | Severity | Baseline | Candidate | Delta |",
                 "| --- | --- | --- | ---: | ---: | ---: |",
             ]
         )
-        for item in new_anomalies:
+        for item in groups:
             lines.append(
                 "| "
                 + " | ".join(

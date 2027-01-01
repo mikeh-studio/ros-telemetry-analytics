@@ -157,6 +157,11 @@ Compare a baseline recording against a candidate recording (raw `.mcap`, `.bag`,
   health status regressions, new or increased anomaly groups, and degraded
   domain metrics (including `CompressedImage` quality metrics and
   `header_receive_skew_p95_ms` / `header_receive_skew_max_abs_ms`).
+- Scales anomaly counts to run length: 3 faults in 60 s and 9 in 180 s pass, and
+  the group is listed under "Increases Explained by a Longer Run". Faults the
+  baseline never had are always reported. Counts are not scaled down for a shorter
+  candidate, and small counts vary by chance, so use runs of similar length where
+  you can.
 - Deterministic CI exit codes:
   - `0` — `PASS`
   - `1` — `REGRESSION`
