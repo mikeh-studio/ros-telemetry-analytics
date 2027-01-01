@@ -1,6 +1,6 @@
 import RecordingPicker from "./RecordingPicker";
 import { useState } from "react";
-import { ArrowRightIcon } from "@phosphor-icons/react";
+import { CaretDownIcon } from "@phosphor-icons/react";
 
 const SUPPORTED_RECORDING_STATES = new Set([
   "ready",
@@ -86,12 +86,7 @@ export function AnalysisUnavailable({
           : "Analysis unavailable"}
       </h2>
       <p>{explanations[view]}</p>
-      <p>
-        Status: {status.replaceAll("_", " ")}.{" "}
-        {alternativeView
-          ? `${VIEW_LABELS[alternativeView]} is available for this dataset, or choose another dataset above.`
-          : "Choose a compatible dataset above."}
-      </p>
+      <p>Choose another dataset above to use this analysis.</p>
       {alternativeView && (
         <div className="analysis-unavailable-actions">
           <button
@@ -151,17 +146,15 @@ export default function DatasetContext({
           aria-controls="recording-details"
           onClick={() => setAboutOpen(!aboutOpen)}
         >
-          About this recording <ArrowRightIcon size={18} aria-hidden="true" />
+          {selected?.source === "live_ros2"
+            ? "About this session"
+            : "About this recording"}{" "}
+          <CaretDownIcon size={18} aria-hidden="true" />
         </button>
         {action}
       </div>
       {notice && <p role="status">{notice}</p>}
       <div className="dataset-overview">
-        <p className="dataset-purpose">
-          {selected?.purpose ||
-            selected?.description ||
-            "Choose a dataset to inspect its available evidence."}
-        </p>
         <div className="dataset-facts">
           {(selected?.source === "user_upload" ||
             selected?.source === "local_filesystem" ||
@@ -175,31 +168,34 @@ export default function DatasetContext({
             </span>
           )}
           <span>
-            {Number.isFinite(selected?.mission_duration_ms)
-              ? `${(selected.mission_duration_ms / 1000).toLocaleString(undefined, { maximumFractionDigits: 2 })} s`
-              : "Duration not measured"}
+            {selected?.source === "live_ros2"
+              ? "Gateway reception time"
+              : Number.isFinite(selected?.mission_duration_ms)
+                ? `${(selected.mission_duration_ms / 1000).toLocaleString(undefined, { maximumFractionDigits: 3 })} s`
+                : "Duration not measured"}
           </span>
           {(coverage.length > 0 || selected?.topic_count != null) && (
             <span>{coverage.length || selected.topic_count} topics</span>
           )}
-          {selected?.runs && (
+          {selected?.runs?.length > 0 && (
             <span>
-              {selected.runs.length} prepared run(s) · independent run clocks
+              {selected.runs.length}{" "}
+              {selected.runs.length === 1 ? "run" : "runs"}
             </span>
           )}
+          {signalTypes.length > 0 && <span>{signalTypes.join(", ")}</span>}
         </div>
       </div>
-      {signalTypes.length > 0 && (
-        <p className="dataset-signals">
-          <span>Signals</span> {signalTypes.join(" · ")}
-        </p>
-      )}
       <div
         id="recording-details"
         className="recording-details"
         hidden={!aboutOpen}
       >
-        <h2>About this recording</h2>
+        <h2>
+          {selected?.source === "live_ros2"
+            ? "About this session"
+            : "About this recording"}
+        </h2>
         <p>
           {(selected?.source === "user_upload"
             ? "User upload"
@@ -210,8 +206,9 @@ export default function DatasetContext({
           {selected?.size_bytes != null &&
             ` · ${(selected.size_bytes / 1048576).toFixed(1)} MB`}
         </p>
-        {selected?.purpose && selected?.description !== selected.purpose && (
-          <p>{selected?.description}</p>
+        {selected?.purpose && <p>{selected.purpose}</p>}
+        {selected?.description && selected.description !== selected.purpose && (
+          <p>{selected.description}</p>
         )}
         <p>
           {selected?.interpretation ||

@@ -1,3 +1,4 @@
+import usePlotWidth from "./usePlotWidth";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 const names = {
@@ -185,16 +186,7 @@ function EvidenceChart({
   onSeek,
   thresholds,
 }) {
-  const plot = useRef(null);
-  const [width, setWidth] = useState(780);
-  useEffect(() => {
-    if (!plot.current || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) =>
-      setWidth(Math.max(240, entry.contentRect.width)),
-    );
-    observer.observe(plot.current);
-    return () => observer.disconnect();
-  }, []);
+  const [plot, width] = usePlotWidth();
   const right = width - 20;
   const plotWidth = right - 40;
   const rows = spec.boolean
@@ -378,6 +370,17 @@ function Session({
   const [loop, setLoop] = useState(true);
   const visible = cases.filter((c) => filter === "all" || c.outcome === filter);
   const selected = visible.find((c) => c.case_id === selectedId) || visible[0];
+  const eventList = useRef(null);
+  // Bring a deep-linked event into view without moving the surrounding page.
+  useEffect(() => {
+    const list = eventList.current;
+    const row = list?.querySelector('[aria-pressed="true"]');
+    if (!row || !list.clientHeight || !active) return;
+    const y =
+      row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    if (y < 0 || y + row.offsetHeight > list.clientHeight)
+      list.scrollTop += y - (list.clientHeight - row.offsetHeight) / 2;
+  }, [selected?.case_id, filter, active]);
   const interval = loaded?.case_id === selected?.case_id ? loaded : null;
   const samples = interval?.samples || [];
   const current =
@@ -513,7 +516,22 @@ function Session({
               Next event
             </button>
           </div>
-          <ol>
+          {selected && (
+            <select
+              className="event-picker"
+              aria-label="Jump to event"
+              value={selected.case_id}
+              onChange={(e) => setSelectedId(e.target.value)}
+            >
+              {visible.map((c) => (
+                <option key={c.case_id} value={c.case_id}>
+                  {names[c.outcome]} · {clock(c.start_ms)}
+                  {investigation.runs?.length > 1 ? " · " + c.run_id : ""}
+                </option>
+              ))}
+            </select>
+          )}
+          <ol ref={eventList}>
             {visible.map((c) => (
               <li key={c.case_id}>
                 <button
@@ -531,7 +549,7 @@ function Session({
                   </span>
                   <small>
                     {(investigation.runs?.length || 0) > 1 && `${c.run_id} · `}
-                    {c.source_file} · segment {c.segment_id}
+                    Segment {c.segment_id}
                   </small>
                 </button>
               </li>
@@ -558,9 +576,10 @@ function Session({
                 </h3>
                 <span>{interval.sample_count} samples · full resolution</span>
               </div>
-              <p className="investigation-legend">
-                ○ Ground truth · □ AMCL estimate · highlighted path: selected
-                event · faint paths: full recording segment (sampled)
+              <p className={"investigation-legend case-" + selected.outcome}>
+                <span>Ground truth</span>
+                <span>AMCL estimate</span>
+                <span>Selected event</span>
               </p>
               <Trajectory
                 samples={samples}
@@ -635,12 +654,19 @@ function Session({
                   ? `Showing sample ${current.sample_index ?? ""} at ${clock(current.elapsed_ms)}.`
                   : "No sample at this time; position markers are hidden."}
               </p>
-              <div className="investigation-evidence">
-                <h3>Evidence at the shared time cursor</h3>
+              <details className="event-source">
+                <summary>Segment {selected.segment_id} source</summary>
+                <p>{selected.source_file}</p>
                 <p>
-                  Shaded band: selected event. Lower ticks: labeled failure
-                  samples. Dashed line: configured threshold. Click a chart or
-                  use the playback slider to inspect a time.
+                  Faint paths show the sampled route for the full recording
+                  segment.
+                </p>
+              </details>
+              <div className="investigation-evidence">
+                <h3>Signals at the selected time</h3>
+                <p>
+                  Shading marks the event, ticks show labeled failures and
+                  dashed lines show thresholds.
                 </p>
                 {[
                   ...CHARTS.slice(0, 3),
@@ -742,26 +768,13 @@ export default function LocalizationInvestigation({
     >
       {standalone ? (
         <header className="workspace-heading investigation-heading">
-          <h2>Localization Investigation</h2>
-          <span className="workspace-mode">Recorded dataset</span>
-          <p>Select a failure, replay its interval, inspect the evidence.</p>
-          {available && (
-            <div
-              className="recording-context"
-              aria-label="Investigation recording"
-            >
-              <span>{dataset}</span>
+          <h2>Localization investigation</h2>
+          {available && (investigation.runs?.length || 0) > 1 && (
+            <div className="recording-context">
               <span>
-                {(investigation.runs?.length || 0) > 1
-                  ? "Total recorded duration"
-                  : "Duration"}{" "}
-                {clock(investigation.duration_ms)}
+                Total recorded duration {clock(investigation.duration_ms)}
               </span>
-              <span>
-                {(investigation.runs?.length || 0) > 1
-                  ? "Independent run clocks"
-                  : "Independent replay clock"}
-              </span>
+              <span>Independent run clocks</span>
             </div>
           )}
         </header>

@@ -15,14 +15,20 @@
 }
 .workspace,
 .workbench-theme {
-  --accent: #f0f0fa;
+  --bg: #0b0e11;
+  --accent: #76d6ce;
+  --hover: #1d252b;
+  --selected: #193537;
+  --rule: #30373e;
+  --quiet: #a0abb7;
+  --mono: "IBM Plex Mono", monospace;
   --font-body: Arial, Helvetica, sans-serif;
   --font-heading: "Barlow Condensed", sans-serif;
-  --surface: #111111;
-  --control: #0b0b0b;
-  --chip: #1b1b1b;
-  --border: #3d3d40;
-  --muted: #b5b5bd;
+  --surface: #13171b;
+  --control: #0e1216;
+  --chip: var(--hover);
+  --border: var(--rule);
+  --muted: #b0bac4;
   --white: #f0f0f5;
   --panel-radius: 4px;
 }

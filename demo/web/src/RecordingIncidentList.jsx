@@ -69,13 +69,12 @@ export default function RecordingIncidentList({
         {page && (
           <span>
             {page.total_count}{" "}
-            {page.total_count === 1 ? "incident" : "incidents"} · in time order
+            {page.total_count === 1 ? "incident" : "incidents"}
           </span>
         )}
       </div>
       <p>
-        Select an incident to review its measurements, possible explanations,
-        and next checks. Incidents group related warnings; they do not confirm a
+        Related warnings are grouped together. A warning alone cannot confirm a
         failure.
       </p>
       {error && (
@@ -111,7 +110,11 @@ export default function RecordingIncidentList({
             <span className="recording-incident-topics">
               {incident.topics.join(" · ")}
             </span>
-            <small>{explanationStatusLabel(incident.explanation_status)}</small>
+            {incident.explanation_status !== "supported" && (
+              <small>
+                {explanationStatusLabel(incident.explanation_status)}
+              </small>
+            )}
           </button>
         ))}
       </div>

@@ -54,31 +54,34 @@ export default function TelemetryView({ state, activeView, setActiveView }) {
       hidden={activeView !== "health"}
     >
       <div className="analysis-workspace">
-        <ReplayControls state={state} />
-        {(!selectedRunActive || readiness.status !== "ready") && (
-          <section className="replay-empty" aria-label="Replay status">
-            <div className="replay-message" role="status">
-              <p>
-                {capability(selectedDataset, "health") === "loading"
-                  ? "Loading recording availability…"
-                  : !selectedDataset?.selectable
-                    ? "Replay is unavailable for this recording."
-                    : datasetLocked && !selectedRunMatches
-                      ? "Another recording is being replayed."
-                      : readiness.status !== "ready"
-                        ? "Replay services are not ready."
-                        : "Ready to replay this recording."}
-              </p>
-              <p>
-                {capability(selectedDataset, "recordings") === "ready"
-                  ? "Prepared sensor evidence is available."
-                  : selectedRunActive
-                    ? "Live results will resume when services reconnect."
-                    : "No replay results yet for this dataset."}
-              </p>
-            </div>
-          </section>
-        )}
+        {!viewingLive && <ReplayControls state={state} />}
+        {!viewingLive &&
+          (!selectedRunActive || readiness.status !== "ready") && (
+            <section className="replay-empty" aria-label="Replay status">
+              <div className="replay-message" role="status">
+                <p>
+                  {capability(selectedDataset, "health") === "loading"
+                    ? "Loading recording availability…"
+                    : !selectedDataset?.selectable
+                      ? "Replay is unavailable for this recording."
+                      : datasetLocked && !selectedRunMatches
+                        ? snapshot.source_format === "live_ros2"
+                          ? "A ROS 2 session is active."
+                          : "Another recording is being replayed."
+                        : readiness.status !== "ready"
+                          ? "Replay services are not ready."
+                          : "Ready to replay this recording."}
+                </p>
+                <p>
+                  {capability(selectedDataset, "recordings") === "ready"
+                    ? "Prepared sensor evidence is available."
+                    : selectedRunActive
+                      ? "Live results will resume when services reconnect."
+                      : "No replay results yet for this dataset."}
+                </p>
+              </div>
+            </section>
+          )}
         <div className="replay-followup">
           {(!selectedRunActive || readiness.status !== "ready") &&
             capability(selectedDataset, "recordings") === "ready" && (
@@ -97,18 +100,20 @@ export default function TelemetryView({ state, activeView, setActiveView }) {
               <span>Connection details</span>
               <strong>
                 {
-                  Object.values(readiness.services || {}).filter(
-                    (status) => status === "ready",
+                  Object.keys(SERVICE_LABELS).filter(
+                    (name) => readiness.services?.[name] === "ready",
                   ).length
                 }
-                /5 services ready
+                /{Object.keys(SERVICE_LABELS).length} services ready
               </strong>
             </summary>
             <section className="readiness" aria-label="Stack readiness">
               <p className="connection-summary">
                 {connected ? "API connected" : "Reconnecting to API"}.{" "}
                 {readiness.status === "ready"
-                  ? "Replay services are ready."
+                  ? viewingLive
+                    ? "Monitoring ROS 2 topics."
+                    : "Replay services are ready."
                   : "Start the local replay stack to enable streaming analytics."}
               </p>
               {readiness.status !== "ready" && (
@@ -138,7 +143,7 @@ export default function TelemetryView({ state, activeView, setActiveView }) {
         {selectedRunActive && (
           <div className="analysis-main">
             <div className="monitor-heading">
-              <h2>Monitor</h2>
+              <h2>{viewingLive ? "Live ROS 2" : "Monitor"}</h2>
               <StatusPill
                 status={runStatus === "ready" ? "not started" : runStatus}
               />

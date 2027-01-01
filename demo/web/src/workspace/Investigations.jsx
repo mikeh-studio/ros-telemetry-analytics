@@ -41,6 +41,18 @@ export function CameraCase({ data: { cameras, study }, dataset }) {
     [pos, setPos] = useState(cameras[0].samples[1].index);
   const { rows, samples, maxGap, threshold } = cameras[cam],
     index = Math.min(pos, rows.length - 1);
+  const row = rows[index];
+  const signals = [
+    { name: "Mean intensity", field: 1, limit: 20, digits: 2 },
+    { name: "Sharpness", field: 2, limit: 2, digits: 3 },
+    {
+      name: "Frame interval",
+      field: 3,
+      limit: threshold,
+      digits: 2,
+      unit: " ms",
+    },
+  ];
   const active = samples.findIndex((s) => s.index === index);
   function switchCamera(c) {
     setPos(
@@ -74,68 +86,66 @@ export function CameraCase({ data: { cameras, study }, dataset }) {
           active={active}
         />
         <p className="hint">
-          Select a saved frame or drag across a plot. Other times show the start
-          of each measurement bucket.
+          Times between saved frames mark the start of each measurement bucket.
         </p>
-        <Trace
-          select={setPos}
-          rows={rows}
-          index={index}
-          name="Mean intensity"
-          field={1}
-          limit={20}
-        />
-        <Trace
-          select={setPos}
-          rows={rows}
-          index={index}
-          name="Sharpness"
-          field={2}
-          limit={2}
-          digits={3}
-        />
-        <Trace
-          select={setPos}
-          rows={rows}
-          index={index}
-          name="Frame interval"
-          field={3}
-          limit={threshold}
-          unit=" ms"
-        />
+        {signals.map((signal) => (
+          <Trace
+            key={signal.field}
+            {...signal}
+            select={setPos}
+            rows={rows}
+            index={index}
+          />
+        ))}
       </section>
       <aside>
-        <h2>Inspector</h2>
+        <h2>{active === -1 ? "Measurement bucket" : "Selected frame"}</h2>
         <div className="reading">
           <strong>/cam{cam}/image_raw</strong>
-          <b>{rows[index][0].toFixed(3)} s</b>
+          <b>{row[0].toFixed(3)} s</b>
         </div>
-        <div className="fact">
-          <span>Image intensity</span>
-          <b>{rows[index][1].toFixed(2)}</b>
-        </div>
-        <div className="fact">
-          <span>Sharpness</span>
-          <b>{rows[index][2].toFixed(3)}</b>
-        </div>
-        <div className="fact">
-          <span>Frame interval</span>
-          <b>{rows[index][3].toFixed(2)} ms</b>
-        </div>
-        <h3>What changed?</h3>
-        <p>{study.observation}</p>
-        <div className="fact">
-          <span>Longest frame interval</span>
-          <b>{maxGap.toFixed(2)} ms</b>
-        </div>
-        <div className="fact">
-          <span>Gap threshold</span>
-          <b>{threshold} ms</b>
-        </div>
-        <h3>What the evidence supports</h3>
-        <p>{study.conclusion}</p>
-        <h3>Next check</h3>
-        <p>{study.next_check}</p>
+        <table className="metrics" aria-label="Selected camera measurements">
+          <thead>
+            <tr>
+              <th scope="col">Signal</th>
+              <th scope="col">Value</th>
+              <th scope="col">Threshold</th>
+            </tr>
+          </thead>
+          <tbody>
+            {signals.map(({ name, field, limit, digits, unit = "" }) => (
+              <tr key={field}>
+                <th scope="row">{name}</th>
+                <td>
+                  {row[field].toFixed(digits)}
+                  {unit}
+                </td>
+                <td>
+                  {limit}
+                  {unit}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <h3>Frame delivery</h3>
+        <p>
+          On cam{cam}, the longest interval in the recording was{" "}
+          {maxGap.toFixed(2)} ms. No gap crossed the {threshold} ms threshold.
+        </p>
+        <h3>How to read the warning</h3>
+        <p>
+          These thresholds flag frames for review. A dark or soft image can
+          reflect lighting, motion or a plain surface. The measurements alone
+          cannot establish a camera fault.
+        </p>
+        <details>
+          <summary>Original cam0 finding</summary>
+          <p>{study.observation}</p>
+          <p>{study.conclusion}</p>
+          <p>{study.limits}</p>
+          <p>{study.next_check}</p>
+        </details>
         <Source dataset={dataset} />
       </aside>
     </div>
@@ -271,6 +281,7 @@ export function Localization({ data, dataset }) {
           rows={replay}
           index={i}
           name="Position error"
+          digits={3}
           field={5}
           unit=" m"
           select={seek}
@@ -287,19 +298,14 @@ export function Localization({ data, dataset }) {
         />
       </section>
       <aside>
-        <h2>Inspector</h2>
-        <div className="reading">
-          <strong>Position error</strong>
-          <b>{row[5].toFixed(3)} m</b>
-        </div>
-        <h3>One alert, three failures</h3>
+        <h2>Why the failure was missed</h2>
         <p>
-          The evaluator can match each alert to only one labeled event. The
-          grouped alert overlapped three failures. It matched the first, which
-          began at {overlap[0].start.toFixed(2)} s.
+          One alert covered three failures. The evaluator matched it to the
+          first at {overlap[0].start.toFixed(2)} s. Each alert can count only
+          once.
         </p>
         <EventBands t={t} event={data} />
-        <h3>Jump to the evidence</h3>
+        <h3>Replay events</h3>
         <div className="moments">
           {[
             [alert.start, "Alert begins", "First failure matched"],
@@ -322,11 +328,11 @@ export function Localization({ data, dataset }) {
             </button>
           ))}
         </div>
-        <h3>Why the distinction matters</h3>
+        <h3>How scoring works</h3>
         <p>
-          The detector uses particle spread and estimated pose jumps. Position
-          error comes from ground truth and is used for scoring. A missed event
-          can include samples that raised alerts.
+          Particle spread and changes in estimated pose trigger alerts. The
+          evaluator uses ground truth to measure position error. An alert can be
+          active during a failure that scores as missed.
         </p>
         <Source dataset={dataset} run={data.item} />
       </aside>
