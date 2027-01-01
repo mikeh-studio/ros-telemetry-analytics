@@ -1,3 +1,5 @@
+import MetricHelp from "./MetricHelp";
+import { reading, formatLimit } from "./metrics";
 import { useRef, useLayoutEffect } from "react";
 
 export const nearest = (rows, t) =>
@@ -57,17 +59,10 @@ export function Plot({ paint, label }) {
   return <canvas ref={canvas} role="img" aria-label={label} />;
 }
 
-export function Trace({
-  rows,
-  index,
-  field,
-  name,
-  limit,
-  unit = "",
-  digits = 2,
-  select,
-  event,
-}) {
+export function Trace({ rows, index, metric, select, event }) {
+  const { field, name, limit, digits, unit = "", rule } = metric;
+  const labelLimit = event && field === 5;
+  const value = reading(rows[index][field], limit, digits);
   const current = rows[index],
     last = rows.at(-1)[0],
     first = rows[0][0];
@@ -103,7 +98,7 @@ export function Trace({
           [0, y(limit)],
           [w, y(limit)],
         ],
-        "#bc9b60",
+        labelLimit ? rose : "#bc9b60",
         1,
         [5, 4],
       );
@@ -126,20 +121,19 @@ export function Trace({
     <div className="trace">
       <div className="row">
         <span>
-          {name}{" "}
+          <span className="withHelp">
+            {name}
+            <MetricHelp metric={metric} />
+          </span>{" "}
           <b>
-            {current[field].toFixed(digits)}
+            {value}
             {unit}
           </b>
         </span>
-        {limit ? (
-          <small>
-            Threshold {limit}
-            {unit}
-          </small>
-        ) : (
-          <small>Evaluation only</small>
-        )}
+        <small className={labelLimit ? "labelLimit" : ""}>
+          {rule} {event ? formatLimit(limit) : limit}
+          {unit}
+        </small>
       </div>
       <div className="graph">
         <Plot
@@ -154,12 +148,7 @@ export function Trace({
             max={rows.length - 1}
             step="1"
             value={index}
-            aria-valuetext={
-              current[0].toFixed(3) +
-              " seconds, " +
-              current[field].toFixed(digits) +
-              unit
-            }
+            aria-valuetext={current[0].toFixed(3) + " seconds, " + value + unit}
             onChange={(e) => select(+e.target.value)}
           />
         )}
