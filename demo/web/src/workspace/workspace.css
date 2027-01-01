@@ -88,7 +88,7 @@
 .workspace select:focus-visible,
 .workspace input:focus-visible,
 .workspace summary:focus-visible {
-  outline: 2px solid #f0f0f5;
+  outline: 2px solid var(--white);
   outline-offset: 1px;
 }
 .workspace main:focus {
@@ -99,7 +99,6 @@
   --head: 56px;
   --panel: var(--surface);
   --dim: var(--muted);
-  --aqua: var(--accent);
   --gold: #f3c064;
   --rose: #ff8c93;
   font: 14px/1.5 var(--font-body);
@@ -158,7 +157,7 @@
 }
 .workspace .crumb span,
 .workspace .crumb a:hover {
-  color: #f0f0f5;
+  color: var(--white);
 }
 .workspace .find {
   position: absolute;
@@ -244,7 +243,7 @@
   background: var(--hover);
 }
 .workspace nav [aria-current] {
-  color: var(--aqua);
+  color: var(--accent);
   background: var(--selected);
   font-weight: 600;
 }
@@ -350,11 +349,11 @@
   align-items: start;
 }
 .workspace .recommendation > svg {
-  color: var(--aqua);
+  color: var(--accent);
   margin-top: 3px;
 }
 .workspace a.recommendation:hover {
-  border-color: var(--aqua);
+  border-color: var(--accent);
 }
 .workspace .caseText strong {
   display: block;
@@ -463,7 +462,7 @@
 .workspace .player select,
 .workspace .switch button,
 .workspace .empty button {
-  border: 1px solid #525e68;
+  border: 1px solid var(--control-border);
   border-radius: var(--panel-radius);
   background: var(--control);
   padding: 0 10px;
@@ -478,7 +477,7 @@
   outline: none;
   background: transparent;
   flex: 1;
-  color: #f0f0f5;
+  color: var(--white);
 }
 .workspace .filter:focus-within,
 .workspace .dropdown:focus-within {
@@ -546,7 +545,7 @@
   color: var(--accent);
 }
 .workspace .name {
-  color: #f0f0f5;
+  color: var(--white);
   font-weight: 500;
   line-height: 1.32;
 }
@@ -559,7 +558,7 @@
   width: 38px;
   height: 38px;
   justify-self: center;
-  color: #99a5b0;
+  color: var(--quiet);
   position: relative;
   z-index: 2;
   border-radius: 4px;
@@ -594,7 +593,7 @@
   color: inherit;
   border-radius: var(--panel-radius);
   background: var(--panel);
-  border: 1px solid #525e68;
+  border: 1px solid var(--control-border);
   max-height: 82dvh;
 }
 .workspace dialog::backdrop,
@@ -652,7 +651,7 @@
 }
 .workspace .full-analysis {
   white-space: nowrap;
-  background: var(--aqua);
+  background: var(--accent);
   border-radius: 4px;
   color: var(--control);
   font-size: 13px;
@@ -661,7 +660,7 @@
   padding: 0 14px;
 }
 .workspace .full-analysis:hover {
-  background: #a4e5df;
+  background: #d8d8d8;
 }
 .workspace .investigate {
   display: grid;
@@ -692,7 +691,7 @@
 }
 .workspace .reading {
   margin: 12px 0;
-  color: var(--aqua);
+  color: var(--accent);
   gap: 5px;
   font: 500 13px var(--mono);
   flex-wrap: wrap;
@@ -727,7 +726,7 @@
   color: var(--gold);
 }
 .workspace aside summary {
-  color: var(--aqua);
+  color: var(--accent);
   padding-block: 5px;
   font-size: 13px;
 }
@@ -750,8 +749,8 @@
 }
 .workspace .switch [aria-pressed="true"] {
   background: var(--selected);
-  color: var(--aqua);
-  border-color: var(--aqua);
+  color: var(--accent);
+  border-color: var(--accent);
 }
 .workspace .frames {
   display: grid;
@@ -788,11 +787,10 @@
   border-top: 1px solid var(--rule);
 }
 .workspace .frames button[aria-pressed="true"] {
-  border-color: var(--aqua);
-  box-shadow: 0 0 0 1px var(--aqua);
+  border-color: var(--accent);
 }
 .workspace .frames button[aria-pressed="true"] span {
-  color: var(--aqua);
+  color: var(--accent);
   background: var(--selected);
   font-weight: 600;
 }
@@ -852,7 +850,7 @@
   font-size: 13px;
 }
 .workspace .trace b {
-  color: var(--aqua);
+  color: var(--signal-value);
   font: 13px var(--mono);
   margin-left: 5px;
 }
@@ -916,7 +914,7 @@
   font-size: 13px;
 }
 .workspace .player .play {
-  background: var(--aqua);
+  background: var(--accent);
   color: var(--control);
 }
 .workspace .player b {
@@ -930,7 +928,7 @@
   min-height: 25px;
 }
 .workspace input {
-  accent-color: var(--aqua);
+  accent-color: var(--accent);
 }
 .workspace .status {
   font-size: 13px;

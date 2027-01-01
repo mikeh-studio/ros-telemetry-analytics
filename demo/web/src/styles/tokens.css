@@ -1,5 +1,6 @@
 /* Shared theme tokens. Keep component layout in workbench.css or feature styles. */
 :root {
+  --bg: #080808;
   --white: #f0f0fa;
   --muted: #8a8a92;
   --line: rgba(240, 240, 250, 0.24);
@@ -15,20 +16,21 @@
 }
 .workspace,
 .workbench-theme {
-  --bg: #0b0e11;
-  --accent: #76d6ce;
-  --hover: #1d252b;
-  --selected: #193537;
-  --rule: #30373e;
-  --quiet: #a0abb7;
+  --accent: #eeeeee;
+  --control-border: #737373;
+  --signal-value: #76d6ce;
+  --hover: #1e1e1e;
+  --selected: #2b2b2b;
+  --rule: #383838;
+  --quiet: #aaaaaa;
   --mono: "IBM Plex Mono", monospace;
   --font-body: Arial, Helvetica, sans-serif;
   --font-heading: "Barlow Condensed", sans-serif;
-  --surface: #13171b;
-  --control: #0e1216;
+  --surface: #151515;
+  --control: #101010;
   --chip: var(--hover);
   --border: var(--rule);
-  --muted: #b0bac4;
-  --white: #f0f0f5;
+  --muted: #b9b9b9;
+  --white: #f2f2f2;
   --panel-radius: 4px;
 }
