@@ -32,7 +32,7 @@ import {
   FolderSimple,
   Pulse,
 } from "@phosphor-icons/react";
-import { CameraCase, Localization } from "./Investigations";
+import { CameraCase, GuideSummary, Localization } from "./Investigations";
 import { MapView, Spark } from "./Plots";
 import { useRecommendations } from "./evidence";
 import { saved, remember } from "../workbenchConfig";
@@ -808,7 +808,8 @@ export default function Workspace({
                 <div>
                   <h1>{feature.name}</h1>
                   <p>
-                    {feature.dataset.name} · {feature.question}
+                    {feature.dataset.name} ·{" "}
+                    <GuideSummary data={feature.data} />
                   </p>
                 </div>
                 <button

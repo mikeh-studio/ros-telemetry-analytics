@@ -8,6 +8,56 @@ export const nearest = (rows, t) =>
       Math.abs(p[0] - t) < Math.abs(rows[best][0] - t) ? i : best,
     0,
   );
+// Plot and scrub on the same clock, including when timestamps repeat.
+// Snap within two pixels so a single-sample event can be selected by touch.
+export function timeIndex(rows, time, width, event) {
+  if (time <= rows[0][0]) return 0;
+  if (time >= rows.at(-1)[0]) return rows.length - 1;
+  if (event && width > 0) {
+    const marks = [
+      event.first,
+      event.focus,
+      event.peak,
+      event.third,
+      event.lastAlert,
+    ];
+    const distance = (i) => Math.abs(rows[i][0] - time);
+    const mark = marks.reduce((a, b) => (distance(a) <= distance(b) ? a : b));
+    if (distance(mark) * width <= 2 * (rows.at(-1)[0] - rows[0][0]))
+      return mark;
+  }
+  return nearest(rows, time);
+}
+
+export function TimeRange({ rows, index, select, event, ...props }) {
+  return (
+    <input
+      {...props}
+      type="range"
+      min={rows[0][0]}
+      max={rows.at(-1)[0]}
+      step="any"
+      value={rows[index][0]}
+      onChange={(e) => {
+        const input = e.currentTarget;
+        select(timeIndex(rows, input.valueAsNumber, input.clientWidth, event));
+      }}
+      onKeyDown={(e) => {
+        // Move by sample even if two samples share their elapsed time.
+        const step = {
+          ArrowLeft: -1,
+          ArrowDown: -1,
+          ArrowRight: 1,
+          ArrowUp: 1,
+        }[e.key];
+        if (!step) return;
+        e.preventDefault();
+        select(Math.max(0, Math.min(index + step, rows.length - 1)));
+      }}
+    />
+  );
+}
+
 const amber = "#f3c064",
   cyan = "#63c4bd",
   rose = "#ff8c93",
@@ -123,7 +173,7 @@ export function Trace({ rows, index, metric, select, event }) {
         <span>
           <span className="withHelp">
             {name}
-            <MetricHelp metric={metric} />
+            <MetricHelp metric={metric} value={value + unit} />
           </span>{" "}
           <b>
             {value}
@@ -141,15 +191,13 @@ export function Trace({ rows, index, metric, select, event }) {
           paint={paint}
         />
         {select && (
-          <input
-            type="range"
+          <TimeRange
+            rows={rows}
+            index={index}
+            select={select}
+            event={event}
             aria-label={name + " time"}
-            min={0}
-            max={rows.length - 1}
-            step="1"
-            value={index}
             aria-valuetext={current[0].toFixed(3) + " seconds, " + value + unit}
-            onChange={(e) => select(+e.target.value)}
           />
         )}
       </div>
@@ -263,7 +311,7 @@ export function EventBands({ t, event }) {
   const { alerts, labels, replay } = event;
   const first = replay[0][0],
     last = replay.at(-1)[0];
-  const paint = ({ ctx, w, line }) => {
+  const paint = ({ ctx, w, line, dot }) => {
     const x = (time) => 65 + ((w - 72) * (time - first)) / (last - first);
     ctx.font = "11px monospace";
     for (const [j, label] of ["Alerts", "Failures"].entries()) {
@@ -279,13 +327,15 @@ export function EventBands({ t, event }) {
     const visible = (e) => e.end >= first && e.start <= last;
     for (const a of alerts.filter(visible))
       block(Math.max(first, a.start), Math.min(last, a.end), 7, amber);
-    for (const a of labels.filter(visible))
+    for (const a of labels.filter(visible)) {
+      if (a.start === a.end) continue;
       block(
         Math.max(first, a.start),
         Math.min(last, a.end),
         31,
         a.detected ? cyan : rose,
       );
+    }
     line(
       [
         [x(t), 1],
@@ -294,6 +344,9 @@ export function EventBands({ t, event }) {
       white,
       1.6,
     );
+    for (const a of labels.filter(visible)) {
+      if (a.start === a.end) dot(x(a.start), 37, a.detected ? cyan : rose, 4.5);
+    }
     ctx.fillStyle = "#c9c9d0";
     ctx.fillText(first.toFixed(2) + " s", 65, 62);
     ctx.textAlign = "right";

@@ -51,17 +51,16 @@ test("guided investigations open the same evidence in the full tools", async ({
   await expect(
     measurements.locator("tbody tr").first().locator("td").first(),
   ).toHaveText(await page.locator(".trace b").first().innerText());
+  await expect(page.locator(".titlebar")).toContainText(
+    "51.73 ms, below the 75 ms limit",
+  );
   const tip = page.getByRole("tooltip");
   const explain = (name) =>
     page.getByRole("button", { name: "Explain " + name, exact: true });
-  await explain("Frame interval").first().hover();
-  await expect(tip).toContainText("Configurable heuristic");
+  await expect(measurements.getByRole("button")).toHaveCount(0);
+  await explain("Frame interval").hover();
+  await expect(tip).toContainText("Workbench setting");
   await expect(tip).toContainText("1.5 times");
-  const frameHelp = await tip.innerText();
-  await measurements
-    .getByRole("button", { name: "Explain Frame interval" })
-    .click();
-  await expect(tip).toHaveText(frameHelp, { useInnerText: true });
   await page.keyboard.press("Escape");
   await expect(tip).toBeHidden();
   await expect(page.getByText(/The sampled cam0 image/)).toBeHidden();
@@ -84,16 +83,14 @@ test("guided investigations open the same evidence in the full tools", async ({
   const time = page.getByRole("slider", { name: "Replay time" });
   await expect(time).toBeVisible();
   await expect(time).toHaveAttribute("aria-valuetext", "33.050 seconds");
-  await expect(page.locator(".status")).toContainText(
-    "Position error at or above limit",
-  );
-  await page
-    .getByRole("button", { name: /Previous sample.*Alert active/ })
-    .click();
+  await expect(page.locator(".status")).toContainText("Position ≥ 0.400 m");
+  await page.getByRole("button", { name: /Before second failure/ }).click();
   await expect(page.locator(".status")).toContainText("Nominal");
-  await expect(page.locator(".status")).toContainText("Spread above limit");
+  await expect(page.locator(".status")).toContainText("Spread > 0.400 m");
   await page.getByRole("button", { name: /Peak position error/ }).click();
   await expect(time).toHaveAttribute("aria-valuetext", "34.550 seconds");
+  await page.getByLabel("Previous sample", { exact: true }).click();
+  await expect(time).toHaveAttribute("aria-valuetext", "34.533 seconds");
   const initial = await time.inputValue();
   await page.getByLabel("Next sample", { exact: true }).click();
   await expect(time).not.toHaveValue(initial);
@@ -101,14 +98,16 @@ test("guided investigations open the same evidence in the full tools", async ({
   await expect(time).toHaveAttribute("aria-valuetext", /33\.05/);
   await page.keyboard.press("Tab");
   await explain("Position error").focus();
-  await expect(tip).toContainText("Dataset-defined");
+  await expect(tip).toContainText("TUHH rule");
   await page.keyboard.press("Escape");
   await explain("Particle spread").click();
-  await expect(tip).toContainText("Experiment-evaluated");
+  await expect(tip).toContainText("Tested in 21 runs");
   await expect(tip).toContainText("47%");
   await explain("Detector").click();
+  await expect(tip).toContainText("0.424 m");
   await expect(tip).toContainText("0.130 m");
-  await expect(tip).toContainText("Configurable heuristic");
+  await expect(tip).not.toContainText("47%");
+  await expect(tip).toContainText("Workbench setting");
   await page.getByRole("button", { name: "Play replay" }).click();
   await expect(tip).toBeHidden();
   await page.getByRole("button", { name: "Pause replay" }).click();
@@ -132,6 +131,39 @@ test("guided investigations open the same evidence in the full tools", async ({
       ),
     ).toBe(true);
   }
+  await page.setViewportSize({ width: 320, height: 690 });
+  const position = page.getByLabel("Position error time");
+  await page.getByRole("button", { name: /Before second failure/ }).click();
+  await expect(time).toHaveAttribute("aria-valuetext", "33.033 seconds");
+  const chartTop = () =>
+    position.evaluate((el) => el.getBoundingClientRect().top + window.scrollY);
+  const before = await chartTop();
+  await page.getByRole("button", { name: /Second failure starts/ }).click();
+  await expect(time).toHaveAttribute("aria-valuetext", "33.050 seconds");
+  expect(await chartTop()).toBe(before);
+  await page.getByLabel("Restart replay").click();
+  await position.scrollIntoViewIfNeeded();
+  const rect = await position.boundingBox();
+  const [start, end] = await position.evaluate((el) => [
+    Number(el.min),
+    Number(el.max),
+  ]);
+  await page.mouse.click(
+    rect.x + 4 + ((rect.width - 8) * (32.45 - start)) / (end - start),
+    rect.y + rect.height / 2,
+  );
+  await expect(time).toHaveAttribute("aria-valuetext", "32.450 seconds");
+  await expect(page.locator(".status")).toContainText("Failure");
+  await position.press("ArrowLeft");
+  const previous = await position.getAttribute("aria-valuetext");
+  await position.press("ArrowLeft");
+  await expect(time).toHaveAttribute("aria-valuetext", "32.433 seconds");
+  await expect(position).not.toHaveAttribute("aria-valuetext", previous);
+  await page.goto("/?view=camera");
+  await measurements
+    .getByRole("button", { name: "Explain Frame interval" })
+    .click();
+  await expect(tip).toContainText("1.5 times");
   expect(errors).toEqual([]);
   expect(writes).toEqual([]);
 });

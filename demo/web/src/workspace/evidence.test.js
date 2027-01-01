@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { timeIndex } from "./Plots";
 import {
   cameraMetrics,
   imageFinding,
@@ -148,6 +149,8 @@ it("keeps the actual onset, previous sample and peak distinct on repeated timest
 it("keeps the TUHH label limits separate from the saved alert settings", () => {
   const baseline = localizationMetrics(thresholds);
   expect(baseline.spread.rules[0]).toContain("study");
+  expect(baseline.spread.rules[0][2]).toContain("47%");
+  expect(JSON.stringify(baseline.detector)).not.toContain("47%");
   expect(baseline.detector.rules[1]).toContain("setting");
   const changed = localizationMetrics({
     ...thresholds,
@@ -169,7 +172,9 @@ it("preserves threshold direction when rounding would hide a crossing", () => {
   expect(reading(0.4001, 0.4)).toBe("0.40010");
   expect(reading(0.4, 0.4)).toBe("0.400");
   expect(imageFinding([0, 20, 2])).toMatch(/within/);
-  expect(imageFinding([0, 19.9999, 1.9999])).toMatch(/dark and has little/);
+  expect(imageFinding([0, 19.9999, 1.9999])).toMatch(
+    /Brightness and edge detail are low/,
+  );
 });
 
 it("explains frame gaps from each camera’s own timing settings", () => {
@@ -177,4 +182,31 @@ it("explains frame gaps from each camera’s own timing settings", () => {
   expect(interval.limit).toBe(80);
   expect(interval.rules[0][2]).toContain("40 ms");
   expect(interval.rules[0][2]).toContain("2 times");
+});
+
+it("selects by elapsed time with irregular and duplicate timestamps", () => {
+  const rows = [[0], [0.1], [0.1], [0.16], [0.17], [1]];
+  expect(timeIndex(rows, 0.169, 300)).toBe(4);
+  expect(timeIndex(rows, 0.1, 300)).toBe(1);
+  expect(timeIndex(rows, 0, 300)).toBe(0);
+  expect(timeIndex(rows, 1, 300)).toBe(5);
+});
+
+it("snaps to the exact event sample within two pixels of a marked time", () => {
+  const rows = [
+    [0],
+    [0.1],
+    [0.1],
+    [0.105],
+    [0.11],
+    [0.25],
+    [0.5],
+    [0.75],
+    [0.8],
+    [1],
+  ];
+  const event = { first: 2, focus: 5, peak: 6, third: 7, lastAlert: 8 };
+  expect(timeIndex(rows, 0.105, 300, event)).toBe(2);
+  expect(timeIndex(rows, 0.11, 300, event)).toBe(4);
+  expect(timeIndex(rows, 0.105, 800, event)).toBe(3);
 });
