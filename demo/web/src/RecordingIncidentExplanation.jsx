@@ -42,7 +42,13 @@ export default function RecordingIncidentExplanation({
 
   useEffect(() => {
     setCopyStatus("");
-  }, [datasetId, analysisId, incident?.incident_id, incident?.start_s, incident?.end_s]);
+  }, [
+    datasetId,
+    analysisId,
+    incident?.incident_id,
+    incident?.start_s,
+    incident?.end_s,
+  ]);
 
   useEffect(() => {
     setClipError("");
@@ -170,9 +176,8 @@ export default function RecordingIncidentExplanation({
       className="recording-incident-explanation"
       aria-label="Incident explanation"
     >
-      <p className="eyebrow">SELECTED INCIDENT</p>
       <h3>{incident.title}</h3>
-      <p>
+      <p className="incident-time">
         {incident.start_s.toFixed(3)}–{incident.end_s.toFixed(3)} s ·{" "}
         {explanationStatusLabel(incident.explanation_status)}
       </p>

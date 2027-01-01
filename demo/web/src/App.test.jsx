@@ -385,10 +385,10 @@ describe("ROS Workbench", () => {
     expect(screen.getByText("Live ROS 2")).toBeInTheDocument();
     expect(screen.getByText("robot-live-1")).toBeInTheDocument();
     expect(screen.getByText("/scan")).toBeInTheDocument();
-    for (const name of ["Start replay", "Pause", "Resume", "Restart"]) {
-      const action = screen.queryByRole("button", { name });
-      if (action) expect(action).toBeDisabled();
-    }
+    expect(
+      screen.queryByRole("region", { name: "Replay controls" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/Replay running/)).not.toBeInTheDocument();
     act(() =>
       FakeEventSource.instances.at(-1).emit("completion_failed", {
         run_id: "older-run",
@@ -857,9 +857,7 @@ describe("ROS Workbench", () => {
     });
     const panel = container.querySelector(".telemetry-pipeline");
     expect(panel).not.toHaveAttribute("open");
-    expect(
-      within(panel).getByText("Checking connection"),
-    ).toBeInTheDocument();
+    expect(within(panel).getByText("Checking connection")).toBeInTheDocument();
     expect(
       within(
         screen.getByRole("region", { name: "Operations status" }),
@@ -1647,7 +1645,11 @@ describe("ROS Workbench", () => {
           json: async () => ({ status: "idle" }),
         });
       }
-      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        json: async () => ({}),
+      });
     });
 
     render(<App />);
@@ -1745,7 +1747,11 @@ describe("ROS Workbench", () => {
           json: async () => ({ status: "idle" }),
         });
       }
-      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        json: async () => ({}),
+      });
     });
 
     render(<App />);
@@ -1760,7 +1766,9 @@ describe("ROS Workbench", () => {
     // Selecting a localization dataset while on Recording auto-switches to Localization
     fireEvent.click(screen.getByLabelText("Dataset"));
     fireEvent.click(
-      screen.getByRole("option", { name: /TUHH · Saved localization evaluation/ }),
+      screen.getByRole("option", {
+        name: /TUHH · Saved localization evaluation/,
+      }),
     );
     await waitFor(() =>
       expect(screen.getByRole("tab", { name: "Localization" })).toHaveAttribute(
@@ -1855,7 +1863,11 @@ describe("ROS Workbench", () => {
           }),
         });
       }
-      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        json: async () => ({}),
+      });
     });
 
     render(<App />);
@@ -1911,7 +1923,10 @@ describe("ROS Workbench", () => {
 
   it("resolves same-origin API URL when served directly by FastAPI", () => {
     expect(
-      resolveApiUrl({ VITE_API_URL: "https://api.example.com" }, { port: "8000" }),
+      resolveApiUrl(
+        { VITE_API_URL: "https://api.example.com" },
+        { port: "8000" },
+      ),
     ).toBe("https://api.example.com");
     expect(resolveApiUrl({ MODE: "test" }, { port: "8000" })).toBe(
       "http://localhost:8000",
@@ -2014,7 +2029,11 @@ describe("ROS Workbench", () => {
           }),
         });
       }
-      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        json: async () => ({}),
+      });
     });
 
     const { container } = render(<App />);
@@ -2149,7 +2168,11 @@ describe("ROS Workbench", () => {
           }),
         });
       }
-      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        json: async () => ({}),
+      });
     });
 
     render(<App />);
@@ -2220,7 +2243,11 @@ describe("ROS Workbench", () => {
           }),
         });
       }
-      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        json: async () => ({}),
+      });
     });
 
     render(<App />);
@@ -2301,13 +2328,15 @@ describe("ROS Workbench", () => {
           }),
         });
       }
-      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        json: async () => ({}),
+      });
     });
 
     render(<App />);
-    await waitFor(() =>
-      expect(screen.getByText("Offline mode")).toBeVisible(),
-    );
+    await waitFor(() => expect(screen.getByText("Offline mode")).toBeVisible());
 
     await act(async () => {
       resolveDatasets({

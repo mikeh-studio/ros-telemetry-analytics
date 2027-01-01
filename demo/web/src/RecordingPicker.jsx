@@ -62,7 +62,6 @@ export default function RecordingPicker({ datasets, selected, onSelect }) {
   }
   return (
     <div className="recording-menu" ref={root}>
-      <span className="recording-label">Recording</span>
       <button
         ref={trigger}
         type="button"

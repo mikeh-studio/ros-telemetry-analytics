@@ -154,7 +154,12 @@ export function Trace({
             max={rows.length - 1}
             step="1"
             value={index}
-            aria-valuetext={current[0].toFixed(3) + " seconds"}
+            aria-valuetext={
+              current[0].toFixed(3) +
+              " seconds, " +
+              current[field].toFixed(digits) +
+              unit
+            }
             onChange={(e) => select(+e.target.value)}
           />
         )}
@@ -320,8 +325,10 @@ export function Spark({ rows, field, index, color }) {
     const values = rows.map((r) => r[field]),
       max = Math.max(...values),
       min = Math.min(...values);
+    const first = rows[0][0],
+      span = rows.at(-1)[0] - first;
     const pts = values.map((v, i) => [
-      (i * (w - 2)) / (values.length - 1) + 1,
+      ((rows[i][0] - first) * (w - 2)) / span + 1,
       h - 5 - ((h - 10) * (v - min)) / (max - min || 1),
     ]);
     const [x, y] = pts[index];
@@ -345,7 +352,12 @@ export function Spark({ rows, field, index, color }) {
   };
   return (
     <Plot
-      label={field === 1 ? "Camera brightness" : "Position error"}
+      label={
+        (field === 1 ? "Mean intensity" : "Position error") +
+        " at " +
+        rows[index][0].toFixed(3) +
+        " seconds"
+      }
       paint={paint}
     />
   );

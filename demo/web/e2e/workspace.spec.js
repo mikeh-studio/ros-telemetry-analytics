@@ -41,6 +41,22 @@ test("guided investigations open the same evidence in the full tools", async ({
   await page.getByRole("button", { name: "cam1", exact: true }).click();
   await expect(page.locator(".reading")).toContainText("/cam1/image_raw");
   await page.locator(".frames button").last().click();
+  const selected = page.locator(".frames button[aria-pressed=true] span");
+  await expect(page.locator(".reading")).toContainText(
+    await selected.innerText(),
+  );
+  const measurements = page.getByRole("table", {
+    name: "Selected camera measurements",
+  });
+  await expect(
+    measurements.locator("tbody tr").first().locator("td").first(),
+  ).toHaveText(await page.locator(".trace b").first().innerText());
+  await expect(page.getByText(/The sampled cam0 image/)).toBeHidden();
+  await page.getByLabel("Mean intensity time").press("ArrowLeft");
+  await expect(
+    page.getByRole("heading", { name: "Measurement bucket" }),
+  ).toBeVisible();
+  await expect(selected).toHaveCount(0);
   await page.getByRole("button", { name: "Open full recording" }).click();
   await expect(page.getByLabel("Reviewed examples")).toHaveValue(
     "image-usefulness",
@@ -128,6 +144,35 @@ test("Back and Forward restore the dataset for each analysis", async ({
   ).toBeVisible();
 });
 
+test("loading both investigations keeps the mobile catalog in place", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.WORKBENCH_PUBLIC_E2E,
+    "Requires the prepared public demo",
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  let release;
+  const waiting = new Promise((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    /api\/(investigations\/tum_vi_room4_512|localization\/evaluation)/,
+    async (route) => {
+      await waiting;
+      await route.continue();
+    },
+  );
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  const catalog = page.locator(".catalog");
+  await expect(page.locator(".skeleton")).toHaveCount(2);
+  await page.evaluate(() => document.fonts.ready);
+  const before = await catalog.boundingBox();
+  release();
+  await expect(page.locator("a.recommendation")).toHaveCount(2);
+  expect((await catalog.boundingBox()).y).toBeCloseTo(before.y, 0);
+});
+
 test.describe("Workspace controls", () => {
   test.beforeEach(async ({ page }) => {
     // Exercise the controls in CI without requiring any recording bundles.
@@ -185,6 +230,21 @@ test.describe("Workspace controls", () => {
     await expect(toggle).toBeFocused();
   });
 
+  test("Help keeps keyboard focus and restores it on Escape", async ({
+    page,
+  }) => {
+    const help = page.getByRole("button", { name: "Workspace help" });
+    await help.press("Enter");
+    const modal = page.getByRole("dialog", { name: "About this workspace" });
+    await expect(modal).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(
+      modal.getByRole("button", { name: "Close dialog" }),
+    ).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(help).toBeFocused();
+  });
+
   test("the search shortcut accepts typing immediately from Help", async ({
     page,
   }) => {
@@ -200,4 +260,45 @@ test.describe("Workspace controls", () => {
       page.getByRole("dialog").getByRole("button", { name: "Field run 16" }),
     ).toBeVisible();
   });
+});
+
+test("phone event picker and keyboard cursor follow the selected evidence", async ({
+  page,
+}) => {
+  test.skip(
+    !process.env.WORKBENCH_PUBLIC_E2E,
+    "Requires the prepared public demo",
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  await page
+    .getByRole("link", { name: "Open Missed localization failure" })
+    .click();
+  await page.getByRole("button", { name: "All localization events" }).click();
+  const picker = page.getByRole("combobox", { name: "Jump to event" });
+  const heading = page.locator(".investigation-case-title");
+  await expect(heading).toContainText(/Missed.*33.05/);
+  const initial = await picker.inputValue();
+  await picker.selectOption({ index: 0 });
+  await expect(heading).not.toContainText(/Missed.*33.05/);
+  await picker.selectOption(initial);
+  await expect(heading).toContainText(/Missed.*33.05/);
+  await page.getByRole("button", { name: "Workspace home" }).click();
+  await page
+    .getByRole("button", { name: "TUM VI · Room 4", exact: true })
+    .click();
+  const plot = page.locator(".recording-plot").first();
+  const value = plot.locator(".signal-reading");
+  await expect(value).toBeVisible();
+  const cursor = page.getByRole("slider", { name: "Recorded time cursor" });
+  await cursor.press("Home");
+  const time = await cursor.getAttribute("aria-valuetext");
+  await cursor.press("ArrowRight");
+  await expect(cursor).not.toHaveAttribute("aria-valuetext", time);
+  const svg = plot.locator("svg");
+  await expect
+    .poll(() =>
+      svg.evaluate((el) => Math.abs(el.clientWidth - el.viewBox.baseVal.width)),
+    )
+    .toBeLessThan(1);
 });

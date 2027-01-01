@@ -258,20 +258,28 @@ export default function App() {
         onRefresh={() => refreshEvidenceCatalog()}
       />
 
-      {datasetLocked && (
+      {datasetLocked && (!state.viewingLive || activeView !== "health") && (
         <aside className="active-run-banner" role="status">
-          Replay {snapshot.run?.payload?.status} on{" "}
-          {snapshot.dataset_name || snapshot.dataset_id}.
+          {snapshot.source_format === "live_ros2"
+            ? `ROS 2 session on ${snapshot.dataset_name || snapshot.dataset_id}.`
+            : `Replay ${snapshot.run?.payload?.status} on ${snapshot.dataset_name || snapshot.dataset_id}.`}
           {!selectedRunMatches && (
             <>
-              <span> Finish this replay before starting another.</span>
+              <span>
+                {" "}
+                {snapshot.source_format === "live_ros2"
+                  ? "Disconnect the live session before starting a replay."
+                  : "Finish this replay before starting another."}
+              </span>
               <button
                 onClick={() => {
                   chooseDataset(snapshot.dataset_id);
                   handleTabSelect("health");
                 }}
               >
-                Return to active replay
+                {snapshot.source_format === "live_ros2"
+                  ? "Return to live session"
+                  : "Return to active replay"}
               </button>
             </>
           )}

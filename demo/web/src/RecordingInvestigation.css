@@ -48,19 +48,21 @@
 .recording-summary {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
-  margin: 16px 0;
+  gap: 4px 20px;
+  font: 13px/1.5 var(--mono);
+  color: var(--muted);
 }
-.recording-summary span {
-  background: var(--chip, #1b1b1b);
-  border: 1px solid var(--border, #3d3d40);
-  padding: 6px 12px;
-  border-radius: var(--panel-radius, 4px);
-  font-size: 13px;
+.recording-summary .recording-error {
+  color: var(--red);
+}
+.recording-plot .signal-reading {
+  color: var(--accent);
+  margin-left: 12px;
+  font: 500 13px var(--mono);
+  white-space: nowrap;
 }
 .recording-case {
   padding: 16px 24px;
-  border-left: 3px solid var(--white, #f0f0f5);
   background: var(--surface, #111111);
 }
 .recording-window {
@@ -140,7 +142,7 @@
   touch-action: pan-y;
 }
 .recording-plot text {
-  font-size: 10px;
+  font-size: 11px;
   fill: var(--muted, #b5b5bd);
 }
 .recording-previews {
@@ -210,7 +212,6 @@
 .recording-error {
   background: var(--surface, #111111);
   border: 1px solid var(--border, #3d3d40);
-  border-left: 3px solid var(--red, #ec625f);
   border-radius: var(--panel-radius, 4px);
   padding: 16px;
 }
@@ -252,7 +253,7 @@
 .recording-incident-list,
 .recording-incident-explanation {
   margin: 2rem 0;
-  padding: clamp(20px, 3vw, 28px);
+  padding: clamp(14px, 1.8vw, 24px);
   border: 1px solid var(--border, #3d3d40);
   border-radius: var(--panel-radius, 4px);
   background: var(--surface, #111111);
@@ -305,7 +306,7 @@
   padding-top: 4px;
 }
 .recording-incident-pagination {
-  margin-top: 24px;
+  margin-top: 12px;
 }
 .recording-incident-options button.is-selected {
   border-color: var(--white, #f0f0f5);
@@ -323,13 +324,13 @@
   margin: 20px 0 10px;
 }
 .recording-incident-explanation > h3 {
-  margin: 6px 0 10px;
+  margin: 0 0 4px;
 }
 .recording-incident-explanation p + p {
   margin-top: 12px;
 }
 .recording-incident-explanation p + .recording-evidence-link {
-  margin-top: 12px;
+  margin-top: 6px;
 }
 .recording-incident-explanation > div + div {
   margin-top: 20px;
@@ -371,7 +372,6 @@
 }
 .recording-evidence-focus {
   border: 1px solid var(--border, #3d3d40);
-  border-left: 3px solid var(--white, #f0f0f5);
   border-radius: var(--panel-radius, 4px);
   background: var(--surface, #111111);
   padding: 12px 16px;
@@ -410,12 +410,10 @@
   margin: 1.25rem 0;
   padding: 20px 24px;
   border: 1px solid var(--border, #3d3d40);
-  border-left: 3px solid #909097;
   border-radius: var(--panel-radius, 4px);
   background: var(--surface, #111111);
 }
 .recording-stale {
-  border-left-color: var(--amber, #d3a94c);
 }
 .recording-callout-copy {
   flex: 1 1 320px;
@@ -445,42 +443,37 @@
 }
 .recording-triage-split .recording-incident-list {
   position: sticky;
-  top: 16px;
-  padding: 20px;
+  top: 14px;
+  padding: 16px;
+  min-width: 0;
 }
 .recording-triage-split .recording-incident-options {
-  grid-template-columns: 1fr;
-  max-height: 520px;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  max-height: clamp(220px, 100dvh - 260px, 620px);
+  gap: 0;
+  padding: 0;
 }
 .recording-triage-split .recording-incident-options button {
-  padding: 14px 16px;
-  gap: 8px;
+  padding: 12px;
+  gap: 5px;
 }
 .recording-triage-split .recording-incident-list > p {
-  margin: 10px 0 14px;
-  font-size: 13px;
-  color: var(--muted, #b5b5bd);
+  margin: 8px 0 14px;
+  font: 13px/1.5 var(--font-body);
+  color: var(--muted);
 }
 .recording-incident-card-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
-  font-size: 12px;
-  color: var(--muted, #b5b5bd);
+  font: 12px var(--mono);
+  color: var(--muted);
 }
 .recording-incident-warnings {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: var(--panel-radius, 4px);
-  border: 1px solid var(--border, #3d3d40);
-  background: var(--chip, #1b1b1b);
-  color: var(--white, #f0f0f5);
-  font-size: 11px;
-  font-family: "IBM Plex Mono", monospace;
+  font: 12px var(--font-body);
+  color: var(--muted);
   white-space: nowrap;
 }
 .recording-incident-topics {
@@ -530,7 +523,6 @@
   margin: 10px 0 0;
   padding: 10px 14px;
   border: 1px solid var(--border, #3d3d40);
-  border-left: 3px solid var(--amber, #d3a94c);
   background: var(--control, #0b0b0b);
   color: var(--white, #f0f0f5);
   font-size: 13px;
@@ -676,7 +668,9 @@
   flex-direction: column;
   cursor: pointer;
   margin: 0;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
 }
 .recording-preview:hover,
 .recording-preview:focus-visible {
@@ -747,7 +741,7 @@
   }
   .recording-triage-split .recording-incident-options {
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-    max-height: 360px;
+    max-height: 230px;
   }
 }
 @media (max-width: 700px) {

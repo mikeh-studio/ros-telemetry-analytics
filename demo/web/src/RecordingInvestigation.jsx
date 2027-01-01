@@ -1,3 +1,4 @@
+import usePlotWidth from "./usePlotWidth";
 import RecordingIncidentList from "./RecordingIncidentList";
 import RecordingIncidentExplanation from "./RecordingIncidentExplanation";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -29,6 +30,10 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
     inter_message_gap_ms: ["reference_gap", "recorded_gap"],
     valid_range_fraction: ["low_valid_range_fraction"],
   };
+  // Use the bucket containing the cursor. Never infer a reading across a gap.
+  const bucket = points.find(
+    (p) => p.t <= cursor && (cursor < p.end_s || p.t === cursor),
+  );
   const relevant = events.filter(
     (e) =>
       e.topic === series.topic &&
@@ -50,7 +55,14 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
     low -= 0.5;
   }
   const span = end - start || 1;
-  const x = (t) => 45 + ((t - start) / span) * 625;
+  const [plot, width] = usePlotWidth();
+  const left = Math.max(
+    45,
+    6 + 7 * Math.max(number(high).length, number(low).length),
+  );
+  const right = width - 12;
+  const plotWidth = Math.max(1, right - left);
+  const x = (t) => left + ((t - start) / span) * plotWidth;
   const y = (v) => 105 - ((v - low) / (high - low)) * 90;
   const timeFromClientX = (svgEl, clientX) => {
     if (
@@ -63,20 +75,33 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
     if (!bounds.width) return start;
     const ratio = Math.max(
       0,
-      Math.min(1, (((clientX - bounds.left) / bounds.width) * 700 - 45) / 625),
+      Math.min(
+        1,
+        (((clientX - bounds.left) / bounds.width) * width - left) / plotWidth,
+      ),
     );
     return start + ratio * (end - start);
   };
   return (
     <figure className="recording-plot">
       <figcaption>
-        <strong>{series.field.replaceAll("_", " ")}</strong>
+        <strong>
+          {series.field.replaceAll("_", " ")}
+          <span className="signal-reading">
+            {bucket && Number.isFinite(bucket.value)
+              ? (bucket.count > 1 ? "Mean " : "") +
+                number(bucket.value) +
+                (series.unit ? " " + series.unit : "")
+              : "No sample"}
+          </span>
+        </strong>
         <span>
-          {series.unit} · {series.topic} · {series.frame || "frame unspecified"}
+          {series.topic} · {series.frame || "frame unspecified"}
         </span>
       </figcaption>
       <svg
-        viewBox="0 0 700 135"
+        ref={plot}
+        viewBox={`0 0 ${width} 135`}
         role="img"
         aria-label={`${series.field} for ${series.topic}`}
         onPointerDown={(event) => {
@@ -167,8 +192,8 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
         {relevant.map((e, i) => (
           <line
             key={i}
-            x1="45"
-            x2="670"
+            x1={left}
+            x2={right}
             y1={y(e.threshold)}
             y2={y(e.threshold)}
             stroke="#d3a94c"
@@ -208,7 +233,7 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
               strokeOpacity="0.85"
             />
             <text
-              x={Math.min(620, Math.max(48, x(hoverTime) + 4))}
+              x={Math.min(width - 70, Math.max(left, x(hoverTime) + 4))}
               y="20"
               className="recording-plot-hover-label"
             >
@@ -217,10 +242,10 @@ function Plot({ series, start, end, cursor, events, topicHealth, onCursor }) {
           </g>
         )}
         <line x1={x(cursor)} x2={x(cursor)} y1="10" y2="110" stroke="#ff8c93" />
-        <text x="45" y="130">
+        <text x={left} y="130">
           {number(start)}s
         </text>
-        <text x="625" y="130">
+        <text x={right} y="130" textAnchor="end">
           {number(end)}s
         </text>
       </svg>
@@ -492,7 +517,12 @@ export default function RecordingInvestigation({
           setData(null);
           setIncidentPlotHints(body.plot_hints || NO_PLOT_HINTS);
           setWindow([body.display_start_s, body.display_end_s]);
-          setDraft([body.display_start_s, body.display_end_s]);
+          // Render computed offsets at ROS timestamp precision, without floating point tails.
+          setDraft(
+            [body.display_start_s, body.display_end_s].map((seconds) =>
+              Math.min(detail.duration_s, Number(seconds.toFixed(9))),
+            ),
+          );
           setCursor(body.focus_s);
         }
       })
@@ -633,12 +663,15 @@ export default function RecordingInvestigation({
       ).id
     : null;
   const needsInitialAnalysis =
-    !detail && (notAnalyzed || (recordingStatus === "not_analyzed" && refresh === 0));
+    !detail &&
+    (notAnalyzed || (recordingStatus === "not_analyzed" && refresh === 0));
   const isStale =
     !detail &&
     ((recordingStatus === "stale" && refresh === 0) || /stale/i.test(error));
   const mountPrep = Boolean((active || hasActivated) && selected && !readOnly);
-  const showInlinePrep = Boolean(mountPrep && (needsInitialAnalysis || isStale));
+  const showInlinePrep = Boolean(
+    mountPrep && (needsInitialAnalysis || isStale),
+  );
   const showHeaderPrep = Boolean(mountPrep && !showInlinePrep);
   const isZoomed = Boolean(
     detail &&
@@ -660,10 +693,6 @@ export default function RecordingInvestigation({
       <div className="recording-heading">
         <div>
           <h2>Recording analysis</h2>
-          <p>
-            Select an incident or choose a time range to inspect signals and
-            source samples.
-          </p>
         </div>
         {showHeaderPrep && (
           <EvidencePreparation
@@ -746,13 +775,18 @@ export default function RecordingInvestigation({
       {detail && detail.dataset_id === selected && (
         <>
           <div className="recording-summary">
-            <span>Duration · {number(detail.duration_s)} s</span>
             <span>{number(detail.message_count)} messages</span>
-            <span>
-              {detail.verified_previews}/{detail.preview_count} previews
-              verified
-            </span>
-            <span>{detail.extraction_errors} extraction errors</span>
+            {detail.preview_count > 0 && (
+              <span>
+                {detail.verified_previews}/{detail.preview_count} previews
+                verified
+              </span>
+            )}
+            {detail.extraction_errors > 0 && (
+              <span className="recording-error">
+                {detail.extraction_errors} extraction errors
+              </span>
+            )}
           </div>
           {typeof detail.incident_count === "number" && (
             <div
@@ -776,8 +810,7 @@ export default function RecordingInvestigation({
                   )}
                   {!incidentId && !error && (
                     <p className="recording-triage-placeholder">
-                      Select an incident on the left to review its measurements,
-                      possible explanations, and next checks.
+                      Select an incident to inspect its measurements.
                     </p>
                   )}
                   <RecordingIncidentExplanation
@@ -841,11 +874,6 @@ export default function RecordingInvestigation({
             <div className="recording-signals-header">
               <div>
                 <h3>Signals and samples</h3>
-                <p className="recording-muted">
-                  {incidentId
-                    ? "The time range includes the selected incident and surrounding context."
-                    : "Choose a time range to compare signals and inspect saved samples."}
-                </p>
               </div>
               {detail.cases.length > 0 && (
                 <label className="recording-select">
@@ -854,9 +882,7 @@ export default function RecordingInvestigation({
                     value={caseId}
                     onChange={(e) => chooseCase(e.target.value)}
                   >
-                    <option value="">
-                      Choose a reviewed example (optional)
-                    </option>
+                    <option value="">Choose an example</option>
                     {detail.cases.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.question}
@@ -940,12 +966,12 @@ export default function RecordingInvestigation({
                     <span className="recording-cursor-meta">
                       <span>Selected time · {number(cursor)} s</span>
                       <span className="recording-muted">
-                        Window {number(window[0])}–{number(window[1])} s · Click
-                        or drag a plot to scrub
+                        Window {number(window[0])}–{number(window[1])} s
                       </span>
                     </span>
                     <input
                       aria-label="Recorded time cursor"
+                      aria-valuetext={number(cursor) + " seconds"}
                       type="range"
                       min={window[0]}
                       max={window[1]}
@@ -960,7 +986,7 @@ export default function RecordingInvestigation({
                   >
                     <span>
                       <i className="legend-swatch legend-signal" />
-                      Min–max &amp; mean (240 buckets)
+                      Min–max &amp; mean
                     </span>
                     <span>
                       <i className="legend-swatch legend-event" />
@@ -1060,10 +1086,7 @@ export default function RecordingInvestigation({
                     aria-label="Samples near the selected time"
                   >
                     <h3>Samples near the selected time</h3>
-                    <p className="recording-muted">
-                      Up to six saved samples closest to {number(cursor)} s.
-                      Click any sample to snap the cursor.
-                    </p>
+
                     <div className="recording-previews">
                       {nearest.map((item) => (
                         <Preview

@@ -410,7 +410,8 @@ export default function useWorkbenchState({ onUploaded } = {}) {
           ? "Not installed"
           : "Recording unavailable";
       if (readiness.status !== "ready") return "Services not ready";
-      if (datasetLocked && !selectedRunMatches) return "Another replay active";
+      if (datasetLocked && !selectedRunMatches)
+        return liveDataset ? "Live session active" : "Another replay active";
       if (datasetLocked)
         return {
           starting: "Starting replay",

@@ -21,18 +21,15 @@ export default function UploadRecordingDialog({
           Close
         </button>
       </div>
-      <p>Choose a ROS recording to add to your available datasets.</p>
       <label className="upload-control">
-        Upload recording
         <input
+          aria-label="Upload recording"
           type="file"
           accept=".bag,.mcap,.db3"
           disabled={uploading}
           onChange={onUpload}
         />
-        <span>
-          {uploading ? "Validating upload…" : "Choose .bag, .mcap, or .db3"}
-        </span>
+        <span>Choose .bag, .mcap, or .db3</span>
       </label>
       <p role="status">
         {uploading

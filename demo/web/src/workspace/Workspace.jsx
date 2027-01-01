@@ -1,6 +1,7 @@
 import {
   useState,
   useEffect,
+  useLayoutEffect,
   useRef,
   useCallback,
   createContext,
@@ -21,10 +22,9 @@ import {
   ClockCounterClockwise,
   X,
   List,
-  Path,
+  LockSimple,
   ArrowDown,
   ArrowUp,
-  Waveform,
   Scan as ScanIcon,
   SlidersHorizontal,
   Command,
@@ -184,7 +184,17 @@ function Header({ compact, toggle, show, where, badge, menu, menuButton }) {
         </kbd>
       </button>
       <div className="tools">
-        <span>{badge}</span>
+        <span className="mode" title={badge}>
+          {badge === "Read-only demo" ? (
+            <>
+              <LockSimple size={15} />
+              <span className="modeLong">Read-only demo</span>
+              <span className="modeShort">Demo</span>
+            </>
+          ) : (
+            badge
+          )}
+        </span>
         <button onClick={() => show("help")} aria-label="Workspace help">
           <Question size={21} />
         </button>
@@ -294,52 +304,85 @@ function Sidebar({
     </>
   );
 }
+function Preview({ data }) {
+  const camera = data.cameras?.[0];
+  const rows = camera ? camera.rows : data.replay;
+  const index = camera ? camera.samples[1].index : data.focus;
+  const row = rows[index];
+  return (
+    <div className="preview">
+      <div className="thumb">
+        {camera ? (
+          camera.samples
+            .slice(0, 2)
+            .map((sample) => (
+              <img
+                key={sample.index}
+                src={sample.src}
+                alt={"Camera 0 at " + rows[sample.index][0].toFixed(3) + " s"}
+              />
+            ))
+        ) : (
+          <MapView event={data} index={index} mini />
+        )}
+      </div>
+      <div className="previewSignal">
+        <div className="signalValue">
+          {camera ? "Mean intensity" : "Position error"}
+          <b>{camera ? row[1].toFixed(2) : row[5].toFixed(3) + " m"}</b>
+        </div>
+        <div className="spark">
+          <Spark
+            rows={rows}
+            field={camera ? 1 : 5}
+            color={camera ? "#63c4bd" : "#f3c064"}
+            index={index}
+          />
+        </div>
+        <div className="axis">
+          <span>{rows[0][0].toFixed(2)} s</span>
+          <span>{row[0].toFixed(3)} s</span>
+          <span>{rows.at(-1)[0].toFixed(2)} s</span>
+        </div>
+      </div>
+    </div>
+  );
+}
 function Recommendations({ featured }) {
   return (
     <section className="recs">
-      <h1>Recommended investigations</h1>
+      <h1>Guided investigations</h1>
       <div className="featured">
-        {featured.map(({ id, name, question, dataset, data }) => (
-          <Link
-            className="recommendation"
-            key={id}
-            to={id}
-            aria-label={"Open " + name}
-          >
-            <div className="thumb">
-              {data.replay ? (
-                <MapView event={data} index={data.focus} mini />
-              ) : (
-                data.cameras[0].samples
-                  .slice(0, 2)
-                  .map((s) => <img key={s.index} src={s.src} alt="" />)
-              )}
-            </div>
+        {featured.map(({ id, name, dataset, data }) => {
+          const title = (
             <div className="caseText">
               <strong>{name}</strong>
-              <p>{question}</p>
-              <div className="tiny">
-                <Icon d={dataset} size={14} />
-                {dataset.name}
-              </div>
+              <span>{dataset.name}</span>
             </div>
-            <div className="caseData">
-              <Icon d={dataset} size={16} />
-              {dataset.name}
+          );
+          return data ? (
+            <Link
+              className="recommendation"
+              key={id}
+              to={id}
+              aria-label={"Open " + name}
+            >
+              {title}
+              <ArrowRight size={21} />
+              <Preview data={data} />
+            </Link>
+          ) : (
+            <div
+              className="recommendation"
+              key={id}
+              role="status"
+              aria-label={"Loading " + name}
+            >
+              {title}
+              <div className="preview skeleton" />
             </div>
-            <div className="spark">
-              <Spark
-                rows={data.replay ?? data.cameras[0].rows}
-                field={data.replay ? 5 : 1}
-                color={data.replay ? "#e6b455" : "#63c4bd"}
-                index={data.focus ?? data.cameras[0].samples[1].index}
-              />
-            </div>
-            <div className="openlink">
-              Open <ArrowRight size={16} />
-            </div>
-          </Link>
-        ))}
+          );
+        })}
       </div>
     </section>
   );
@@ -358,16 +401,7 @@ function Pin({ d, faved, pin }) {
     </button>
   );
 }
-function Catalog({
-  page,
-  group,
-  faved,
-  pin,
-  catalog,
-  openItem,
-  featured,
-  pending,
-}) {
+function Catalog({ page, group, faved, pin, catalog, openItem, featured }) {
   const [q, filter] = useState(""),
     [kind, select] = useState("All analyses"),
     [sort, order] = useState(["", 1]);
@@ -399,17 +433,14 @@ function Catalog({
     (fav ? "Favorites" : recordings ? "Recordings" : "Dataset catalog");
   return (
     <>
-      {homePage &&
-        (featured.length ? (
-          <Recommendations featured={featured} />
-        ) : pending ? (
-          <p role="status">Loading investigations…</p>
-        ) : null)}
+      {homePage && featured.length > 0 && (
+        <Recommendations featured={featured} />
+      )}
       <section className="catalog">
         <div className="bar">
           <h2>
             {heading}
-            <span>{data.length}</span>
+            <span aria-live="polite">({data.length})</span>
           </h2>
           <label className="filter">
             <MagnifyingGlass size={16} />
@@ -447,7 +478,11 @@ function Catalog({
           <div className="tr th">
             <span />
             {["name", "duration"].map((k) => (
-              <button key={k} onClick={() => sortBy(k)}>
+              <button
+                key={k}
+                onClick={() => sortBy(k)}
+                aria-label={`Sort by ${k === "name" ? "dataset" : "duration"} ${sort[0] === k && sort[1] > 0 ? "descending" : "ascending"}`}
+              >
                 {k === "name" ? "Dataset" : "Duration"}
                 {sort[0] !== k ? (
                   <CaretDown size={11} />
@@ -471,16 +506,7 @@ function Catalog({
               </button>
               <span className="duration">{stamp(d.duration_s)}</span>
               <span className="signal">{d.signals}</span>
-              <span className="type">
-                {d.type === "Recording" ? (
-                  <Waveform size={16} />
-                ) : d.type === "Telemetry" ? (
-                  <Pulse size={16} />
-                ) : (
-                  <Path size={16} />
-                )}
-                {d.type}
-              </span>
+              <span className="type">{d.type}</span>
               <CaretRight className="caret" size={15} />
             </div>
           ))}
@@ -516,12 +542,24 @@ function Catalog({
 function Dialog({ mode, close, featured, catalog, openItem, publicDemo }) {
   const ref = useRef(null);
   const [q, filter] = useState("");
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current;
     dialog.showModal();
     dialog.querySelector("input")?.focus();
     return () => dialog.close();
   }, []);
+  function cycleFocus(e) {
+    if (e.key !== "Tab") return;
+    const controls = e.currentTarget.querySelectorAll(
+      "button:enabled, input, a[href]",
+    );
+    const first = controls[0],
+      last = controls[controls.length - 1];
+    if (e.target === (e.shiftKey ? first : last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+  }
   const sections = [
     ["Investigations", featured],
     ["Datasets", catalog],
@@ -529,6 +567,8 @@ function Dialog({ mode, close, featured, catalog, openItem, publicDemo }) {
   return (
     <dialog
       ref={ref}
+      aria-labelledby="workspace-dialog-title"
+      onKeyDown={cycleFocus}
       onCancel={close}
       onClick={(e) => {
         if (e.target === ref.current) close();
@@ -536,7 +576,7 @@ function Dialog({ mode, close, featured, catalog, openItem, publicDemo }) {
     >
       <section>
         <div className="row">
-          <h2>
+          <h2 id="workspace-dialog-title">
             {mode === "help" ? "About this workspace" : "Search workspace"}
           </h2>
           <button aria-label="Close dialog" onClick={close}>
@@ -752,15 +792,11 @@ export default function Workspace({
             <p role="status">Loading workspace…</p>
           ) : feature ? (
             <div key={page}>
-              <div className="titlebar">
-                <div>
-                  <Link to="home" className="back">
-                    <ArrowLeft />
-                    Investigations
-                  </Link>
-                  <h1>{feature.name}</h1>
-                  <p>{feature.question}</p>
-                </div>
+              <div className="caseLinks">
+                <Link to="home" className="back">
+                  <ArrowLeft />
+                  Investigations
+                </Link>
                 {other && (
                   <Link className="next" to={other.id}>
                     {other.name}
@@ -768,20 +804,28 @@ export default function Workspace({
                   </Link>
                 )}
               </div>
-              <button
-                className="full-analysis"
-                onClick={() =>
-                  openItem(
-                    feature.dataset,
-                    feature.data.study?.id ?? feature.data.item?.case_id,
-                  )
-                }
-              >
-                {page === "camera"
-                  ? "Open full recording"
-                  : "All localization events"}
-                <ArrowRight />
-              </button>
+              <div className="titlebar">
+                <div>
+                  <h1>{feature.name}</h1>
+                  <p>
+                    {feature.dataset.name} · {feature.question}
+                  </p>
+                </div>
+                <button
+                  className="full-analysis"
+                  onClick={() =>
+                    openItem(
+                      feature.dataset,
+                      feature.data.study?.id ?? feature.data.item?.case_id,
+                    )
+                  }
+                >
+                  {page === "camera"
+                    ? "Open full recording"
+                    : "All localization events"}
+                  <ArrowRight />
+                </button>
+              </div>
               {page === "camera" ? (
                 <CameraCase {...feature} />
               ) : (
@@ -807,8 +851,7 @@ export default function Workspace({
                 pin,
                 catalog,
                 openItem,
-                featured,
-                pending,
+                featured: searchable,
               }}
             />
           )}
